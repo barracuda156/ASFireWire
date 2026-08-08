@@ -1,0 +1,96 @@
+# legacybus_probe
+
+Runtime smoke test for `FireWireLibBusImpl` (`ASFWDriver/Async/Legacy/`), the
+`IFireWireBus`-over-`IOFireWireLib` backend for the legacy-macOS port. See
+`[[legacy-macos-port]]` and `ASFWDriver/Async/Legacy/README.md` for the wider
+context.
+
+**Unlike `tools/dclprobe`, this links real ASFW driver source** —
+`ASFWDriver/Async/Legacy/FireWireLibBusImpl.cpp` is compiled and linked in
+directly, not reimplemented. A clean compile of that file only proved the
+`IOFireWireLib` API surface exists with the right signatures. This is the
+first thing that actually calls `Open()` / `ReadBlock()` / `Lock()` against
+real hardware and checks the answer.
+
+## Why this exists
+
+`FireWireLibBusImpl.cpp` compiled clean on both 10.15 x86_64 (clang 17) and
+10.6 PPC (MacPorts GCC 16) — see the "Compile-verified" section of the
+`Async/Legacy` README. But two of that README's design decisions are still
+inference, not fact, and neither can be settled by compiling:
+
+1. **`FWAddress.nodeID = 0xFFC0 | node6`** — the local-bus addressing
+   convention used for every `ReadBlock`/`WriteBlock`/`Lock` targeting a
+   per-device session. If this is wrong, reads either time out or come back
+   with the wrong data.
+2. **Node discovery via the `"FireWire Node ID"` registry property** — read
+   straight out of kext source, not a public header. If the property name or
+   its decode is wrong, `ResolveRemoteSession` never finds any node and every
+   op completes with `kHardwareError`.
+
+Reading a real node's Config ROM and checking it against the one thing every
+compliant FireWire node is required to return — the `"1394"` magic at Bus
+Info Block quadlet 1 — checks both at once, unambiguously.
+
+## Building
+
+```sh
+make                    # needs a macOS SDK
+make CXX=... CXXFLAGS="..." LDFLAGS="..." PREFIX=...   # packager-style
+make install DESTDIR=... PREFIX=...
+```
+
+Same `?=`-everywhere, nothing-hardcoded contract as `tools/dclprobe/Makefile`.
+`CXXSTD` defaults to `c++23` (the project standard — unlike `dclprobe`, this
+links real ASFWDriver source that's written to that standard).
+
+## Running
+
+```sh
+./legacybus_probe --node 1                  # read node 1's Config ROM
+./legacybus_probe --node 1 --settle 5       # slower bus, wait longer first
+./legacybus_probe --node 1 --test-lock      # also exercise Lock()
+```
+
+Don't know the node number? `system_profiler SPFireWireDataType` lists
+attached devices; on a small bus (this port's dev rig is a 2-node bus per
+`[[legacy-macos-port]]`) it's usually `0` or `1`. `--node` is required —
+`FireWireLibBusImpl` doesn't expose a "list discovered nodes" method (that's
+a real, documented gap — see the `Async/Legacy` README's "Deferred" section
+on node-appeared events).
+
+### `--test-lock`
+
+Off by default because it issues a real `Lock()` (compare-swap) against live
+hardware. It's safe **by construction**, not just by choice of address: it
+reads the target quadlet first, then swaps with `compare == new`, so even a
+"successful" swap changes nothing on the device. The default target
+(`--lock-hi 0xFFFF --lock-lo 0xF0000400`) is the Config ROM header quadlet —
+harmless to touch, but some devices reject lock requests against read-only
+Config ROM space with a type-error, which is a fine result too (it means the
+compare-swap wire mechanism completed round-trip and the device correctly
+rejected it — not that anything is broken). Pass `--lock-hi`/`--lock-lo` to
+target a real writable register (e.g. `BANDWIDTH_AVAILABLE` at
+`0xFFFF` / `0xF0000220`) if you want a more representative test — the
+no-op-by-construction property holds regardless of address.
+
+## Reading the output
+
+The verdict at the end is the thing to look at:
+
+- **PASS** — quadlet 1 matched `"1394"`. `ReadBlock()`, the `FWAddress`
+  addressing convention, and node discovery are all confirmed working
+  end-to-end for that node. This is the strongest signal available short of
+  running the full upper stack.
+- **read succeeded, magic didn't match** — the transaction round-tripped (so
+  transport works) but returned the wrong bytes. Suspect the
+  `0xFFC0 | node6` addressing convention first.
+- **FAIL, read never completed** — check the printed `AsyncStatus`.
+  `kHardwareError` most likely means `ResolveRemoteSession` couldn't find
+  `--node` at all; double-check the node number and that a device is
+  actually attached. `kTimeout` means the read was issued but nothing came
+  back inside 3 seconds.
+
+Whatever the answer, update `ASFWDriver/Async/Legacy/README.md`'s
+"verified vs. inferred" list to match — that's what this tool exists to
+resolve.
