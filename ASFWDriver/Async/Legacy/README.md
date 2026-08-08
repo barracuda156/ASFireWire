@@ -352,6 +352,28 @@ only called inside the (still opt-in) `--test-async` block, after the
 synchronous test has already opened, read, and closed its own handle.
 **Not yet retested with this fix.**
 
+**Seventh round, same day: the ordering fix retested clean, but the exact
+same `kIOReturnExclusiveAccess` recurred — real root cause found, likely
+reframing every prior crash in this section.** `kextstat`/`ioreg` showed
+`WeissFirewireAudio` (bundle `tc.tctechnologies.driver.WeissFirewire`)
+**loaded, matched, and active**, bound directly to node 1's
+`IOFireWireUnit` — the real exclusive-access holder, not our own code.
+Confirmed structurally: `TrySynchronousRead()`'s `Open()` failed with the
+same code even as the very first open of the entire process (nothing else
+had touched the node yet). Oddly, moments later `FireWireLibBusImpl`'s own
+open of the *same* node succeeded (confirmed by `ReadBlock` reaching
+`CreateReadCommand`) — two sequential opens, seconds apart, different
+outcomes, implying the vendor kext's exclusive hold is intermittent rather
+than constant. That would also explain the *non-determinism* across every
+one of the five async crashes above: this may never have been a pure
+`IOFireWireLib`/IOKit bug in isolation, but resource contention between our
+process and `WeissFirewireAudio` both doing FireWire I/O against the same
+node concurrently. Next step: `sudo kextunload -b
+tc.tctechnologies.driver.WeissFirewire` (verify with `kextstat` it actually
+stays unloaded — IOKit may reprobe and reload it immediately since the
+device is still plugged in and matches) and retest uncontended. Not yet
+done.
+
 Also observed, real and unresolved, but not (as far as we can tell) the
 cause of the above: this Mac has **two independent FireWire controllers**
 (`system_profiler SPFireWireDataType` shows two separate `FireWire Bus:`
