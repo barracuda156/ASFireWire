@@ -72,7 +72,12 @@ constexpr uint16_t kLocalBusPrefix = 0xFFC0u;
 // IOFireWireDevice.cpp:686, "fNodeID = info->fAddr.nodeID"). Kext-internal
 // implementation detail, not a public constant -- see README's "verified vs.
 // inferred" list.
-constexpr CFStringRef kNodeIDPropertyName = CFSTR("FireWire Node ID");
+// Not constexpr: CFSTR()'s __builtin___CFStringMakeConstantString isn't
+// treated as a constant expression by every toolchain (MacPorts clang 17
+// rejected it here; Xcode's own clang has historically been more lenient).
+// A plain runtime-initialized const is portable and just as immutable in
+// practice for a namespace-scope value used only as a lookup key.
+const CFStringRef kNodeIDPropertyName = CFSTR("FireWire Node ID");
 
 [[nodiscard]] bool ReadNodeNumber(io_service_t service, uint8_t& outNode6) {
     CFTypeRef prop = IORegistryEntryCreateCFProperty(service, kNodeIDPropertyName,
@@ -737,7 +742,7 @@ AsyncHandle FireWireLibBusImpl::WriteBlock(FW::Generation generation, FW::NodeId
 AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeId,
                                      FWAddress address, FW::LockOp lockOp,
                                      std::span<const uint8_t> operand, uint32_t responseLength,
-                                     FW::FwSpeed /*speed*/, InterfaceCompletionCallback callback) {
+                                     FW::FwSpeed speed, InterfaceCompletionCallback callback) {
     if (lockOp != FW::LockOp::kCompareSwap) {
         // IOFireWireLib's public device interface only exposes CompareSwap
         // (extTcode 0x2). Every Lock() call site in the tree passes
@@ -800,16 +805,25 @@ AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeI
         PostDeferredCompletion(impl_->runLoop, std::move(ctx->callback), AsyncStatus::kHardwareError);
         return handle;
     }
+    // Submit/Release/SetMaxPacketSpeed are declared (via the shared
+    // IOFIREWIRELIBCOMMAND_C_GUTS* macros) with `self` explicitly typed as
+    // the generic IOFireWireLibCommandRef, even though they're embedded in
+    // IOFireWireCompareSwapCommandInterface_v3_t's vtable too -- C++ won't
+    // implicitly convert between the two distinct pointer-to-struct types
+    // (unlike C), so those calls go through `rawCommand`, not the
+    // CompareSwap-specific cast below. Only Locked()/DidLock() (genuinely
+    // CompareSwap-specific, not part of the shared macro) need the cast.
+    (*rawCommand)->SetMaxPacketSpeed(rawCommand, static_cast<IOFWSpeed>(speed));
     auto* command = reinterpret_cast<IOFireWireLibCompareSwapCommandV3Ref>(rawCommand);
 
     ctx->command = command;
     impl_->RegisterInFlight(handle, rawCommand, ctx->cancelFlag);
 
-    const IOReturn submitStatus = (*command)->Submit(command);
+    const IOReturn submitStatus = (*rawCommand)->Submit(rawCommand);
     if (submitStatus != kIOReturnSuccess) {
         impl_->UnregisterInFlight(handle);
         auto releasedCallback = std::move(ctx->callback);
-        (*command)->Release(command);
+        (*rawCommand)->Release(rawCommand);
         // ctx is NOT released here -- see the matching comment in ReadBlock().
         PostDeferredCompletion(impl_->runLoop, std::move(releasedCallback),
                                AsyncStatus::kHardwareError);

@@ -1,6 +1,12 @@
 #pragma once
 
+// See AsyncTypes.hpp for the ASFW_LEGACY_HOST rationale (same IOReturn ABI,
+// different header path for non-DriverKit targets).
+#if defined(ASFW_LEGACY_HOST)
+#include <IOKit/IOReturn.h>
+#else
 #include <DriverKit/IOReturn.h>
+#endif
 
 #include <cstdint>
 

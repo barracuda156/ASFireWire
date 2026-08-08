@@ -22,6 +22,14 @@ namespace ASFW::Async::Legacy {
  */
 class FireWireLibBusImpl final : public IFireWireBus {
   public:
+    // Forward-declared and defined only in the .cpp (Apple types can't appear
+    // in this header). Public rather than private so the .cpp's file-local
+    // helper structs (PendingRead/PendingWrite/PendingLock, which need an
+    // `Impl*` field to unregister themselves on completion) can name the
+    // type -- it stays opaque either way since it's incomplete outside the
+    // .cpp. `impl_` itself, below, is what's actually encapsulated.
+    struct Impl;
+
     FireWireLibBusImpl();
     ~FireWireLibBusImpl() override;
 
@@ -68,7 +76,6 @@ class FireWireLibBusImpl final : public IFireWireBus {
     // conservative default (63) -- IOFireWireLib exposes no live gap count.
 
   private:
-    struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 

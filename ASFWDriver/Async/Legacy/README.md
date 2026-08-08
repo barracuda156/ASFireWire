@@ -129,9 +129,50 @@ real build says otherwise:
   followed by reopening the same `FireWireLibBusImpl` or by other work
   continuing on the same run loop.
 - **Build wiring.** No CMake/Makefile target yet. Needs a decision on how the
-  ~52k lines of upper stack get built for this target at all — in particular,
-  `AsyncTypes.hpp`'s `<DriverKit/IOReturn.h>` was the only DriverKit
-  dependency in the `IFireWireBus` include chain itself (now gated behind
-  `ASFW_LEGACY_HOST`, see `Async/AsyncTypes.hpp`), but the wider upper-stack
-  subsystems (`Protocols/`, `ConfigROM/`, `DeviceProfiles/`, …) haven't been
-  audited for their own DriverKit includes yet.
+  ~52k lines of upper stack get built for this target at all. The
+  `IFireWireBus` include chain itself needed three `<DriverKit/IOReturn.h>`
+  fixes, not the one originally assumed — `Async/AsyncTypes.hpp`,
+  `Common/FWCommon.hpp`, and `Common/ASFWIOReturn.hpp` each had their own
+  unconditional include; all three are now gated behind `ASFW_LEGACY_HOST`.
+  Found by an actual compile (clang 17 on 10.15, MacPorts GCC 16 on 10.6),
+  not by reading — a static grep for "DriverKit" over the reachable chain
+  would have caught it just as well and should have been done the first
+  time instead of stopping at one file. The wider upper-stack subsystems
+  (`Protocols/`, `ConfigROM/`, `DeviceProfiles/`, …) still haven't been
+  audited for their own DriverKit includes.
+
+## Compile-verified
+
+As of the first real build attempt (2026-08-08, clang 17 / MacPorts on
+10.15 x86_64, MacPorts GCC 16 on 10.6 PPC), this file now compiles clean on
+at least the 10.15 side with `-DASFW_LEGACY_HOST` (10.6 wasn't re-run past
+the `IOReturn.h` fix at time of writing — see below). Bugs the first build
+attempt actually caught, beyond the missing macro guards:
+- `Impl` was `private` in the header; the .cpp's file-local `PendingRead`/
+  `PendingWrite`/`PendingLock` structs (which need an `Impl*` field to
+  unregister themselves on completion) couldn't name it. Now `public` —
+  the type is still opaque outside the .cpp either way (incomplete).
+- `constexpr CFStringRef kNodeIDPropertyName = CFSTR(...)` doesn't hold as a
+  constant expression under every toolchain (MacPorts clang 17 rejected it;
+  Apple's own Xcode clang has historically been more lenient about
+  `__builtin___CFStringMakeConstantString`). Changed to a plain `const`.
+- `Lock()` called `Submit`/`Release` through the CompareSwap-specific
+  `IOFireWireLibCompareSwapCommandV3Ref`-typed pointer. Those methods are
+  declared (via the shared `IOFIREWIRELIBCOMMAND_C_GUTS*` macros) with
+  `self` explicitly typed as the *generic* `IOFireWireLibCommandRef` even
+  when embedded in the CompareSwap-specific struct — C++ won't implicitly
+  convert between the two distinct struct-pointer types the way C would.
+  Fixed by routing those calls through `rawCommand` (the as-created generic
+  ref) instead, reserving the cast pointer for the genuinely
+  CompareSwap-specific `Locked()`/`DidLock()`. This also surfaced that
+  `Lock()` was never calling `SetMaxPacketSpeed` at all (unlike
+  `ReadBlock`/`WriteBlock`) — now fixed alongside it.
+
+That fourth one is the one worth generalizing: **any call through a
+version/type-specific command ref (`*CommandInterfaceID_v3`,
+`CompareSwapCommandV3Ref`, etc.) needs to go through the ref whose static
+type matches what the method was actually declared with** — check the
+macro it came from (`IOFIREWIRELIBCOMMAND_C_GUTS*` → generic
+`IOFireWireLibCommandRef`; a struct's own body → that struct's specific
+ref), not just whether the call "looks like" it should work on the object
+you have in hand.
