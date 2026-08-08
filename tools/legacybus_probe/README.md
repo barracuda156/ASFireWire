@@ -47,17 +47,31 @@ links real ASFWDriver source that's written to that standard).
 ## Running
 
 ```sh
+./legacybus_probe                           # Open()/local-node only, no device needed
 ./legacybus_probe --node 1                  # read node 1's Config ROM
 ./legacybus_probe --node 1 --settle 5       # slower bus, wait longer first
 ./legacybus_probe --node 1 --test-lock      # also exercise Lock()
 ```
 
+`--node` is optional. Without it, the tool only opens the bus and prints the
+local node ID and generation, then stops — that alone confirms `Open()`, the
+local device-interface session, and the dispatcher install all work, and
+needs no FireWire device attached at all (`IOFireWireLocalNode` is the Mac's
+own controller, not a remote device). It does **not** exercise `ReadBlock()`,
+node discovery, or the `FWAddress.nodeID` convention — those need a real
+device and `--node N`.
+
 Don't know the node number? `system_profiler SPFireWireDataType` lists
 attached devices; on a small bus (this port's dev rig is a 2-node bus per
-`[[legacy-macos-port]]`) it's usually `0` or `1`. `--node` is required —
-`FireWireLibBusImpl` doesn't expose a "list discovered nodes" method (that's
-a real, documented gap — see the `Async/Legacy` README's "Deferred" section
-on node-appeared events).
+`[[legacy-macos-port]]`) it's usually `0` or `1`. `FireWireLibBusImpl` doesn't
+expose a "list discovered nodes" method (that's a real, documented gap — see
+the `Async/Legacy` README's "Deferred" section on node-appeared events), so
+guessing against `system_profiler`'s output is the only way to find it today.
+
+A `localNodeID` other than `0` with nothing knowingly attached is a sign the
+bus isn't actually empty (a solo node normally self-IDs as node 0/root) —
+worth checking `system_profiler` before concluding `--node` failed because
+there's truly no hardware.
 
 ### `--test-lock`
 

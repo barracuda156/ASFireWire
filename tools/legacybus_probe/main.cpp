@@ -57,12 +57,16 @@ struct Options {
 
 void PrintUsage(const char* argv0) {
     std::printf(
-        "usage: %s --node N [options]\n"
+        "usage: %s [--node N] [options]\n"
         "\n"
         "  --node N              target node number (0-62) to read Config ROM\n"
         "                        from. Find it with `system_profiler\n"
         "                        SPFireWireDataType`, or just try 0/1/2 on a\n"
-        "                        small bus.\n"
+        "                        small bus. Omit it to only test Open() and\n"
+        "                        the local-node session -- no remote device\n"
+        "                        needed for that, but it doesn't exercise\n"
+        "                        ReadBlock(), node discovery, or the\n"
+        "                        FWAddress.nodeID convention.\n"
         "  --settle N            seconds to wait after Open() before testing\n"
         "                        (default 2 -- lets the open-triggered bus\n"
         "                        reset and node-discovery notifications land)\n"
@@ -186,12 +190,6 @@ int main(int argc, char** argv) {
         PrintUsage(argv[0]);
         return 0;
     }
-    if (opts.node < 0) {
-        std::fprintf(stderr, "--node is required (see --help)\n");
-        PrintUsage(argv[0]);
-        return 2;
-    }
-
     std::printf("legacybus_probe -- runtime smoke test for FireWireLibBusImpl\n");
 
     FireWireLibBusImpl bus;
@@ -214,6 +212,21 @@ int main(int argc, char** argv) {
         }
         std::printf("generation after settle: %u\n",
                     static_cast<unsigned>(bus.GetGeneration().value));
+    }
+
+    if (opts.node < 0) {
+        // No --node: this only proves Open() and the local-node session
+        // work (dispatcher install, GetBusGeneration/GetLocalNodeIDWithGeneration
+        // round-tripping through the run loop). It does NOT touch
+        // ResolveRemoteSession, ReadBlock, or the FWAddress.nodeID
+        // convention -- those need a real device and --node N.
+        std::printf(
+            "\nno --node given: local-node session only. This confirms Open()\n"
+            "and the local device interface work, but not ReadBlock(), node\n"
+            "discovery, or the FWAddress.nodeID convention -- rerun with\n"
+            "--node N once a device is attached to test those.\n");
+        bus.Close();
+        return 0;
     }
 
     const FW::NodeId targetNode{static_cast<uint8_t>(opts.node)};
