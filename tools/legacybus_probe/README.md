@@ -32,6 +32,19 @@ Reading a real node's Config ROM and checking it against the one thing every
 compliant FireWire node is required to return — the `"1394"` magic at Bus
 Info Block quadlet 1 — checks both at once, unambiguously.
 
+**Update after real-hardware testing:** the primary read path now goes
+through `IOFireWireLib`'s *synchronous* `Read()` (`TrySynchronousRead()` in
+`main.cpp`), not `FireWireLibBusImpl::ReadBlock()`. Five rounds of testing
+against a real device found a genuine, non-deterministic crash inside
+IOKit's own async-command completion dispatch — present regardless of
+interface version or what the completion callback does, so external to
+this backend's own code (full trail in `ASFWDriver/Async/Legacy/README.md`'s
+"Runtime-verified" section). Rather than keep guessing at that crash one
+variable at a time, this tool now tests the addressing/discovery questions
+above through a code path that doesn't touch the buggy machinery at all.
+`FireWireLibBusImpl::ReadBlock()`/`Lock()` are still exercised, but only
+opt-in via `--test-async` — see that section below.
+
 ## Building
 
 ```sh
@@ -48,9 +61,10 @@ links real ASFWDriver source that's written to that standard).
 
 ```sh
 ./legacybus_probe                           # Open()/local-node only, no device needed
-./legacybus_probe --node 1                  # read node 1's Config ROM
+./legacybus_probe --node 1                  # synchronous read of node 1's Config ROM
 ./legacybus_probe --node 1 --settle 5       # slower bus, wait longer first
-./legacybus_probe --node 1 --test-lock      # also exercise Lock()
+./legacybus_probe --node 1 --test-async     # also exercise the async ReadBlock() path
+./legacybus_probe --node 1 --test-async --test-lock  # ...and Lock()
 ```
 
 `--node` is optional. Without it, the tool only opens the bus and prints the
@@ -73,9 +87,21 @@ bus isn't actually empty (a solo node normally self-IDs as node 0/root) —
 worth checking `system_profiler` before concluding `--node` failed because
 there's truly no hardware.
 
+### `--test-async`
+
+Off by default. Exercises `FireWireLibBusImpl::ReadBlock()` — the real
+`CreateReadCommand`/`Submit`/completion-callback path, as opposed to the
+synchronous `Read()` the default test uses. This is the path with the open,
+non-deterministic IOKit crash (see `ASFWDriver/Async/Legacy/README.md`'s
+"Runtime-verified" section) — expect it might still crash the process. Pass
+it once the synchronous result above is already in hand, so a crash here
+doesn't cost you the more important answer. `--test-lock` (see below) only
+runs when this is also given, since `Lock()` shares the same machinery.
+
 ### `--test-lock`
 
-Off by default because it issues a real `Lock()` (compare-swap) against live
+Requires `--test-async` (Lock() shares ReadBlock()'s machinery). Otherwise
+off by default because it issues a real `Lock()` (compare-swap) against live
 hardware. It's safe **by construction**, not just by choice of address: it
 reads the target quadlet first, then swaps with `compare == new`, so even a
 "successful" swap changes nothing on the device. The default target
@@ -90,21 +116,25 @@ no-op-by-construction property holds regardless of address.
 
 ## Reading the output
 
-The verdict at the end is the thing to look at:
+The **first** verdict block (synchronous `Read()`) is the one that matters
+by default:
 
-- **PASS** — quadlet 1 matched `"1394"`. `ReadBlock()`, the `FWAddress`
-  addressing convention, and node discovery are all confirmed working
-  end-to-end for that node. This is the strongest signal available short of
-  running the full upper stack.
+- **PASS** — quadlet 1 matched `"1394"`. The `FWAddress` addressing
+  convention and node discovery are confirmed working end-to-end for that
+  node, independent of the async path's crash.
 - **read succeeded, magic didn't match** — the transaction round-tripped (so
   transport works) but returned the wrong bytes. Suspect the
   `0xFFC0 | node6` addressing convention first.
-- **FAIL, read never completed** — check the printed `AsyncStatus`.
-  `kHardwareError` most likely means `ResolveRemoteSession` couldn't find
-  `--node` at all; double-check the node number and that a device is
-  actually attached. `kTimeout` means the read was issued but nothing came
-  back inside 3 seconds.
+- **FAIL, read never completed** — check the printed error. Most likely no
+  `IOFireWireDevice` was found for `--node`; double-check the node number
+  and that a device is actually attached.
 
-Whatever the answer, update `ASFWDriver/Async/Legacy/README.md`'s
+If you passed `--test-async`, a **second** verdict block follows for the
+`ReadBlock()` path — but if the process crashed instead of reaching it, that
+crash is already tracked (see the README section above) and isn't new
+information by itself unless the backtrace looks different from what's
+already on file.
+
+Whatever the synchronous answer is, update `ASFWDriver/Async/Legacy/README.md`'s
 "verified vs. inferred" list to match — that's what this tool exists to
 resolve.

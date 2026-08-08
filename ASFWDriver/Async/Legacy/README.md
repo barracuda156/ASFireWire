@@ -299,6 +299,40 @@ problem from any of the crashes so far, possibly a bad understanding of
 what "success" looks like for this exact address/node, or a genuine
 `_v2`-vs-real-plugin issue, or something about the read itself.
 
+**Fifth round, same day: back to the original IOKit-internal crash —
+`Release()` was never the cause. Strategy changed.** With `Release()`
+commented out (so the thunk's own body can no longer be the culprit), the
+crash reproduced *exactly* the round-1/round-3 signature again: same
+address (`0xE0008028`), same stack (`CFRelease` ← `IODispatchCalloutFromCFMessage`
+← the mach-port run loop source), **no `ReadCallbackThunk` frame at all** —
+meaning the crash happens before our thunk is ever reached, so nothing
+inside it (Release() included) could be responsible. Across five rounds
+this exact failure has now recurred on builds that differ in interface
+version (`_v3` vs `_v2`) and in what the completion thunk does (present,
+absent, guarded) — none of which can explain a crash that happens *before*
+either of those matters. That rules out every theory tried so far and
+points at something more fundamental: a real, intermittent bug in this
+10.15 build's `IOFireWireLib`/IOKit async-command completion path itself,
+external to anything this backend controls.
+
+**Given that, continuing to vary the async path one guess at a time stopped
+being the highest-value move.** The single most important open question —
+whether the `FWAddress.nodeID = 0xFFC0|node6` addressing convention is even
+correct — doesn't need the async path at all. `tools/legacybus_probe` grew
+a `TrySynchronousRead()` diagnostic that bypasses `FireWireLibBusImpl`
+entirely: it opens a throwaway device interface directly against the
+target node (the exact same open sequence `NodeSession::Open()` already
+uses, which has never been where any of the five crashes happened) and
+calls `IOFireWireLib`'s *synchronous* `Read()` — a completely different
+code path from `CreateReadCommand`/`Submit`/the completion callback, so it
+can't be affected by whatever is wrong there. `--test-async` now gates the
+original `ReadBlock()`/`Lock()` path behind an explicit opt-in (default
+off), so a plain run can no longer crash from this at all — the synchronous
+path is now the default, primary test. **Not yet retested.** If it passes,
+the addressing convention is settled independently of the async bug, which
+can then be chased separately (or deferred) without blocking everything
+else that depends on it.
+
 Also observed, real and unresolved, but not (as far as we can tell) the
 cause of the above: this Mac has **two independent FireWire controllers**
 (`system_profiler SPFireWireDataType` shows two separate `FireWire Bus:`

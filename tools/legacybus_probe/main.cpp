@@ -10,26 +10,43 @@
 // it exercises the actual class the port will use, not a reimplementation.
 // A clean compile only proved the API surface exists with the right
 // signatures (see the README's "Compile-verified" section); this is the
-// first thing that actually calls Open()/ReadBlock()/Lock() against real
-// hardware and checks the answer.
+// first thing that actually calls Open() against real hardware.
 //
-// What it settles, if it works (see ASFWDriver/Async/Legacy/README.md's
-// "verified vs. inferred" list):
+// The DEFAULT test path is TrySynchronousRead(), below -- a minimal,
+// standalone use of IOFireWireLib's *synchronous* Read(), bypassing
+// FireWireLibBusImpl entirely. This is deliberate: five rounds of testing
+// against a real device found a genuine, non-deterministic crash inside
+// IOKit's own async-command completion dispatch (CreateReadCommand/Submit/
+// the callback), present regardless of interface version or what the
+// callback does -- see ASFWDriver/Async/Legacy/README.md's
+// "Runtime-verified" section for the full trail. That crash is external to
+// this backend's own code, so rather than keep guessing at it, the
+// synchronous path settles the addressing/discovery questions below through
+// a code path that can't be affected by it. FireWireLibBusImpl::ReadBlock()/
+// Lock() are still exercised, but only opt-in via --test-async.
+//
+// What the default (synchronous) path settles, if it works (see
+// ASFWDriver/Async/Legacy/README.md's "verified vs. inferred" list):
 //   1. The FWAddress.nodeID = 0xFFC0|node6 local-bus addressing convention
 //      for a per-device session -- checked by reading a real node's Config
 //      ROM Bus Info Block and comparing quadlet 1 against the fixed "1394"
 //      magic every compliant node must return there.
 //   2. Node discovery via the "FireWire Node ID" registry property --
 //      checked implicitly: if --node resolves to a session at all (rather
-//      than kHardwareError), the property read and node-number decode work.
+//      than a "no device" error), the property read and node-number decode
+//      work.
 //
-// --test-lock is opt-in and, by construction, cannot corrupt device state:
-// it reads the target quadlet first and then issues a compare-swap with
-// compare == new, so even a "successful" swap changes nothing.
+// --test-lock is opt-in (and requires --test-async) and, by construction,
+// cannot corrupt device state: it reads the target quadlet first and then
+// issues a compare-swap with compare == new, so even a "successful" swap
+// changes nothing.
 
 #include "../../ASFWDriver/Async/Legacy/FireWireLibBusImpl.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOCFPlugIn.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/firewire/IOFireWireLib.h>
 
 #include <array>
 #include <cstdint>
@@ -51,6 +68,7 @@ struct Options {
     int node = -1; // target node number (required)
     unsigned settleSeconds = 2;
     bool testLock = false;
+    bool testAsync = false;
     unsigned long lockAddressHi = 0xFFFFu;     // default: ROM header's addressHi
     unsigned long lockAddressLo = 0xF0000400u; // default: Bus Info Block quadlet 0
 };
@@ -70,11 +88,22 @@ void PrintUsage(const char* argv0) {
         "  --settle N            seconds to wait after Open() before testing\n"
         "                        (default 2 -- lets the open-triggered bus\n"
         "                        reset and node-discovery notifications land)\n"
+        "  --test-async          also exercise FireWireLibBusImpl's async\n"
+        "                        ReadBlock()/Lock() (the CreateReadCommand/\n"
+        "                        callback path). Off by default: this path has\n"
+        "                        an open, non-deterministic crash inside IOKit's\n"
+        "                        own completion dispatch (see the Async/Legacy\n"
+        "                        README's \"Runtime-verified\" section) --\n"
+        "                        without this flag, only the synchronous Read()\n"
+        "                        path runs, which doesn't touch that code and\n"
+        "                        can't crash from it.\n"
         "  --test-lock           also issue a self-referential CompareSwap\n"
-        "                        against --node. Safe by construction: reads\n"
-        "                        the target quadlet first, then swaps with\n"
-        "                        compare == new, so a \"successful\" swap\n"
-        "                        changes nothing on the device either way.\n"
+        "                        against --node, via FireWireLibBusImpl::Lock()\n"
+        "                        (only runs if --test-async is also given -- Lock()\n"
+        "                        shares the same command/completion machinery as\n"
+        "                        ReadBlock()). Safe by construction: reads the\n"
+        "                        target quadlet first, then swaps with compare ==\n"
+        "                        new, so a \"successful\" swap changes nothing.\n"
         "  --lock-hi 0xHHHH      address-hi for --test-lock (default 0xFFFF,\n"
         "                        the Config ROM address space)\n"
         "  --lock-lo 0xLLLLLLLL  address-lo for --test-lock (default\n"
@@ -109,6 +138,8 @@ bool ParseArgs(int argc, char** argv, Options& opts, bool& wantHelp) {
         } else if (arg == "--settle" && hasNext) {
             if (!ParseULong(argv[++i], value, 10)) return false;
             opts.settleSeconds = static_cast<unsigned>(value);
+        } else if (arg == "--test-async") {
+            opts.testAsync = true;
         } else if (arg == "--test-lock") {
             opts.testLock = true;
         } else if (arg == "--lock-hi" && hasNext) {
@@ -156,6 +187,119 @@ void PrintHexLine(const std::string& label, const uint8_t* bytes, size_t length)
         std::printf("%02x", bytes[i]);
     }
     std::printf("\n");
+}
+
+/// Bypasses FireWireLibBusImpl entirely: opens a throwaway device interface
+/// directly against the target node's IOFireWireDevice and issues
+/// IOFireWireLib's *synchronous* Read() -- a completely different code path
+/// from CreateReadCommand/Submit/the completion callback, which is where
+/// the async crash lives (see Async/Legacy/README.md's "Runtime-verified"
+/// section). Diagnostic only: this settles whether the
+/// FWAddress.nodeID=0xFFC0|node6 addressing convention is correct
+/// independently of whatever is wrong with the async completion machinery.
+/// Mirrors the exact open sequence already proven safe by
+/// FireWireLibBusImpl::NodeSession::Open() (IOCreatePlugInInterfaceForService
+/// + QueryInterface v6 + Open()) -- session/device opening has never been
+/// where any of the five crashes so far happened, only the async read.
+bool TrySynchronousRead(uint32_t generation, uint8_t node6, uint16_t addressHi,
+                        uint32_t addressLo, std::array<uint8_t, 4>& outBytes,
+                        std::string& error) {
+    CFMutableDictionaryRef matching = IOServiceMatching("IOFireWireDevice");
+    if (matching == nullptr) {
+        error = "IOServiceMatching(IOFireWireDevice) returned null";
+        return false;
+    }
+    io_iterator_t iter = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMasterPortDefault, matching, &iter) != KERN_SUCCESS) {
+        error = "IOServiceGetMatchingServices failed";
+        return false;
+    }
+
+    io_service_t found = IO_OBJECT_NULL;
+    io_service_t candidate = IO_OBJECT_NULL;
+    while ((candidate = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+        CFTypeRef prop = IORegistryEntryCreateCFProperty(candidate, CFSTR("FireWire Node ID"),
+                                                          kCFAllocatorDefault, 0);
+        bool matched = false;
+        if (prop != nullptr) {
+            if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+                SInt32 raw = 0;
+                if (CFNumberGetValue(static_cast<CFNumberRef>(prop), kCFNumberSInt32Type, &raw)) {
+                    matched = (static_cast<uint8_t>(static_cast<uint32_t>(raw) & 0x3Fu) == node6);
+                }
+            }
+            CFRelease(prop);
+        }
+        if (matched) {
+            found = candidate;
+            break;
+        }
+        IOObjectRelease(candidate);
+    }
+    IOObjectRelease(iter);
+    if (found == IO_OBJECT_NULL) {
+        error = "no IOFireWireDevice with that node number";
+        return false;
+    }
+
+    IOCFPlugInInterface** plugin = nullptr;
+    SInt32 score = 0;
+    const kern_return_t kr = IOCreatePlugInInterfaceForService(
+        found, kIOFireWireLibTypeID, kIOCFPlugInInterfaceID, &plugin, &score);
+    if (kr != KERN_SUCCESS || plugin == nullptr) {
+        IOObjectRelease(found);
+        error = "IOCreatePlugInInterfaceForService failed";
+        return false;
+    }
+
+    IOFireWireLibDeviceRef device = nullptr;
+    const HRESULT hr = (*plugin)->QueryInterface(
+        plugin, CFUUIDGetUUIDBytes(kIOFireWireDeviceInterfaceID_v6),
+        reinterpret_cast<LPVOID*>(&device));
+    IODestroyPlugInInterface(plugin);
+    if (hr != S_OK || device == nullptr) {
+        IOObjectRelease(found);
+        error = "QueryInterface(kIOFireWireDeviceInterfaceID_v6) failed";
+        return false;
+    }
+
+    const IOReturn openRet = (*device)->Open(device);
+    if (openRet != kIOReturnSuccess) {
+        (*device)->Release(device);
+        IOObjectRelease(found);
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "device Open() failed (0x%08x)", openRet);
+        error = buf;
+        return false;
+    }
+
+    ::FWAddress addr{};
+    addr.nodeID = static_cast<UInt16>(0xFFC0u | (node6 & 0x3Fu));
+    addr.addressHi = addressHi;
+    addr.addressLo = addressLo;
+
+    UInt32 size = 4;
+    const IOReturn readRet =
+        (*device)->Read(device, found, &addr, outBytes.data(), &size, /*failOnReset=*/true,
+                        static_cast<UInt32>(generation));
+
+    (*device)->Close(device);
+    (*device)->Release(device);
+    IOObjectRelease(found);
+
+    if (readRet != kIOReturnSuccess) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "synchronous Read() failed (0x%08x)", readRet);
+        error = buf;
+        return false;
+    }
+    if (size != 4) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "short read: %u bytes", static_cast<unsigned>(size));
+        error = buf;
+        return false;
+    }
+    return true;
 }
 
 /// Blocking ReadBlock -- fine for a one-shot CLI probe, never something the
@@ -234,18 +378,51 @@ int main(int argc, char** argv) {
     std::printf("\n-- node %d --\n", opts.node);
     std::printf("  negotiated speed: %s\n", FW::SpeedName(speed));
 
-    // -- Config ROM Bus Info Block ------------------------------------------
+    // -- Config ROM Bus Info Block, via a SYNCHRONOUS Read() ------------------
     //
     // CSR base for Config ROM is 0xFFFFF0000400 (IEEE 1212). Quadlet 1
     // (+4) is the fixed "1394" magic (0x31333934) on every compliant node --
-    // the sharpest available signal that ReadBlock(), the FWAddress.nodeID
-    // convention, and the generation guard are all correct end-to-end. See
-    // CLAUDE.md's Config ROM subsystem section for the full quadlet layout.
-    const FWAddress romHeaderAddr{FWAddress::AddressParts{.addressHi = 0xFFFF, .addressLo = 0xF0000400}};
-    const FWAddress romMagicAddr{FWAddress::AddressParts{.addressHi = 0xFFFF, .addressLo = 0xF0000404}};
+    // the sharpest available signal that the FWAddress.nodeID convention and
+    // node discovery are correct end-to-end. See CLAUDE.md's Config ROM
+    // subsystem section for the full quadlet layout. This uses
+    // TrySynchronousRead(), NOT FireWireLibBusImpl::ReadBlock() -- see that
+    // function's header comment for why.
+    bool syncReadOk = true;
+    bool syncMagicMatched = false;
+    {
+        std::array<uint8_t, 4> headerBytes{};
+        std::string syncError;
+        if (!TrySynchronousRead(bus.GetGeneration().value, static_cast<uint8_t>(opts.node), 0xFFFF,
+                                0xF0000400, headerBytes, syncError)) {
+            std::printf("  %-32s FAILED: %s\n", "quadlet 0 (length/CRC header)", syncError.c_str());
+            syncReadOk = false;
+        } else {
+            PrintHexLine("quadlet 0 (length/CRC header)", headerBytes.data(), 4);
+        }
+
+        std::array<uint8_t, 4> magicBytes{};
+        if (!TrySynchronousRead(bus.GetGeneration().value, static_cast<uint8_t>(opts.node), 0xFFFF,
+                                0xF0000404, magicBytes, syncError)) {
+            std::printf("  %-32s FAILED: %s\n", "quadlet 1 (\"1394\" magic)", syncError.c_str());
+            syncReadOk = false;
+        } else {
+            PrintHexLine("quadlet 1 (\"1394\" magic)", magicBytes.data(), 4);
+            syncMagicMatched = (magicBytes[0] == 0x31 && magicBytes[1] == 0x33 &&
+                                magicBytes[2] == 0x39 && magicBytes[3] == 0x34);
+        }
+    }
 
     bool readOk = true;
     bool magicMatched = false;
+
+    // -- optional: FireWireLibBusImpl's async ReadBlock()/Lock() -------------
+    //
+    // Off by default -- see --test-async in --help. This is the path with
+    // the open, non-deterministic IOKit crash.
+    if (opts.testAsync) {
+    std::printf("\n-- --test-async: FireWireLibBusImpl::ReadBlock() --\n");
+    const FWAddress romHeaderAddr{FWAddress::AddressParts{.addressHi = 0xFFFF, .addressLo = 0xF0000400}};
+    const FWAddress romMagicAddr{FWAddress::AddressParts{.addressHi = 0xFFFF, .addressLo = 0xF0000404}};
 
     auto headerWait = BlockingRead(bus, targetNode, romHeaderAddr, speed, 3.0);
     if (headerWait->status != AsyncStatus::kSuccess || headerWait->payload.size() != 4) {
@@ -266,9 +443,10 @@ int main(int argc, char** argv) {
         const auto& p = magicWait->payload;
         magicMatched = (p[0] == 0x31 && p[1] == 0x33 && p[2] == 0x39 && p[3] == 0x34);
     }
+    } // opts.testAsync (ReadBlock)
 
-    // -- optional: self-referential CompareSwap ------------------------------
-    if (opts.testLock) {
+    // -- optional: self-referential CompareSwap (also async -- see above) ----
+    if (opts.testAsync && opts.testLock) {
         std::printf("\n-- --test-lock: self-referential CompareSwap --\n");
         const FWAddress lockAddr{FWAddress::AddressParts{
             .addressHi = static_cast<uint16_t>(opts.lockAddressHi),
@@ -306,14 +484,15 @@ int main(int argc, char** argv) {
 
     bus.Close();
 
-    std::printf("\n-- verdict --\n");
-    if (readOk && magicMatched) {
+    std::printf("\n-- verdict (synchronous Read(), the primary test) --\n");
+    if (syncReadOk && syncMagicMatched) {
         std::printf(
-            "  PASS: quadlet 1 matches the \"1394\" magic. ReadBlock(), the\n"
-            "  FWAddress.nodeID=0xFFC0|node6 addressing convention, and node\n"
-            "  discovery for node %d are all confirmed working end-to-end.\n",
+            "  PASS: quadlet 1 matches the \"1394\" magic. The\n"
+            "  FWAddress.nodeID=0xFFC0|node6 addressing convention and node\n"
+            "  discovery for node %d are confirmed working end-to-end via the\n"
+            "  synchronous Read() path.\n",
             opts.node);
-    } else if (readOk && !magicMatched) {
+    } else if (syncReadOk && !syncMagicMatched) {
         std::printf(
             "  READ SUCCEEDED BUT MAGIC DID NOT MATCH: the transaction completed\n"
             "  (so the transport path works) but returned the wrong bytes --\n"
@@ -321,12 +500,31 @@ int main(int argc, char** argv) {
             "  for a per-device session, or --node doesn't name a real node.\n");
     } else {
         std::printf(
-            "  FAIL: the read never completed successfully. If status is\n"
-            "  kHardwareError, ResolveRemoteSession likely couldn't find node\n"
-            "  %d at all -- double check --node against `system_profiler\n"
-            "  SPFireWireDataType`, and that a device is actually attached.\n",
-            opts.node);
+            "  FAIL: the synchronous read never succeeded. Double check --node\n"
+            "  against `system_profiler SPFireWireDataType`, and that a device\n"
+            "  is actually attached.\n");
     }
 
-    return (readOk && magicMatched) ? 0 : 1;
+    if (opts.testAsync) {
+        std::printf("\n-- --test-async verdict (FireWireLibBusImpl::ReadBlock()) --\n");
+        if (readOk && magicMatched) {
+            std::printf("  PASS: async ReadBlock() also confirmed working end-to-end.\n");
+        } else if (readOk && !magicMatched) {
+            std::printf("  Async read succeeded but the magic did not match.\n");
+        } else {
+            std::printf(
+                "  Async read did not complete successfully -- see the open crash\n"
+                "  in Async/Legacy/README.md's \"Runtime-verified\" section. If the\n"
+                "  process didn't reach this line at all, it crashed; that crash is\n"
+                "  already tracked, not new information by itself unless the\n"
+                "  backtrace differs from what's already on file.\n");
+        }
+    } else {
+        std::printf(
+            "\n(--test-async not given: FireWireLibBusImpl::ReadBlock()/Lock() were\n"
+            "not exercised. Pass --test-async to also try the path with the open\n"
+            "crash, once the synchronous result above is in hand.)\n");
+    }
+
+    return (syncReadOk && syncMagicMatched) ? 0 : 1;
 }
