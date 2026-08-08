@@ -190,6 +190,22 @@ struct NodeSession {
         return true;
     }
 
+    /// The generation of THIS session's own bus. On a multi-controller Mac
+    /// the local node (whichever controller Open() happened to bind) and a
+    /// remote device can sit on different buses whose generation counters
+    /// drift independently -- a failOnReset command submitted with the
+    /// wrong bus's generation completes kIOFireWireBusReset (0xE0008020,
+    /// IOFireWireFamilyCommon.h: kIOFireWireResponseBase 0xE0008010 +
+    /// kFWResponseBusResetError 16) without ever touching the wire. Returns
+    /// `fallback` unchanged on error.
+    [[nodiscard]] UInt32 BusGeneration(UInt32 fallback) const {
+        UInt32 generation = fallback;
+        if (device != nullptr) {
+            (*device)->GetBusGeneration(device, &generation);
+        }
+        return generation;
+    }
+
     void Close() {
         if (device != nullptr) {
             if (opened) {
@@ -735,6 +751,16 @@ AsyncHandle FireWireLibBusImpl::ReadBlock(FW::Generation generation, FW::NodeId 
     // same handle.
     std::fprintf(stderr, "[FireWireLibBus] ReadBlock: submitting refcon=%p handle=%u\n",
                  static_cast<void*>(ctx.get()), handle.value);
+    // Round ten: the command's failOnReset generation must be the *target
+    // device's* bus generation, not the local node's. On a two-controller
+    // Mac those are different buses whose counters drift independently, so
+    // submitting with the local generation completes kIOFireWireBusReset
+    // (0xE0008020) without ever touching the wire -- and that error
+    // completion is exactly the path IOKit's own dispatch then crashes on
+    // (README's "Runtime-verified" section, rounds 1-5 and 10). The
+    // staleness pre-check above intentionally stays against the local
+    // generation: that is the bus the caller's generation token refers to.
+    const UInt32 sessionGeneration = session->BusGeneration(currentGeneration);
     // v2, not v3: dropped after the _v3 interface produced a non-deterministic
     // IOKit-internal crash on real hardware (CFRelease called on the raw
     // completionStatus value, not a real object -- see README's
@@ -745,7 +771,7 @@ AsyncHandle FireWireLibBusImpl::ReadBlock(FW::Generation generation, FW::NodeId 
         (*session->device)
             ->CreateReadCommand(session->device, session->service, &appleAddr,
                                 ctx->buffer.get(), length, &ReadCallbackThunk,
-                                /*failOnReset=*/true, currentGeneration, /*inRefCon=*/ctx.get(),
+                                /*failOnReset=*/true, sessionGeneration, /*inRefCon=*/ctx.get(),
                                 CFUUIDGetUUIDBytes(kIOFireWireReadCommandInterfaceID_v2));
     if (command == nullptr) {
         PostDeferredCompletion(impl_->runLoop, std::move(ctx->callback), AsyncStatus::kHardwareError);
@@ -804,13 +830,16 @@ AsyncHandle FireWireLibBusImpl::WriteBlock(FW::Generation generation, FW::NodeId
     // TODO(legacy-port): see the matching diagnostic in ReadBlock().
     std::fprintf(stderr, "[FireWireLibBus] WriteBlock: submitting refcon=%p handle=%u\n",
                  static_cast<void*>(ctx.get()), handle.value);
+    // Session's own bus generation, not the local node's -- see the
+    // matching round-ten comment in ReadBlock().
+    const UInt32 sessionGeneration = session->BusGeneration(currentGeneration);
     // v2, not v3 -- see the matching comment in ReadBlock().
     IOFireWireLibCommandRef command =
         (*session->device)
             ->CreateWriteCommand(session->device, session->service, &appleAddr,
                                  ctx->buffer.get(), static_cast<UInt32>(data.size()),
                                  &WriteCallbackThunk,
-                                 /*failOnReset=*/true, currentGeneration, /*inRefCon=*/ctx.get(),
+                                 /*failOnReset=*/true, sessionGeneration, /*inRefCon=*/ctx.get(),
                                  CFUUIDGetUUIDBytes(kIOFireWireWriteCommandInterfaceID_v2));
     if (command == nullptr) {
         PostDeferredCompletion(impl_->runLoop, std::move(ctx->callback), AsyncStatus::kHardwareError);
@@ -898,12 +927,15 @@ AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeI
     // DidLock()/Locked() ("available in v2 and newer" per IOFireWireLib.h's
     // own doc on IOFireWireCompareSwapCommandInterface_t); only
     // SetMaxPacketSpeed (v3-only) is given up.
+    // Session's own bus generation, not the local node's -- see the
+    // matching round-ten comment in ReadBlock().
+    const UInt32 sessionGeneration = session->BusGeneration(currentGeneration);
     IOFireWireLibCommandRef rawCommand =
         (*session->device)
             ->CreateCompareSwapCommand(
                 session->device, session->service, &appleAddr, compareValue, newValue,
                 &LockCallbackThunk,
-                /*failOnReset=*/true, currentGeneration, /*inRefCon=*/ctx.get(),
+                /*failOnReset=*/true, sessionGeneration, /*inRefCon=*/ctx.get(),
                 CFUUIDGetUUIDBytes(kIOFireWireCompareSwapCommandInterfaceID_v2));
     if (rawCommand == nullptr) {
         PostDeferredCompletion(impl_->runLoop, std::move(ctx->callback), AsyncStatus::kHardwareError);
@@ -967,12 +999,15 @@ FW::FwSpeed FireWireLibBusImpl::GetSpeed(FW::NodeId nodeId) const {
     if (session == nullptr) {
         return FW::FwSpeed::S100;
     }
-    UInt32 currentGeneration = 0;
-    (*impl_->local.device)->GetBusGeneration(impl_->local.device, &currentGeneration);
+    // Session's own bus generation, not the local node's -- see the
+    // matching round-ten comment in ReadBlock(). With the local (wrong-bus)
+    // generation this failed and silently fell back to S100 on the
+    // two-controller Mac.
+    const UInt32 sessionGeneration = session->BusGeneration(0);
 
     IOFWSpeed speed = kFWSpeedInvalid;
     const IOReturn ret =
-        (*session->device)->GetSpeedToNode(session->device, currentGeneration, &speed);
+        (*session->device)->GetSpeedToNode(session->device, sessionGeneration, &speed);
     if (ret != kIOReturnSuccess || speed < kFWSpeed100MBit || speed > kFWSpeed800MBit) {
         return FW::FwSpeed::S100;
     }

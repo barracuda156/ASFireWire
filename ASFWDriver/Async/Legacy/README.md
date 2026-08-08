@@ -446,6 +446,48 @@ async completion-dispatch crash (external to this backend, needs a new
 information source), 10.6/PPC still untested with a device attached, and
 the two items below.
 
+**Tenth round, same day: the async crash finally decoded — the recurring
+completion status is `kIOFireWireBusReset`, and we were guaranteeing it on
+every submit.** A sixth reproduction under `lldb` produced the identical
+artifact (`EXC_BAD_ACCESS` at `0xe0008028`, `CFRelease + 15`,
+`movq 0x8(%rdi), %rcx`), now provably uncontended *and* in the same run as
+a sync-path PASS. Decoding the recurring status against the reference
+(rounds 2/4 left it "not a verified lookup"):
+`IOFireWireFamilyCommon.h` defines `iokit_fw_err(x)` =
+`sys_iokit|sub_iokit_firewire|x` (line 222, CR-terminated file — `tr '\r'
+'\n'` before grepping), `kIOFireWireResponseBase = iokit_fw_err(0x10)` =
+`0xE0008010` (line 227), `kFWResponseBusResetError = 16` (line 317), so
+`kIOFireWireBusReset = 0xE0008010 + 16 =` **`0xE0008020`** — exactly the
+status every crash orbited, documented as "'checkGeneration' does not
+match the current bus generation" (`IOFireWireLib.h:1633`). The causal
+chain: all three ops (and `GetSpeed`) fetched their `failOnReset`
+generation from `impl_->local.device` — the local node on whichever
+controller `Open()` bound — while the target device sits on the *other*
+controller (round nine), so every submit completed `kIOFireWireBusReset`
+in-kernel without touching the wire, and IOKit's userlib dispatch then
+crashed mishandling that error completion (`CFRelease` on the raw status).
+This explains at once: why this read **never** succeeded via async in any
+round, why the crash survived every interface-version and callback change
+(rounds 1–5 varied the wrong variable — the error path was entered before
+any of it mattered), why it looked non-deterministic (the two buses'
+generation counters drift independently — each probe open resets only the
+local bus: generations 3→5→7 across runs), and why `--test-async` printed
+`negotiated speed: S100` (`GetSpeedToNode` failing on the same wrong-bus
+generation and falling back). The `_v3`→`_v2` downgrade is retroactively
+cast into doubt — `_v3` may have been innocent all along; unproven either
+way. Fix: new `NodeSession::BusGeneration()` helper; all three command
+submits and `GetSpeedToNode` now use the session device's own bus
+generation (the same change that made the sync path pass in round nine).
+The caller-facing staleness pre-check intentionally still uses the local
+generation — that is the bus the caller's generation token refers to.
+**Prediction for the retest:** async read completes with real data, magic
+matches, negotiated speed shows a real value, no crash. **Honest caveat:**
+the userlib `CFRelease`-on-status bug is external and still there — this
+removes our guaranteed trigger, it does not fix the bug. A genuine bus
+reset racing an in-flight command can still route a completion down the
+same path, so the crash stays latent until that error path is understood
+or guarded. **Not yet retested.**
+
 Also observed, real and unresolved, but not (as far as we can tell) the
 cause of the above: this Mac has **two independent FireWire controllers**
 (`system_profiler SPFireWireDataType` shows two separate `FireWire Bus:`
