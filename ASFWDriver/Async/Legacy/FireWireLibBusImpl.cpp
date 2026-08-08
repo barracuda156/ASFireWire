@@ -435,8 +435,33 @@ void PostDeferredCompletion(CFRunLoopRef runLoop, InterfaceCompletionCallback ca
 // error, or cancellation), so a Cancel() racing in on another thread must see
 // "not found" rather than a pointer we're about to Release().
 
+/// Defensive guard shared by all three completion thunks below: first seen
+/// on real hardware (2026-08-08) with a null `owner` here, meaning the
+/// refcon IOKit handed back to the callback didn't match what was passed to
+/// Create{Read,Write,CompareSwap}Command's inRefCon -- root cause not yet
+/// confirmed, see Async/Legacy/README.md's "Runtime-verified" section.
+/// Deliberately does not dereference `raw` any further than the one check
+/// that got us here: if this really is corrupt/unexpected memory, chasing
+/// more fields risks a second, worse crash while already in an unexplained
+/// state. Leaks the one small pending-op struct and never invokes the
+/// caller's callback -- the caller sees a timeout, not a crash, which is
+/// the whole point of this guard existing.
+void LogUnexpectedNullOwner(const char* opKind, const void* refcon, IOReturn completionStatus) {
+    std::fprintf(stderr,
+                 "[FireWireLibBus] %sCallbackThunk: refcon=%p has a null owner -- "
+                 "IOKit associated this completion (status=0x%08x) with a refcon "
+                 "that doesn't match what was submitted. Dropping it; the pending "
+                 "operation's caller will see a timeout, not this completion.\n",
+                 opKind, refcon, static_cast<unsigned>(completionStatus));
+}
+
 extern "C" void ReadCallbackThunk(void* refcon, IOReturn completionStatus) {
-    std::unique_ptr<PendingRead> ctx(static_cast<PendingRead*>(refcon));
+    auto* raw = static_cast<PendingRead*>(refcon);
+    if (raw == nullptr || raw->owner == nullptr) {
+        LogUnexpectedNullOwner("Read", refcon, completionStatus);
+        return;
+    }
+    std::unique_ptr<PendingRead> ctx(raw);
     ctx->owner->UnregisterInFlight(ctx->handle);
 
     AsyncStatus status = MapCompletionStatus(completionStatus);
@@ -464,7 +489,12 @@ extern "C" void ReadCallbackThunk(void* refcon, IOReturn completionStatus) {
 }
 
 extern "C" void WriteCallbackThunk(void* refcon, IOReturn completionStatus) {
-    std::unique_ptr<PendingWrite> ctx(static_cast<PendingWrite*>(refcon));
+    auto* raw = static_cast<PendingWrite*>(refcon);
+    if (raw == nullptr || raw->owner == nullptr) {
+        LogUnexpectedNullOwner("Write", refcon, completionStatus);
+        return;
+    }
+    std::unique_ptr<PendingWrite> ctx(raw);
     ctx->owner->UnregisterInFlight(ctx->handle);
 
     AsyncStatus status = MapCompletionStatus(completionStatus);
@@ -480,7 +510,12 @@ extern "C" void WriteCallbackThunk(void* refcon, IOReturn completionStatus) {
 }
 
 extern "C" void LockCallbackThunk(void* refcon, IOReturn completionStatus) {
-    std::unique_ptr<PendingLock> ctx(static_cast<PendingLock*>(refcon));
+    auto* raw = static_cast<PendingLock*>(refcon);
+    if (raw == nullptr || raw->owner == nullptr) {
+        LogUnexpectedNullOwner("Lock", refcon, completionStatus);
+        return;
+    }
+    std::unique_ptr<PendingLock> ctx(raw);
     ctx->owner->UnregisterInFlight(ctx->handle);
 
     AsyncStatus status = MapCompletionStatus(completionStatus);
@@ -665,6 +700,13 @@ AsyncHandle FireWireLibBusImpl::ReadBlock(FW::Generation generation, FW::NodeId 
     ctx->cancelFlag = std::make_shared<std::atomic<bool>>(false);
 
     const ::FWAddress appleAddr = ToAppleAddress(address, nodeId);
+    // TODO(legacy-port): temporary bring-up diagnostic for the null-owner
+    // refcon mystery (README's "Runtime-verified" section) -- remove once
+    // resolved. Cross-check this pointer against whatever
+    // LogUnexpectedNullOwner (or a successful completion) reports for the
+    // same handle.
+    std::fprintf(stderr, "[FireWireLibBus] ReadBlock: submitting refcon=%p handle=%u\n",
+                 static_cast<void*>(ctx.get()), handle.value);
     IOFireWireLibCommandRef command =
         (*session->device)
             ->CreateReadCommand(session->device, session->service, &appleAddr,
@@ -725,6 +767,9 @@ AsyncHandle FireWireLibBusImpl::WriteBlock(FW::Generation generation, FW::NodeId
     ctx->cancelFlag = std::make_shared<std::atomic<bool>>(false);
 
     const ::FWAddress appleAddr = ToAppleAddress(address, nodeId);
+    // TODO(legacy-port): see the matching diagnostic in ReadBlock().
+    std::fprintf(stderr, "[FireWireLibBus] WriteBlock: submitting refcon=%p handle=%u\n",
+                 static_cast<void*>(ctx.get()), handle.value);
     IOFireWireLibCommandRef command =
         (*session->device)
             ->CreateWriteCommand(session->device, session->service, &appleAddr,
@@ -811,6 +856,9 @@ AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeI
     ctx->cancelFlag = std::make_shared<std::atomic<bool>>(false);
 
     const ::FWAddress appleAddr = ToAppleAddress(address, nodeId);
+    // TODO(legacy-port): see the matching diagnostic in ReadBlock().
+    std::fprintf(stderr, "[FireWireLibBus] Lock: submitting refcon=%p handle=%u\n",
+                 static_cast<void*>(ctx.get()), handle.value);
     IOFireWireLibCommandRef rawCommand =
         (*session->device)
             ->CreateCompareSwapCommand(

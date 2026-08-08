@@ -210,7 +210,27 @@ on 10.15 x86_64:
   `TurnOnNotification()` right after `AddCallbackDispatcherToRunLoop` and
   fails `Open()` if it returns false.
 
-Not yet retested after the fix — next real-hardware run is what confirms it.
+**Retest, same day: the `TurnOnNotification` fix confirmed — a different,
+more localized bug found next.** The IOKit-internal crash is gone; the
+completion legitimately arrived through the run loop and reached our own
+`ReadCallbackThunk` this time (present in the backtrace, unlike before). But
+`ctx->owner` — set to `impl_.get()` (always non-null) before the command was
+ever submitted — read back as exactly null inside the thunk, causing a
+null-`this` crash in `Impl::UnregisterInFlight`. That means the `refcon`
+IOKit handed back to the callback did not point at the `PendingRead` we
+passed as `CreateReadCommand`'s `inRefCon`. Root cause not yet confirmed.
+
+Fixed defensively in the same commit, in all three thunks: a null-`owner`
+check that logs and drops the completion (leaking the one small pending-op
+struct, never dereferencing further) instead of crashing — the caller now
+sees a timeout instead of a segfault, whatever the underlying cause turns
+out to be. Also added a temporary diagnostic print at each `Create*Command`
+call site logging the refcon actually submitted, to directly cross-check
+against what a future crash (or `LogUnexpectedNullOwner` call) reports —
+marked `TODO(legacy-port)` for removal once the mystery is resolved.
+
+Not yet retested after this round — next real-hardware run is what tells us
+whether the refcons now match, and if not, exactly how they diverge.
 
 Also observed, real and unresolved, but not (as far as we can tell) the
 cause of the above: this Mac has **two independent FireWire controllers**
