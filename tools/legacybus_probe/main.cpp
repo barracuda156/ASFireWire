@@ -14,16 +14,18 @@
 //
 // The DEFAULT test path is TrySynchronousRead(), below -- a minimal,
 // standalone use of IOFireWireLib's *synchronous* Read(), bypassing
-// FireWireLibBusImpl entirely. This is deliberate: five rounds of testing
-// against a real device found a genuine, non-deterministic crash inside
-// IOKit's own async-command completion dispatch (CreateReadCommand/Submit/
-// the callback), present regardless of interface version or what the
-// callback does -- see ASFWDriver/Async/Legacy/README.md's
-// "Runtime-verified" section for the full trail. That crash is external to
-// this backend's own code, so rather than keep guessing at it, the
-// synchronous path settles the addressing/discovery questions below through
-// a code path that can't be affected by it. FireWireLibBusImpl::ReadBlock()/
-// Lock() are still exercised, but only opt-in via --test-async.
+// FireWireLibBusImpl entirely. Historical reason: five rounds of testing
+// against a real device hit a crash inside IOKit's own async-command
+// completion dispatch, which round ten finally root-caused (our own
+// wrong-bus failOnReset generation guaranteed kIOFireWireBusReset
+// completions, and IOKit's *error*-completion dispatch mishandles those --
+// CFRelease on the raw status) and round eleven confirmed fixed: async
+// reads now complete clean. See ASFWDriver/Async/Legacy/README.md's
+// "Runtime-verified" section for the full trail. The sync path remains the
+// default because it settles the discovery/read questions with the fewest
+// moving parts; FireWireLibBusImpl::ReadBlock()/Lock() are exercised
+// opt-in via --test-async. IOKit's error-path bug itself is latent, not
+// fixed -- a genuine bus reset racing a command can still land on it.
 //
 // What the default (synchronous) path settles, if it works (see
 // ASFWDriver/Async/Legacy/README.md's "verified vs. inferred" list):
@@ -110,13 +112,14 @@ void PrintUsage(const char* argv0) {
         "                        BEFORE Open() and is not affected.\n"
         "  --test-async          also exercise FireWireLibBusImpl's async\n"
         "                        ReadBlock()/Lock() (the CreateReadCommand/\n"
-        "                        callback path). Off by default: this path has\n"
-        "                        an open, non-deterministic crash inside IOKit's\n"
-        "                        own completion dispatch (see the Async/Legacy\n"
-        "                        README's \"Runtime-verified\" section) --\n"
-        "                        without this flag, only the synchronous Read()\n"
-        "                        path runs, which doesn't touch that code and\n"
-        "                        can't crash from it.\n"
+        "                        callback path). Confirmed working end-to-end\n"
+        "                        (round 11) after the wrong-bus-generation\n"
+        "                        trigger was fixed; still off by default to keep\n"
+        "                        the primary test minimal. IOKit's own\n"
+        "                        error-completion dispatch bug remains latent (a\n"
+        "                        real bus reset racing a command can still hit\n"
+        "                        it) -- see the Async/Legacy README's\n"
+        "                        \"Runtime-verified\" section, rounds 1-11.\n"
         "  --test-lock           also issue a self-referential CompareSwap\n"
         "                        against --node, via FireWireLibBusImpl::Lock()\n"
         "                        (only runs if --test-async is also given -- Lock()\n"
@@ -536,8 +539,9 @@ int main(int argc, char** argv) {
 
     // -- optional: FireWireLibBusImpl's async ReadBlock()/Lock() -------------
     //
-    // Off by default -- see --test-async in --help. This is the path with
-    // the open, non-deterministic IOKit crash.
+    // Off by default -- see --test-async in --help. Confirmed working since
+    // round eleven; IOKit's error-completion bug remains latent (see the
+    // file header comment).
     if (opts.testAsync) {
     speed = bus.GetSpeed(targetNode);
     std::printf("\n-- --test-async: FireWireLibBusImpl::ReadBlock() (negotiated speed: %s) --\n",
@@ -640,11 +644,12 @@ int main(int argc, char** argv) {
             std::printf("  Async read succeeded but the magic did not match.\n");
         } else {
             std::printf(
-                "  Async read did not complete successfully -- see the open crash\n"
-                "  in Async/Legacy/README.md's \"Runtime-verified\" section. If the\n"
-                "  process didn't reach this line at all, it crashed; that crash is\n"
-                "  already tracked, not new information by itself unless the\n"
-                "  backtrace differs from what's already on file.\n");
+                "  Async read did not complete successfully. The thunk prints the\n"
+                "  raw completionStatus on any non-success -- 0xE0008020 is\n"
+                "  kIOFireWireBusReset (generation mismatch; a bus reset likely\n"
+                "  raced the command). If the process crashed instead of reaching\n"
+                "  this line, that is IOKit's latent error-completion bug -- see\n"
+                "  Async/Legacy/README.md's \"Runtime-verified\" rounds 1-11.\n");
         }
     } else {
         std::printf(

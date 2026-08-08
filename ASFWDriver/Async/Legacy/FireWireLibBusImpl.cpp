@@ -480,11 +480,14 @@ extern "C" void ReadCallbackThunk(void* refcon, IOReturn completionStatus) {
     std::unique_ptr<PendingRead> ctx(raw);
     ctx->owner->UnregisterInFlight(ctx->handle);
 
-    // TODO(legacy-port): temporary bring-up diagnostic -- see ReadBlock()'s
-    // submission-side print. Surfaces the raw completion code without
-    // needing a debugger attached.
-    std::fprintf(stderr, "[FireWireLibBus] ReadCallbackThunk: completionStatus=0x%08x\n",
-                 static_cast<unsigned>(completionStatus));
+    // Anomaly-only (happy path confirmed on real hardware, round eleven):
+    // a clean run prints nothing here, so any line means a real non-success
+    // completion -- e.g. kIOFireWireBusReset 0xE0008020, the status behind
+    // rounds 1-10.
+    if (completionStatus != kIOReturnSuccess) {
+        std::fprintf(stderr, "[FireWireLibBus] ReadCallbackThunk: completionStatus=0x%08x\n",
+                     static_cast<unsigned>(completionStatus));
+    }
 
     AsyncStatus status = MapCompletionStatus(completionStatus);
     uint32_t transferred = 0;
@@ -507,15 +510,12 @@ extern "C" void ReadCallbackThunk(void* refcon, IOReturn completionStatus) {
         ctx->callback(status, payload);
     }
 
-    // TODO(legacy-port): Release() deliberately skipped -- see README's
-    // "Runtime-verified" section. First real test crashed inside this exact
-    // call (GPFLT); leading theory is IOKit's own completion delivery
-    // already drops its reference to the command by the time our callback
-    // runs, making a second Release() here a use-after-free. Leaks one
-    // IOFireWireLibCommandRef per read until this is confirmed one way or
-    // the other -- harmless for this one-shot diagnostic process, not
-    // acceptable for the production driver.
-    // (*ctx->command)->Release(ctx->command);
+    // Release restored (round eleven): rounds 4-5 already proved the crash
+    // blamed on this call reproduced identically with it commented out, and
+    // round ten found the real cause (error-path completions from a
+    // wrong-bus failOnReset generation). We own the ref Create*Command
+    // returned; nothing releases it on our behalf.
+    (*ctx->command)->Release(ctx->command);
 }
 
 extern "C" void WriteCallbackThunk(void* refcon, IOReturn completionStatus) {
@@ -527,8 +527,11 @@ extern "C" void WriteCallbackThunk(void* refcon, IOReturn completionStatus) {
     std::unique_ptr<PendingWrite> ctx(raw);
     ctx->owner->UnregisterInFlight(ctx->handle);
 
-    std::fprintf(stderr, "[FireWireLibBus] WriteCallbackThunk: completionStatus=0x%08x\n",
-                 static_cast<unsigned>(completionStatus));
+    // Anomaly-only -- see the matching comment in ReadCallbackThunk().
+    if (completionStatus != kIOReturnSuccess) {
+        std::fprintf(stderr, "[FireWireLibBus] WriteCallbackThunk: completionStatus=0x%08x\n",
+                     static_cast<unsigned>(completionStatus));
+    }
 
     AsyncStatus status = MapCompletionStatus(completionStatus);
     if (ctx->cancelFlag && ctx->cancelFlag->load()) {
@@ -539,9 +542,8 @@ extern "C" void WriteCallbackThunk(void* refcon, IOReturn completionStatus) {
         ctx->callback(status, std::span<const uint8_t>{});
     }
 
-    // TODO(legacy-port): Release() skipped -- see the matching comment and
-    // rationale in ReadCallbackThunk().
-    // (*ctx->command)->Release(ctx->command);
+    // Release restored -- see the matching comment in ReadCallbackThunk().
+    (*ctx->command)->Release(ctx->command);
 }
 
 extern "C" void LockCallbackThunk(void* refcon, IOReturn completionStatus) {
@@ -553,8 +555,11 @@ extern "C" void LockCallbackThunk(void* refcon, IOReturn completionStatus) {
     std::unique_ptr<PendingLock> ctx(raw);
     ctx->owner->UnregisterInFlight(ctx->handle);
 
-    std::fprintf(stderr, "[FireWireLibBus] LockCallbackThunk: completionStatus=0x%08x\n",
-                 static_cast<unsigned>(completionStatus));
+    // Anomaly-only -- see the matching comment in ReadCallbackThunk().
+    if (completionStatus != kIOReturnSuccess) {
+        std::fprintf(stderr, "[FireWireLibBus] LockCallbackThunk: completionStatus=0x%08x\n",
+                     static_cast<unsigned>(completionStatus));
+    }
 
     AsyncStatus status = MapCompletionStatus(completionStatus);
     std::array<uint8_t, 4> oldValueBE{};
@@ -591,9 +596,12 @@ extern "C" void LockCallbackThunk(void* refcon, IOReturn completionStatus) {
         ctx->callback(status, std::span<const uint8_t>{oldValueBE.data(), responseBytes});
     }
 
-    // TODO(legacy-port): Release() skipped -- see the matching comment and
-    // rationale in ReadCallbackThunk().
-    // (*ctx->command)->Release(ctx->command);
+    // Release restored -- see the matching comment in ReadCallbackThunk().
+    // Release is declared (shared GUTS macro) with the generic
+    // IOFireWireLibCommandRef self type; C++ won't implicitly convert the
+    // CompareSwap-specific ref back, so cast explicitly (same underlying
+    // COM object -- see the matching cast comment in Lock()).
+    (*ctx->command)->Release(reinterpret_cast<IOFireWireLibCommandRef>(ctx->command));
 }
 
 } // namespace
@@ -744,13 +752,6 @@ AsyncHandle FireWireLibBusImpl::ReadBlock(FW::Generation generation, FW::NodeId 
     ctx->cancelFlag = std::make_shared<std::atomic<bool>>(false);
 
     const ::FWAddress appleAddr = ToAppleAddress(address, nodeId);
-    // TODO(legacy-port): temporary bring-up diagnostic for the null-owner
-    // refcon mystery (README's "Runtime-verified" section) -- remove once
-    // resolved. Cross-check this pointer against whatever
-    // LogUnexpectedNullOwner (or a successful completion) reports for the
-    // same handle.
-    std::fprintf(stderr, "[FireWireLibBus] ReadBlock: submitting refcon=%p handle=%u\n",
-                 static_cast<void*>(ctx.get()), handle.value);
     // Round ten: the command's failOnReset generation must be the *target
     // device's* bus generation, not the local node's. On a two-controller
     // Mac those are different buses whose counters drift independently, so
@@ -827,9 +828,6 @@ AsyncHandle FireWireLibBusImpl::WriteBlock(FW::Generation generation, FW::NodeId
     ctx->cancelFlag = std::make_shared<std::atomic<bool>>(false);
 
     const ::FWAddress appleAddr = ToAppleAddress(address, nodeId);
-    // TODO(legacy-port): see the matching diagnostic in ReadBlock().
-    std::fprintf(stderr, "[FireWireLibBus] WriteBlock: submitting refcon=%p handle=%u\n",
-                 static_cast<void*>(ctx.get()), handle.value);
     // Session's own bus generation, not the local node's -- see the
     // matching round-ten comment in ReadBlock().
     const UInt32 sessionGeneration = session->BusGeneration(currentGeneration);
@@ -920,9 +918,6 @@ AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeI
     ctx->cancelFlag = std::make_shared<std::atomic<bool>>(false);
 
     const ::FWAddress appleAddr = ToAppleAddress(address, nodeId);
-    // TODO(legacy-port): see the matching diagnostic in ReadBlock().
-    std::fprintf(stderr, "[FireWireLibBus] Lock: submitting refcon=%p handle=%u\n",
-                 static_cast<void*>(ctx.get()), handle.value);
     // v2, not v3 -- see the matching comment in ReadBlock(). v2 already has
     // DidLock()/Locked() ("available in v2 and newer" per IOFireWireLib.h's
     // own doc on IOFireWireCompareSwapCommandInterface_t); only

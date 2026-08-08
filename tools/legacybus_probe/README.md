@@ -38,18 +38,23 @@ Info Block quadlet 1 — checks discovery, the device-session open, and the
 read/generation plumbing end-to-end (first PASS: 2026-08-08, quadlet 0
 `0x0404faa6`, quadlet 1 `0x31333934`).
 
-**Update after real-hardware testing:** the primary read path now goes
-through `IOFireWireLib`'s *synchronous* `Read()` (`TrySynchronousRead()` in
-`main.cpp`), not `FireWireLibBusImpl::ReadBlock()`. Five rounds of testing
-against a real device found a genuine, non-deterministic crash inside
-IOKit's own async-command completion dispatch — present regardless of
-interface version or what the completion callback does, so external to
-this backend's own code (full trail in `ASFWDriver/Async/Legacy/README.md`'s
-"Runtime-verified" section). Rather than keep guessing at that crash one
-variable at a time, this tool now tests the addressing/discovery questions
-above through a code path that doesn't touch the buggy machinery at all.
-`FireWireLibBusImpl::ReadBlock()`/`Lock()` are still exercised, but only
-opt-in via `--test-async` — see that section below.
+**Update after real-hardware testing:** the primary read path goes through
+`IOFireWireLib`'s *synchronous* `Read()` (`TrySynchronousRead()` in
+`main.cpp`), not `FireWireLibBusImpl::ReadBlock()`. Historical reason: five
+rounds of testing against a real device hit a crash inside IOKit's own
+async-command completion dispatch. Round ten root-caused it — the backend
+submitted every command with the *local* controller's `failOnReset`
+generation while the device sat on this Mac's other controller, so every
+async command completed `kIOFireWireBusReset` (`0xE0008020`) in-kernel
+without touching the wire, and IOKit's *error*-completion dispatch
+mishandles exactly that (`CFRelease` on the raw status). Round eleven
+confirmed the fix: async reads complete clean with data identical to the
+sync path. The sync path stays the default because it answers the
+discovery/read questions with the fewest moving parts;
+`FireWireLibBusImpl::ReadBlock()`/`Lock()` are exercised opt-in via
+`--test-async`. IOKit's error-path bug is latent, not fixed — a genuine
+bus reset racing a command can still land on it. Full trail in
+`ASFWDriver/Async/Legacy/README.md`'s "Runtime-verified" section.
 
 **The synchronous test runs *before* `FireWireLibBusImpl::Open()` — the
 order is load-bearing.** `Open()` arms an `IOFireWireDevice` matching
@@ -116,12 +121,15 @@ there's truly no hardware.
 
 Off by default. Exercises `FireWireLibBusImpl::ReadBlock()` — the real
 `CreateReadCommand`/`Submit`/completion-callback path, as opposed to the
-synchronous `Read()` the default test uses. This is the path with the open,
-non-deterministic IOKit crash (see `ASFWDriver/Async/Legacy/README.md`'s
-"Runtime-verified" section) — expect it might still crash the process. Pass
-it once the synchronous result above is already in hand, so a crash here
-doesn't cost you the more important answer. `--test-lock` (see below) only
-runs when this is also given, since `Lock()` shares the same machinery.
+synchronous `Read()` the default test uses. Confirmed working end-to-end
+since round eleven (the historical crash was our own wrong-bus `failOnReset`
+generation forcing error completions into IOKit's buggy error dispatch —
+see the update paragraph above). A clean run prints no thunk lines at all;
+any `completionStatus=` line is a real non-success completion. IOKit's
+error-path bug stays latent, so a crash here is still possible if a real
+bus reset races the command — the sync result above is never at risk from
+it. `--test-lock` (see below) only runs when this is also given, since
+`Lock()` shares the same machinery.
 
 ### `--test-lock`
 

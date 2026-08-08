@@ -488,6 +488,31 @@ reset racing an in-flight command can still route a completion down the
 same path, so the crash stays latent until that error path is understood
 or guarded. **Not yet retested.**
 
+**Eleventh round, same day: retest PASS — the round-ten chain confirmed on
+every predicted point, and the async path works.** `--node 1 --test-async`:
+both async quadlets completed `completionStatus=0x00000000` with data
+byte-identical to the sync path (`0x0404faa6`, `0x31333934`), negotiated
+speed reported a real `S400` (the silent S100 fallback gone, as
+predicted), no crash — the first successful async completions this backend
+has ever had. The five-crash saga closes: our wrong-bus `failOnReset`
+generation guaranteed `kIOFireWireBusReset` error completions, and IOKit's
+error-completion dispatch is what crashed; with the generation right,
+submit → wire → callback → data all work. Cleanup applied on the strength
+of this run: `Release()` restored in all three completion thunks (rounds
+4–5 already exonerated it — the crash reproduced identically with it
+commented out — and we own the ref `Create*Command` returns; the Lock
+thunk needs an explicit cast back to the generic `IOFireWireLibCommandRef`
+since `Release` is declared with that self type); `completionStatus`
+prints gated anomaly-only (a clean run prints no thunk lines; any line is
+a real non-success); submit-side refcon diagnostics removed — the round-2
+null-owner artifact is retroactively attributed (plausibly, not provably)
+to the same error-path memory corruption. **Not yet retested after this
+cleanup**; the restored `Release()` is the single new variable, and a
+`--test-async --test-lock` run would cover both it and the still-untested
+CompareSwap path in one shot. With the error-path trigger gone, retrying
+the `_v3` interfaces (for `SetMaxPacketSpeed`/speed support) is now a
+live option rather than a dead end — `_v3`'s guilt was never proven.
+
 Also observed, real and unresolved, but not (as far as we can tell) the
 cause of the above: this Mac has **two independent FireWire controllers**
 (`system_profiler SPFireWireDataType` shows two separate `FireWire Bus:`
