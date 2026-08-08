@@ -170,6 +170,23 @@ struct NodeSession {
         opened = true;
 
         (*device)->AddCallbackDispatcherToRunLoop(device, runLoop);
+        // AddCallbackDispatcherToRunLoop only installs the run loop event
+        // source ("must be called before callback notifications... can
+        // function", IOFireWireLib.h:835-842) -- it does not itself turn
+        // notifications on. NotificationIsOn's doc (IOFireWireLib.h:827)
+        // makes the scope explicit: "callback notifications for this
+        // interface", i.e. every callback registered against this device
+        // interface, including CreateReadCommand/CreateWriteCommand/
+        // CreateCompareSwapCommand completions -- not just bus-reset or
+        // isoch-specific notifications. Skipping this crashed inside
+        // IOKit's own completion dispatch (IODispatchCalloutFromCFMessage)
+        // on a real device on first real-hardware testing, before our
+        // callback was ever reached.
+        if (!(*device)->TurnOnNotification(device)) {
+            error = "TurnOnNotification failed -- command completions would go unnoticed";
+            Close();
+            return false;
+        }
         return true;
     }
 

@@ -181,3 +181,47 @@ macro it came from (`IOFIREWIRELIBCOMMAND_C_GUTS*` → generic
 `IOFireWireLibCommandRef`; a struct's own body → that struct's specific
 ref), not just whether the call "looks like" it should work on the object
 you have in hand.
+
+## Runtime-verified
+
+2026-08-08, `tools/legacybus_probe` against a real device (a Weiss INT_202)
+on 10.15 x86_64:
+
+- `Open()`, the local device-interface session, and node discovery via the
+  `"FireWire Node ID"` registry property all confirmed working — `--node 1`
+  correctly resolved a real session (no `kHardwareError`).
+- The first attempted `ReadBlock()` segfaulted, **inside IOKit's own
+  completion dispatch** — `IODispatchCalloutFromCFMessage` → `CFRelease` on
+  a bad pointer, called from the mach-port run loop source, with no frame
+  for `ReadCallbackThunk` anywhere in the backtrace. The kernel-side
+  completion arrived; IOKit corrupted something routing it to us, before
+  our own code ever ran.
+- Root cause: `NodeSession::Open()` called `AddCallbackDispatcherToRunLoop`
+  (which only installs the run loop event source — "must be called before
+  callback notifications... can function", but doesn't itself turn them on)
+  and never called the separate `TurnOnNotification()` needed to actually
+  activate them. `NotificationIsOn`'s doc (`IOFireWireLib.h:827`) is
+  explicit that this gate covers "callback notifications for this
+  interface" generally — not just bus-reset or isoch-specific
+  notifications, which is what `tools/dclprobe` exercises (it only ever
+  calls `TurnOnNotification` on the isoch *channel* object, a separate,
+  unrelated gate — it never issues async command-object reads/writes, so
+  this gap was invisible there). Fixed: `NodeSession::Open()` now calls
+  `TurnOnNotification()` right after `AddCallbackDispatcherToRunLoop` and
+  fails `Open()` if it returns false.
+
+Not yet retested after the fix — next real-hardware run is what confirms it.
+
+Also observed, real and unresolved, but not (as far as we can tell) the
+cause of the above: this Mac has **two independent FireWire controllers**
+(`system_profiler SPFireWireDataType` shows two separate `FireWire Bus:`
+entries — built-in plus a Thunderbolt dock). `Open()` binds to whichever
+`IOFireWireLocalNode` `IOServiceGetMatchingService` happens to return first,
+and `ResolveRemoteSession`'s `IOServiceMatching("IOFireWireDevice")` scan
+has no bus/controller scoping at all — it matches by low-6-bit node number
+alone across every controller on the system. On a single-controller Mac
+(the G5) this can't matter; here it means a resolved session could in
+principle belong to a different physical bus than `local`, with its
+generation checked against the wrong bus. Needs fixing before this backend
+can be trusted on a multi-controller Mac, but is a separate issue from the
+notification crash above.
