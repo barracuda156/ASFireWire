@@ -6,7 +6,19 @@
 #include <functional>
 #include <span>
 #include <type_traits>
+
+// IOReturn and the err_system/err_sub encoding it's built from (iokit_family_err,
+// sys_iokit, sub_iokit_*) are the same Mach/IOKit error-code convention in both
+// headers -- DriverKit's is a curated subset of the full IOKit one, not a
+// different ABI. ASFW_LEGACY_HOST selects the plain-IOKit path for non-DriverKit
+// targets (e.g. the IOFireWireLib-backed legacy port, see Async/Legacy/), where
+// <DriverKit/IOReturn.h> isn't available at all. Unverified on real hardware --
+// confirm on first legacy build.
+#if defined(ASFW_LEGACY_HOST)
+#include <IOKit/IOReturn.h>
+#else
 #include <DriverKit/IOReturn.h>
+#endif
 
 // Forward declaration - we'll define FWAddress helpers before FWAddress uses them
 namespace ASFW::Async {

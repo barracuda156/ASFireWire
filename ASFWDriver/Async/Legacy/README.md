@@ -1,0 +1,137 @@
+# Async/Legacy — IFireWireBus over IOFireWireLib
+
+Concrete `ASFW::Async::IFireWireBus` implementation for the legacy-macOS port
+(10.6 PPC, 10.15 x86_64), backed by `IOFireWireLib` instead of ASFW's own OHCI
+transport. See `[[legacy-macos-port]]` memory and `tools/dclprobe/README.md`
+for the port's overall plan and the isoch probe that gates it.
+
+`FireWireLibBusImpl` is a second production implementation of
+`Async/Interfaces/IFireWireBus{Ops,Info}.hpp`, sitting next to the OHCI-backed
+`FireWireBusImpl` (`ASFWDriver/Async/FireWireBusImpl.{hpp,cpp}`). Everything
+above the interface — `Bus/`, `ConfigROM/`, `Discovery/`, `Protocols/AVC`,
+`Protocols/SBP2`, `DeviceProfiles/` — is unmodified; only the object that gets
+constructed at the composition root changes per target.
+
+**This directory is not yet wired into any build.** It's Mac-only (IOKit,
+CoreFoundation, `IOFireWireLib`) and cannot compile in this repo's Linux
+CMake/CI environment. Per `[[exclude-dont-delete]]`, gate it in with a build
+condition when the legacy target's CMake/build setup is defined — don't delete
+it if that lands later than this code does.
+
+## Why one device interface per node
+
+`IOFireWireLib.h`'s own header doc (`IOFireWireLib.CFPlugInProj/IOFireWireLib.h:41-54`,
+vendored under `references/`) says the plugin is created against
+*"a reference to the IOKit registry entry of the kernel object (usually of
+type `IOFireWireDevice`) representing the device of interest"* — i.e. one
+`IOFireWireLibDeviceRef` per node, not one shared session for the whole bus.
+`Read`/`Write`/`ReadQuadlet`/`CreateReadCommand`/etc. all take a `device`
+parameter documented as *"the service used to create the device interface...
+obtained by calling `GetDevice()`"* (`IOFireWireLib.h:906-1120`) — so the
+target node is fixed by which service you opened against, not passed in
+per-call.
+
+`FireWireLibBusImpl` therefore keeps a session pool:
+
+- One session opened against `IOFireWireLocalNode` (same match dclprobe uses)
+  for `GetGeneration()`/`GetLocalNodeID()` (`GetBusGeneration` +
+  `GetLocalNodeIDWithGeneration`, `IOFireWireLib.h:1610-1634`).
+- One session per remote node, opened against its `IOFireWireDevice` service.
+  Discovered two ways: an `IOServiceAddMatchingNotification` watcher (primary
+  path, populates the map as nodes appear/depart) and a synchronous
+  `IOServiceGetMatchingServices` fallback inside `ResolveSession()` for a node
+  requested before its notification has been drained — real Config-ROM
+  scanning right after a bus reset can easily race the notification queue.
+  Node number comes from the `"FireWire Node ID"` registry property Apple's
+  kext sets on each device (`IOFireWireFamily.kmodproj/IOFireWireDevice.cpp:686`,
+  full 16-bit `nodeID` including bus bits — `fNodeID = info->fAddr.nodeID`).
+
+`FWAddress.nodeID` for an outgoing command is built as `0xFFC0 | node6`, the
+same local-bus convention already used throughout ASFW's OHCI path (see
+`Controller/ControllerTypes.hpp:49`, `Protocols/SBP2/SBP2WireFormats.hpp:220-225`).
+`0xFFC0` = bus `0x3FF` ("local bus", IEEE 1212 CSR convention) with the node
+bits cleared.
+
+## Op mapping
+
+| `IFireWireBusOps` | IOFireWireLib | Notes |
+|---|---|---|
+| `ReadBlock` | `CreateReadCommand` (iid `kIOFireWireReadCommandInterfaceID_v3`) + `Submit` | Heap buffer sized to `length`, freed on completion. `GetTransferredBytes` handles short reads. `SetMaxPacketSpeed` before `Submit` (v3 addition, `IOFireWireLib.h:3111-3139`). |
+| `WriteBlock` | `CreateWriteCommand` (`..._v3`) + `Submit` | `data` is copied into a heap buffer immediately (contract only requires it survive the call), matching `IOFireWireLib.h`'s own `SetBuffer`-copies-by-default note. |
+| `Lock(kCompareSwap)` | `CreateCompareSwapCommand` (`kIOFireWireCompareSwapCommandInterfaceID_v3`) + `Submit`, then `Locked(cmd, &old)` | `operand` decoded as big-endian `[compare(4)‖new(4)]` per the interface doc; `old` re-encoded big-endian into the response payload regardless of `DidLock()`, matching existing call sites (`Protocols/AVC/PCRSpace.cpp:176-188` infers success by comparing the returned old value itself, not by trusting a status code). `DidLock()==false` still maps to `AsyncStatus::kLockCompareFail` for callers that do check it. |
+| `Lock(anything else)` | **not implemented** | IOFireWireLib's public device interface only exposes `CompareSwap` (extTcode 0x2) — no generic lock for `kMaskSwap`/`kFetchAdd`/etc. Completes with `kHardwareError`. Checked every `Lock()` call site in the tree (`grep -rn "LockOp::"`): all of them — `PCRSpace`, `CMPClient`, `ProtocolRegisterIO`, `IRMClient`, `ROMScanSessionIRM` — pass `kCompareSwap` only, so this is a real API gap, not a functional regression. |
+| `Cancel` | command's own `Cancel(reason)` | Our own callback thunk overrides the eventual completion status to `kAborted` when the entry is marked cancelled, so the contract's "exactly once, with `kAborted`" holds regardless of what `IOFireWireLib` itself reports for a cancelled command. |
+| `GetSpeed` | `GetSpeedToNode` on that node's own session (`IOFireWireLib.h:1649-1660`) | Falls back to `S100` on error, per the interface's documented default. |
+| `HopCount` | **not implemented** — always `UINT32_MAX` | `IOFireWireLib`'s public API doesn't expose the self-ID tree/topology graph needed for a real BFS (that's `TopologyManager`'s job on the OHCI path, fed by ASFW's own self-ID parsing, which doesn't run on this backend). `UINT32_MAX` is the interface's own documented "unknown" value — not a guess. Deferred; see below. |
+| `GetGapCount` | not overridden — inherits the interface's default `63` | Explicitly documented as the "conservative unoptimised value"; no IOFireWireLib call surfaces the live gap count. |
+
+Generation guard: every op reads `GetBusGeneration()` on the LOCAL session up
+front and completes with `kStaleGeneration` (posted via a zero-delay
+`CFRunLoopTimer`, never inline) if it doesn't match the caller's generation —
+same behaviour as the OHCI-backed `FireWireBusImpl`.
+
+## Toolchain constraints (same as `tools/dclprobe`)
+
+No ObjC, no blocks, no libdispatch. `IOFireWireLib` is entirely block-free
+(verified across all 23 public headers per the dclprobe README), so every
+callback here is a plain `extern "C"` C function pointer with a heap-allocated
+context passed as `refCon` — the same trampoline pattern documented in
+`[[ppc-toolchain-constraints]]`. `UInt32`/`FWAddress`/`IOFWSpeed` are used at
+every `IOFireWireLib` boundary (never `uint32_t*` cast through it) for the
+same strict-aliasing reason dclprobe calls out.
+
+## What's verified vs. inferred
+
+Nothing in this directory has been compiled yet — unlike `dclprobe`, which was
+built and run against real SDKs on both targets before its README was written.
+Treat every row below as inference from the vendored `IOFireWireLib.h` header
+doc and Apple's kext source (`references/IOFireWireFamily/`, APSL) until a
+real build says otherwise:
+
+1. **`FWAddress.nodeID` convention for a per-device session.** The header doc
+   says pass `GetDevice()` back as the `device` param for "device relative"
+   addressing but doesn't spell out what `FWAddress.nodeID` should be when
+   `self` is already bound to one specific remote node. `0xFFC0 | node6` is
+   ASFW's own established local-bus convention (see table above) and is
+   almost certainly also what the kext expects, but hasn't been checked
+   against a real `IOFireWireDevice` session.
+2. **`v3` command interfaces on the 10.6 SDK.** dclprobe confirmed the `v6`
+   *device* interface exists on 10.6; the `_v3` *command* sub-interfaces
+   (`SetMaxPacketSpeed`, `GetAckCode`/`GetResponseCode`) are a much smaller,
+   older addition and very likely present, but that's inference, not a
+   verified fact yet.
+3. **`"FireWire Node ID"`/`"GUID"` registry property names and format**,
+   sourced from the kext's own `setProperty` call sites rather than a public
+   header — kext-internal implementation detail, not guaranteed API, though
+   stable across the kext's history in the vendored source.
+4. **Thread safety of calling `Submit()`/`Cancel()` off the run loop's own
+   thread.** Assumed safe (each call is a `mach_msg` round trip to the user
+   client) with our own `std::mutex` protecting the session/in-flight maps;
+   not confirmed against Apple docs or hardware.
+
+## Deferred
+
+- **`HopCount`** — would need the self-ID tree, either by teaching this
+  backend to walk the `IOFireWireDevice` parent/child IORegistry tree the kext
+  publishes, or by accepting the interface's `UINT32_MAX` "unknown" answer
+  permanently on this backend. Not attempted here.
+- **Node-appeared/departed events feeding ASFW's own `Discovery/`.** The
+  IOKit matching-notification watcher built here is a natural future source
+  for that (the kext already does self-ID discovery; ASFW's own topology
+  discovery over `IFireWireBus` reads Config ROM, it doesn't need to
+  rediscover *that a node exists*), but `IFireWireBus` has no such
+  notification method today and this pass doesn't add one.
+- **`Close()` teardown ordering.** `Close()` requests cancellation of every
+  in-flight command before tearing down sessions, but `Cancel()` only *asks* —
+  a completion already in flight when `Close()` runs can still land after
+  sessions are gone. Good enough for process-exit teardown (the whole process
+  goes away with it); not safe yet for a `Close()` that's expected to be
+  followed by reopening the same `FireWireLibBusImpl` or by other work
+  continuing on the same run loop.
+- **Build wiring.** No CMake/Makefile target yet. Needs a decision on how the
+  ~52k lines of upper stack get built for this target at all — in particular,
+  `AsyncTypes.hpp`'s `<DriverKit/IOReturn.h>` was the only DriverKit
+  dependency in the `IFireWireBus` include chain itself (now gated behind
+  `ASFW_LEGACY_HOST`, see `Async/AsyncTypes.hpp`), but the wider upper-stack
+  subsystems (`Protocols/`, `ConfigROM/`, `DeviceProfiles/`, …) haven't been
+  audited for their own DriverKit includes yet.

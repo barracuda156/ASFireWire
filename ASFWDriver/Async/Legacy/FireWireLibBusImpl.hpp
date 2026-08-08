@@ -1,0 +1,75 @@
+#pragma once
+#include "../Interfaces/IFireWireBus.hpp"
+
+#include <memory>
+#include <string>
+
+namespace ASFW::Async::Legacy {
+
+/**
+ * @brief Concrete IFireWireBus implementation over IOFireWireLib, for the
+ *        legacy-macOS port (10.6 PPC / 10.15 x86_64).
+ *
+ * Sibling of the OHCI-backed `Async::FireWireBusImpl`: same interface,
+ * different transport. Where `FireWireBusImpl` delegates to ASFW's own
+ * OHCI async engine, this delegates to `IOFireWireFamily`'s userspace
+ * library (`IOFireWireLib`) — see `README.md` in this directory for the
+ * per-node device-interface design and what's inferred vs. verified.
+ *
+ * Mac-only: pulls in IOKit/CoreFoundation/IOFireWireLib in the .cpp. This
+ * header stays Apple-type-free (pImpl) so it can at least be *declared*
+ * from portable code; the .cpp cannot build outside macOS.
+ */
+class FireWireLibBusImpl final : public IFireWireBus {
+  public:
+    FireWireLibBusImpl();
+    ~FireWireLibBusImpl() override;
+
+    FireWireLibBusImpl(const FireWireLibBusImpl&) = delete;
+    FireWireLibBusImpl& operator=(const FireWireLibBusImpl&) = delete;
+
+    /**
+     * @brief Open the local FireWire node and start watching for remote nodes.
+     *
+     * Must be called on a thread whose CFRunLoop will be serviced regularly
+     * afterward (e.g. via `CFRunLoopRun()`/`CFRunLoopRunInMode()`) — every
+     * completion callback, and the node-discovery matching notifications,
+     * are delivered through that run loop. `ReadBlock`/`WriteBlock`/`Lock`
+     * themselves may be called from any thread (see README's thread-safety
+     * caveat).
+     *
+     * @param error Set to a human-readable message on failure.
+     * @return true on success.
+     */
+    [[nodiscard]] bool Open(std::string& error);
+
+    /// Cancels in-flight operations, closes every node session, and stops
+    /// watching for device matches. Safe to call from Close-only state.
+    void Close();
+
+    // IFireWireBusOps
+    AsyncHandle ReadBlock(FW::Generation generation, FW::NodeId nodeId, FWAddress address,
+                          uint32_t length, FW::FwSpeed speed,
+                          InterfaceCompletionCallback callback) override;
+    AsyncHandle WriteBlock(FW::Generation generation, FW::NodeId nodeId, FWAddress address,
+                           std::span<const uint8_t> data, FW::FwSpeed speed,
+                           InterfaceCompletionCallback callback) override;
+    AsyncHandle Lock(FW::Generation generation, FW::NodeId nodeId, FWAddress address,
+                     FW::LockOp lockOp, std::span<const uint8_t> operand, uint32_t responseLength,
+                     FW::FwSpeed speed, InterfaceCompletionCallback callback) override;
+    bool Cancel(AsyncHandle handle) override;
+
+    // IFireWireBusInfo
+    FW::FwSpeed GetSpeed(FW::NodeId nodeId) const override;
+    uint32_t HopCount(FW::NodeId nodeA, FW::NodeId nodeB) const override;
+    FW::Generation GetGeneration() const override;
+    FW::NodeId GetLocalNodeID() const override;
+    // GetGapCount() not overridden: inherits IFireWireBusInfo's documented
+    // conservative default (63) -- IOFireWireLib exposes no live gap count.
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace ASFW::Async::Legacy
