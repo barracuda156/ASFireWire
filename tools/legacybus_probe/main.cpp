@@ -27,14 +27,23 @@
 //
 // What the default (synchronous) path settles, if it works (see
 // ASFWDriver/Async/Legacy/README.md's "verified vs. inferred" list):
-//   1. The FWAddress.nodeID = 0xFFC0|node6 local-bus addressing convention
-//      for a per-device session -- checked by reading a real node's Config
-//      ROM Bus Info Block and comparing quadlet 1 against the fixed "1394"
-//      magic every compliant node must return there.
-//   2. Node discovery via the "FireWire Node ID" registry property --
+//   1. Node discovery via the "FireWire Node ID" registry property --
 //      checked implicitly: if --node resolves to a session at all (rather
 //      than a "no device" error), the property read and node-number decode
 //      work.
+//   2. The device-session open + synchronous read + generation plumbing,
+//      end-to-end against real hardware.
+// What it deliberately does NOT settle (learned after the first PASS,
+// 2026-08-08): the FWAddress.nodeID = 0xFFC0|node6 convention. For a read
+// created against a device service (the non-NULL `device` param), the
+// kernel takes the target node from the IOFireWireDevice nub itself and
+// IGNORES FWAddress.nodeID -- IOFWAsyncCommand::initAll sets
+// fNodeID from device->getNodeIDGeneration() (IOFWAsyncCommand.cpp:105),
+// and only the absolute path (`device == 0` -> isAbs,
+// IOFireWireUserClient.cpp:2818) reads devAddress.nodeID
+// (IOFWAsyncCommand.cpp:159). So on every per-device path the field is
+// moot; it only matters if the backend ever issues absolute reads through
+// the local-node session, which nothing exercises yet.
 //
 // --test-lock is opt-in (and requires --test-async) and, by construction,
 // cannot corrupt device state: it reads the target quadlet first and then
@@ -599,17 +608,23 @@ int main(int argc, char** argv) {
     std::printf("\n-- verdict (synchronous Read(), the primary test) --\n");
     if (syncReadOk && syncMagicMatched) {
         std::printf(
-            "  PASS: quadlet 1 matches the \"1394\" magic. The\n"
-            "  FWAddress.nodeID=0xFFC0|node6 addressing convention and node\n"
-            "  discovery for node %d are confirmed working end-to-end via the\n"
-            "  synchronous Read() path.\n",
+            "  PASS: quadlet 1 matches the \"1394\" magic. Node discovery via\n"
+            "  the \"FireWire Node ID\" property, the device-session open, and\n"
+            "  the synchronous Read()/generation plumbing are confirmed working\n"
+            "  end-to-end for node %d against real hardware.\n"
+            "  NOTE: this does NOT validate FWAddress.nodeID -- per-device\n"
+            "  reads are routed by the IOFireWireDevice nub and the kernel\n"
+            "  ignores that field (IOFWAsyncCommand.cpp:105; only the absolute\n"
+            "  device==NULL path at :159 consumes it). See main.cpp's header\n"
+            "  comment.\n",
             opts.node);
     } else if (syncReadOk && !syncMagicMatched) {
         std::printf(
             "  READ SUCCEEDED BUT MAGIC DID NOT MATCH: the transaction completed\n"
             "  (so the transport path works) but returned the wrong bytes --\n"
-            "  suspect the FWAddress.nodeID convention (0xFFC0|node6) is wrong\n"
-            "  for a per-device session, or --node doesn't name a real node.\n");
+            "  suspect addressHi/addressLo or a noncompliant device ROM. It\n"
+            "  cannot be FWAddress.nodeID: the kernel ignores that field on\n"
+            "  per-device reads (see main.cpp's header comment).\n");
     } else {
         std::printf(
             "  FAIL: the synchronous read never succeeded. Double check --node\n"

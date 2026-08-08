@@ -88,13 +88,25 @@ Treat every row below as inference from the vendored `IOFireWireLib.h` header
 doc and Apple's kext source (`references/IOFireWireFamily/`, APSL) until a
 real build says otherwise:
 
-1. **`FWAddress.nodeID` convention for a per-device session.** The header doc
-   says pass `GetDevice()` back as the `device` param for "device relative"
-   addressing but doesn't spell out what `FWAddress.nodeID` should be when
-   `self` is already bound to one specific remote node. `0xFFC0 | node6` is
-   ASFW's own established local-bus convention (see table above) and is
-   almost certainly also what the kext expects, but hasn't been checked
-   against a real `IOFireWireDevice` session.
+1. **`FWAddress.nodeID` convention for a per-device session — RESOLVED
+   2026-08-08, and the answer is "moot", not "confirmed".** After the first
+   end-to-end PASS (round nine below), reading Apple's kext source settled
+   what the wire test alone could not distinguish: for any command created
+   against a device service (the non-NULL `device` param — every per-device
+   path this backend uses), the kernel takes the target node from the
+   `IOFireWireDevice` nub itself and **ignores `FWAddress.nodeID`** —
+   `IOFWAsyncCommand::initAll` sets `fNodeID` from
+   `device->getNodeIDGeneration()` (`IOFWAsyncCommand.cpp:105`, refreshed
+   per generation at `:255-256`); only the absolute path (`device == 0` →
+   `isAbs`, `IOFireWireUserClient.cpp:2818`) consumes `devAddress.nodeID`
+   (`IOFWAsyncCommand.cpp:159`). Consequences: (a) this backend cannot get
+   per-device addressing wrong, and node renumbering across bus resets is
+   handled by the kext, not by our node-number bookkeeping; (b) the
+   `0xFFC0 | node6` value we build is harmless but decorative on these
+   paths; (c) the convention only becomes load-bearing if this backend ever
+   issues *absolute* reads through the local-node session (e.g. scanning a
+   node that has no `IOFireWireDevice` object) — that path is real in the
+   API but still completely unexercised here.
 2. **`v3` command interfaces — compiles clean on both SDKs, unreliable at
    runtime on 10.15, no longer used.** `_v3`'s UUIDs and struct layouts
    (`SetMaxPacketSpeed`, `GetAckCode`/`GetResponseCode`) are genuinely
@@ -409,6 +421,30 @@ an `ioreg` round trip. **Not yet retested.** Design note this exposes,
 worth revisiting: while this backend is open it exclusively holds every
 `IOFireWireDevice` on the system — hostile to any coexisting FireWire
 client and unscoped across controllers (see the paragraph below).
+
+**Ninth round, same day: retest of the round-eight reorder — PASS, the
+first successful end-to-end read this backend has ever completed against a
+real device.** `./legacybus_probe --node 1` on the 10.15 mini, Weiss kext
+still unloaded: quadlet 0 returned `0x0404faa6` (a well-formed BIB header:
+`bus_info_length=4`, `crc_length=4`, `crc=0xfaa6`) and quadlet 1 returned
+`0x31333934` — the `"1394"` magic, exact. This also closes the loop on
+round eight's diagnosis: same machine, same node, same bus state — the
+only change was running the sync test before `FireWireLibBusImpl` exists,
+and the exclusive-access failure vanished. What the PASS proves: node
+discovery via `"FireWire Node ID"`, the device-session open sequence, and
+the synchronous read + generation plumbing, all end-to-end. What it does
+*not* prove: the `FWAddress.nodeID` convention — post-PASS source reading
+showed the kernel ignores that field on every per-device path (see item 1
+of "What's verified vs. inferred" above for the full resolution and
+citations); the wire result would have been identical for any value of the
+field. Also noteworthy: `localNodeID=1` coexisting with a successfully
+read `IOFireWireDevice` whose property is also node 1 means the device
+almost certainly sits on the *other* of this Mac's two controllers — nub
+routing is why the read worked anyway, and why the multi-controller
+scoping gap (next paragraph) stayed invisible. Remaining open tracks: the
+async completion-dispatch crash (external to this backend, needs a new
+information source), 10.6/PPC still untested with a device attached, and
+the two items below.
 
 Also observed, real and unresolved, but not (as far as we can tell) the
 cause of the above: this Mac has **two independent FireWire controllers**

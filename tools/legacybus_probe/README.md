@@ -21,8 +21,12 @@ inference, not fact, and neither can be settled by compiling:
 
 1. **`FWAddress.nodeID = 0xFFC0 | node6`** — the local-bus addressing
    convention used for every `ReadBlock`/`WriteBlock`/`Lock` targeting a
-   per-device session. If this is wrong, reads either time out or come back
-   with the wrong data.
+   per-device session. **Resolved 2026-08-08 as moot, not confirmed:** the
+   kernel routes per-device commands by the `IOFireWireDevice` nub and
+   ignores `FWAddress.nodeID` entirely (`IOFWAsyncCommand.cpp:105`; only
+   the absolute `device == NULL` path at `:159` consumes it) — so this test
+   *cannot* validate the field, and no per-device op depends on it. See the
+   `Async/Legacy` README's "verified vs. inferred" item 1.
 2. **Node discovery via the `"FireWire Node ID"` registry property** — read
    straight out of kext source, not a public header. If the property name or
    its decode is wrong, `ResolveRemoteSession` never finds any node and every
@@ -30,7 +34,9 @@ inference, not fact, and neither can be settled by compiling:
 
 Reading a real node's Config ROM and checking it against the one thing every
 compliant FireWire node is required to return — the `"1394"` magic at Bus
-Info Block quadlet 1 — checks both at once, unambiguously.
+Info Block quadlet 1 — checks discovery, the device-session open, and the
+read/generation plumbing end-to-end (first PASS: 2026-08-08, quadlet 0
+`0x0404faa6`, quadlet 1 `0x31333934`).
 
 **Update after real-hardware testing:** the primary read path now goes
 through `IOFireWireLib`'s *synchronous* `Read()` (`TrySynchronousRead()` in
@@ -138,12 +144,15 @@ no-op-by-construction property holds regardless of address.
 The **first** verdict block (synchronous `Read()`) is the one that matters
 by default:
 
-- **PASS** — quadlet 1 matched `"1394"`. The `FWAddress` addressing
-  convention and node discovery are confirmed working end-to-end for that
-  node, independent of the async path's crash.
+- **PASS** — quadlet 1 matched `"1394"`. Node discovery, the device-session
+  open, and the synchronous read/generation plumbing are confirmed working
+  end-to-end for that node, independent of the async path's crash. (Not a
+  statement about `FWAddress.nodeID` — the kernel ignores that field on
+  per-device reads; see "Why this exists" item 1.)
 - **read succeeded, magic didn't match** — the transaction round-tripped (so
-  transport works) but returned the wrong bytes. Suspect the
-  `0xFFC0 | node6` addressing convention first.
+  transport works) but returned the wrong bytes. Suspect
+  `addressHi`/`addressLo` or a noncompliant ROM — it cannot be
+  `FWAddress.nodeID`, which the kernel ignores on this path.
 - **FAIL, read never completed** — check the printed error. Most likely no
   `IOFireWireDevice` was found for `--node`; double-check the node number
   and that a device is actually attached.
