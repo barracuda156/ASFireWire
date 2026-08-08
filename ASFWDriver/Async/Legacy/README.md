@@ -333,6 +333,25 @@ the addressing convention is settled independently of the async bug, which
 can then be chased separately (or deferred) without blocking everything
 else that depends on it.
 
+**Sixth round, same day: the synchronous path itself has a bug — a real
+finding, but not about IOKit.** First run crashed on an unrelated `FWAddress`
+name collision (`main.cpp` now includes `IOFireWireLib.h` directly, which
+declares its own global `FWAddress` typedef — fixed by renaming ASFW's local
+alias). Second run compiled and ran without crashing at all — real progress
+— but `TrySynchronousRead()` failed both quadlets with
+`kIOReturnExclusiveAccess` (`0xe00002c5`, decoded via
+`err_sub=0`/`sub_iokit_common`). Root cause: `legacybus_probe`'s own test
+sequence called `bus.GetSpeed(targetNode)` *before* the synchronous test,
+which opens the target node's device exclusively inside
+`FireWireLibBusImpl` (via `ResolveRemoteSession`) and never closes it until
+`bus.Close()` at the very end of `main()` — so `TrySynchronousRead()`'s own,
+separate open of the same node correctly got rejected by IOKit. Two opens in
+the same process colliding with each other, not a finding about the device,
+`IOFireWireLib`, or the addressing convention. Fixed: `GetSpeed()` is now
+only called inside the (still opt-in) `--test-async` block, after the
+synchronous test has already opened, read, and closed its own handle.
+**Not yet retested with this fix.**
+
 Also observed, real and unresolved, but not (as far as we can tell) the
 cause of the above: this Mac has **two independent FireWire controllers**
 (`system_profiler SPFireWireDataType` shows two separate `FireWire Bus:`

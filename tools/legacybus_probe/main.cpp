@@ -383,9 +383,18 @@ int main(int argc, char** argv) {
     }
 
     const FW::NodeId targetNode{static_cast<uint8_t>(opts.node)};
-    const FW::FwSpeed speed = bus.GetSpeed(targetNode);
     std::printf("\n-- node %d --\n", opts.node);
-    std::printf("  negotiated speed: %s\n", FW::SpeedName(speed));
+
+    // speed is resolved later, only if --test-async runs -- NOT here. Calling
+    // bus.GetSpeed(targetNode) opens node's device exclusively inside
+    // FireWireLibBusImpl (via ResolveRemoteSession) and never closes it until
+    // bus.Close() at the very end of main(). Doing that before
+    // TrySynchronousRead() below made its own, separate open of the same
+    // node fail with kIOReturnExclusiveAccess (0xe00002c5) -- not a real
+    // finding about the device or the addressing convention, just this
+    // harness's own two opens colliding with each other. First real-hardware
+    // instance of this: 2026-08-08.
+    FW::FwSpeed speed = FW::FwSpeed::S100;
 
     // -- Config ROM Bus Info Block, via a SYNCHRONOUS Read() ------------------
     //
@@ -429,7 +438,9 @@ int main(int argc, char** argv) {
     // Off by default -- see --test-async in --help. This is the path with
     // the open, non-deterministic IOKit crash.
     if (opts.testAsync) {
-    std::printf("\n-- --test-async: FireWireLibBusImpl::ReadBlock() --\n");
+    speed = bus.GetSpeed(targetNode);
+    std::printf("\n-- --test-async: FireWireLibBusImpl::ReadBlock() (negotiated speed: %s) --\n",
+               FW::SpeedName(speed));
     const AsfwFWAddress romHeaderAddr{AsfwFWAddress::AddressParts{.addressHi = 0xFFFF, .addressLo = 0xF0000400}};
     const AsfwFWAddress romMagicAddr{AsfwFWAddress::AddressParts{.addressHi = 0xFFFF, .addressLo = 0xF0000404}};
 
