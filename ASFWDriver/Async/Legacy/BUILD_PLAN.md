@@ -199,6 +199,74 @@ runtime-verified `FireWireLibBusImpl` backend on the two legacy targets
   one-line pointer to this plan in CLAUDE.md's architecture notes if the
   build lands.
 
+## A1 output — M1 file set (frozen 2026-08-08)
+
+Closure walk from the M1 roots (script method: resolve `#include "…"`
+transitively, auto-pair each .hpp with its .cpp): **66 files, 17 .cpp** —
+manifest committed as `legacy/sources.mk`. No `Scheduling/`, `Service/`,
+`Testing/` (beyond the stub header), or Async-core files are reachable.
+
+**Game-changing discovery — `tests/mocks/DriverKit/` is a complete vendored
+DriverKit header tree** (22 headers, each either forwarding to
+`Testing/HostDriverKitStubs.hpp` or standalone), already used by the CMake
+tests via a plain include path (`tests/CMakeLists.txt:22`). `IOReturn.h`
+there is a full standalone copy with **real ABI-identical error values**
+(same `err_system(0x38)`/`iokit_common_err` arithmetic as IOKit);
+`IOLib.h` maps IOLock→std::mutex, IORecursiveLock/IORWLock likewise,
+IOLog→stderr, IOSleep→std::this_thread, OSSynchronizeIO→atomic fence, and
+has both endianness branches. **Consequence: the legacy build resolves
+`<DriverKit/…>` via `-I tests/mocks` and B2's gating scope collapses** to
+whatever B1 identifies as needing *real* IOKit instead of the mock
+(expected: only the `ASFW_LEGACY_HOST` gates that already exist, which
+must not double-define against the mock — that reconciliation IS the B1
+deliverable now).
+
+**FSM dispatch seam (A1 question answered):** `ROMScanner`/`ROMReader`
+take `OSSharedPtr<IODispatchQueue>` **defaulting to nullptr**
+(`ROMScanner.hpp:76`, `ROMReader.hpp:75`); the stub `IODispatchQueue` has
+`DispatchAsync(std::function)`/`DispatchAsyncAfter`. No `Scheduling/`
+dependency exists. B1 decides: nullptr direct-dispatch vs a CFRunLoop-
+pumped queue object (B3's scope shrinks accordingly — `ITimerScheduler`
+is only needed for M2/AVC, not M1).
+
+**A2 resolved (with A1's walk):** `ROMScanSessionIRM.cpp` implements
+`ROMScanSession` member functions invoked from `ROMScanSession.cpp:538`
+behind `params_.doIRMCheck` — it stays in the manifest for the link;
+legacy composition roots pass `doIRMCheck=false` (the legacy OS's kext is
+the IRM actor; ASFW must not second-guess bus policy on a bus it doesn't
+own). Its `Bus/` includes pull only type headers (`TopologyManager.hpp`
+declaration, `SelfIDCapture.hpp`, `IRMTypes.hpp`); `topology_` is a
+by-value `Driver::TopologySnapshot` and no `TopologyManager::` symbol is
+referenced from `ConfigROM/Remote/*.cpp` — `TopologyManager.cpp` is NOT
+in the manifest.
+
+**Exclusion table** (all build-level; zero source deletions):
+
+| Excluded | Reason |
+|---|---|
+| `ConfigROM/Local/*` (Builder, Stager, MemoryMapView) | Local-ROM staging = OHCI shadow registers (`Hardware/`); the legacy OS's kext publishes the local ROM |
+| `ConfigROM/ConfigROMBuilder.hpp`, `ConfigROM/ConfigROMStager.hpp` | Facade headers for the Local/ set |
+| `ConfigROM/Local/ConfigROMBuilderUsageTest.cpp` | In-tree test file, not part of any production set |
+| `Bus/*` except `Role/RolePolicy.{hpp,cpp}`, `TopologyTypes.hpp`, `TopologyManager.hpp` (decl-only), `SelfIDCapture.hpp`, `IRM/IRMTypes.hpp` | Bus policy is the legacy OS kext's job; only type headers ride along |
+| `Controller/*` except `ControllerTypes.hpp` | Types only |
+| `Protocols/*` | M2 (AVC needs pseudo-address-space backend surface first) |
+| `Scheduling/*`, `Service/*`, `Diagnostics/*`, `Snapshot/*`, `UserClient/*`, `Hardware/*`, `Isoch/*`, `Phy/*`, `Audio/*`, Async core | Unreachable from M1 roots (verified by closure walk) |
+
+Kept with a note: `Bus/Role/RolePolicy.{hpp,cpp}` — reachable via a
+`ROMScanner.hpp:18` include whose symbols the scanner never names
+(vestigial-looking); kept because it is pure logic with zero DriverKit
+surface, cheaper than an include edit. Candidate for later cleanup.
+
+**Known landmines for the D-loop** (pre-registered so D1 doesn't
+improvise): (1) `tests/mocks/DriverKit/IOLib.h:~470` declares
+`typedef void (^IOCallOnceBlock)(void)` — blocks syntax, unparseable by
+PPC GCC; the M1 set calls `IOCallOnce` **zero** times (verified by grep),
+so the fix is gating that typedef+function, not porting blocks. (2)
+`mocks/IOLib.h` includes `<DriverKit/IOTypes.h>` but the mocks tree has
+**no `IOTypes.h`** — on test hosts it falls through to the real SDK; on
+legacy targets it will not resolve. A tiny mock `IOTypes.h` (or a gate)
+is required — B1 decides which, D1 applies it.
+
 ## Ground Rules for Sonnet sessions
 
 1. Work only tasks tagged [SONNET]; read this whole file first.
