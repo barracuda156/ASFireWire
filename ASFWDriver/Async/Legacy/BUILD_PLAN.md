@@ -267,6 +267,88 @@ so the fix is gating that typedef+function, not porting blocks. (2)
 legacy targets it will not resolve. A tiny mock `IOTypes.h` (or a gate)
 is required — B1 decides which, D1 applies it.
 
+## B1 output — platform-seam mapping (frozen 2026-08-08)
+
+**Mode definition.** The legacy build defines `ASFW_LEGACY_HOST`, does
+**not** define `ASFW_HOST_TEST`, and puts `-I tests/mocks -I .` on the
+include path so `<DriverKit/…>` resolves to the vendored mock tree. The
+stub master-gate is widened (edit 1 below) so the mocks' forwarding
+headers produce real definitions under the legacy macro; individual
+`#ifdef ASFW_HOST_TEST` sites keep their per-site meaning and are widened
+ONLY where listed.
+
+**Per-primitive table (M1 closure):**
+
+| Primitive | Legacy resolution |
+|---|---|
+| `IOReturn` / error codes | **Real `<IOKit/IOReturn.h>` everywhere** — mock defers to it under the legacy macro (edit 2); matches the three pre-existing `ASFW_LEGACY_HOST` gates; no double definitions |
+| `IOLock`/`IORecursiveLock`/`IORWLock` | mock IOLib std::mutex/shared_mutex shims — keep-stub (production-adequate in a userspace process) |
+| `IOSleep`/`IODelay` | mock IOLib `std::this_thread` — keep-stub |
+| `IOLog` | mock IOLib stderr — keep-stub |
+| `OSSynchronizeIO` | atomic fence — keep-stub (no MMIO exists in the M1 set) |
+| `OSSharedPtr` | stub class — keep-stub |
+| `IODispatchQueue` | **nullptr in the M1 composition root**; `ScheduleNextQuadlet`'s trampoline drains inline re-entrancy-safe (edit 4); stub type exists only so the code compiles |
+| `IOTimerDispatchSource`/`OSAction`/`IOBufferMemoryDescriptor`/`IOMemoryMap`/`IODMACommand` | declaration-only via mocks/stubs (reached through `SelfIDCapture.hpp` members); **forbidden as runtime primitives in M1** |
+| `os_log` family | stderr shim via B4 (10.6 has no `<os/log.h>` — introduced 10.12) |
+| `mach_time` | real `<mach/mach_time.h>` (present on 10.6+) |
+| Blocks (`^{}`) | forbidden on PPC GCC — `__BLOCKS__`-gate typedefs, plain-lambda branch at call sites (the stub queue takes `std::function`, so lambdas are the natural form) |
+
+**Dispatch decisions (settle the A1 open questions):** the M1 composition
+root passes `dispatchQueue = nullptr` and `doIRMCheck = false`.
+`DispatchDelayed`'s **non-test** nullptr branch (IOSleep-based) is kept
+for legacy deliberately — the test branch drops retry-backoff delays,
+and immediate stale-generation retry spins are a real hardware risk.
+**B3 (timer scheduler) confirmed deferred to M2.**
+
+**B2 edit list (complete; nothing else changes):**
+
+1. `Testing/HostDriverKitStubs.hpp:8` — widen the master gate:
+   `#ifdef ASFW_HOST_TEST` → `#if defined(ASFW_HOST_TEST) || defined(ASFW_LEGACY_HOST)`
+   (and its matching `#endif` comment at :458).
+2. `tests/mocks/DriverKit/IOReturn.h` — insert at top:
+   `#if defined(ASFW_LEGACY_HOST) && defined(__APPLE__)` →
+   `#include <IOKit/IOReturn.h>` → `#else` → existing body → `#endif`.
+3. `tests/mocks/DriverKit/IOLib.h` — (a) the `<DriverKit/IOTypes.h>`
+   include: legacy branch includes `<IOKit/IOTypes.h>` instead;
+   (b) wrap the `IOCallOnceBlock` typedef + `IOCallOnce` function in
+   `#if defined(__BLOCKS__)` … `#endif` (M1 calls it zero times —
+   verified).
+4. `ConfigROM/Remote/ROMReader.cpp:220` — widen the trampoline gate to
+   `#if defined(ASFW_HOST_TEST) || defined(ASFW_LEGACY_HOST)` (the FSM
+   depends on non-recursive dispatch; the bare `task()` in the `#else` is
+   the dext-only path).
+5. Block-literal call sites `ROMReader.cpp:248`,
+   `ROMScanSession.cpp:179`, `ROMScanSession.cpp:216`: add
+   `#if defined(ASFW_LEGACY_HOST)` → `queue->DispatchAsync([captured]{ (*captured)(); });`
+   (for the :216 site keep the IOSleep/IODelay body inside the lambda) →
+   `#else` → existing block literal → `#endif`. Unreachable at M1 runtime
+   (queue is null) but must parse on PPC GCC.
+6. Create `tests/mocks/DriverKit/IOMemoryMap.h` containing exactly
+   `#pragma once` + `#include "HostDriverKitStubs.hpp"` (same one-line
+   forwarding form as `mocks/DriverKit/IODispatchQueue.h`) — needed by
+   `Bus/SelfIDCapture.hpp`'s `#else` branch; the mocks tree lacks it
+   today (tests fall through to the real SDK, legacy targets cannot).
+7. **Leave unchanged** (verified correct as-is):
+   `ROMScanSession.cpp:190` (legacy takes the `#else` IOSleep branch on
+   purpose), `Logging/LogRing.cpp:12` (else-branch resolves via mocks),
+   the include-gates `ROMReader.hpp:14` / `ROMScanner.hpp:8` /
+   `SelfIDCapture.hpp:10` (else-branches resolve via mocks once edit 1
+   lands).
+
+**B4 spec (Logging):** `Logging/Logging.hpp:3` includes `<os/log.h>`
+unconditionally — gate it: `#if defined(ASFW_LEGACY_HOST)` branch defines
+the shim (`typedef struct asfw_legacy_os_log_s* os_log_t;`,
+`typedef uint8_t os_log_type_t;`, `#define OS_LOG_DEFAULT ((os_log_t)0)`,
+and `os_log_with_type(log, type, fmt, ...)` → strip os_log
+`%{…}` annotations then `fprintf(stderr, …)` — an annotation stripper
+already exists, see `LogRing.hpp:374` ("%{public}s" → "%s"); reuse it,
+never fprintf a raw `%{`-annotated format, printf treats `%{` as an
+invalid conversion). The `OS_LOG_TYPE_*` / `os_log_info` / `os_log_error`
+fallback macros already `#ifndef`-guard in `Logging.hpp:15-40` and
+inherit the shim unchanged. `Logging.cpp`'s `MakeCategory` already
+returns `OS_LOG_DEFAULT` (dexts have no `os_log_create`) — no edit.
+Report any os_log call site the shim cannot cover; do not improvise.
+
 ## Ground Rules for Sonnet sessions
 
 1. Work only tasks tagged [SONNET]; read this whole file first.
