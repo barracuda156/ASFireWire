@@ -1,0 +1,215 @@
+# Legacy-Port Build Wiring — Implementation Plan
+
+Plan owner: Fable (Claude). Mechanical tasks are delegated to Sonnet-tier
+sessions; every task below is tagged **[FABLE]** (judgment / design /
+review) or **[SONNET]** (mechanical, with verbatim instructions). A Sonnet
+session pointed at this file should work ONLY its own tagged tasks and obey
+the Ground Rules at the bottom.
+
+Goal: compile and run the ASFW *upper stack* (~30k lines: `ConfigROM/`,
+`Discovery/`, `DeviceProfiles/`, later `Protocols/`) over the
+runtime-verified `FireWireLibBusImpl` backend on the two legacy targets
+(10.15 x86_64 clang, 10.6 PPC MacPorts GCC). The OHCI transport
+(`Hardware/`, `Isoch/`, `Bus/`, `Async/` minus `Interfaces/`+`Legacy/`) is
+**excluded from the build, never deleted** (see `[[exclude-dont-delete]]`).
+
+## Milestones
+
+- **M1 — `tools/legacyscan`:** full Config ROM scan (`ROMScanner` FSM),
+  parse, `ConfigROMStore`, unit-directory discovery, `DeviceProfiles`
+  match of the Weiss INT_202, on both targets. In set: `ConfigROM/`
+  (minus `Local/` — local-ROM staging is OHCI shadow-register work the
+  legacy OS's own kext already does), `Discovery/`, `DeviceProfiles/`,
+  `Common/`, `Logging/`, `Async/Interfaces` + `Async/Legacy`, a legacy
+  `ITimerScheduler`.
+- **M2 — AVC:** `Protocols/AVC` (FCP needs *inbound* writes → pseudo
+  address spaces via `IOFireWireLib::CreatePseudoAddressSpace` — new
+  backend surface, Fable-only).
+- **M3 — SBP-2:** address spaces + ORB semantics. Not planned in detail
+  yet.
+- **Out of scope:** `Protocols/DV` (isoch; NuDCL transmit is parked per
+  `tools/dclprobe/README.md`), `Audio/`, `Bus/`, `Isoch/`, `Hardware/`,
+  `Controller/` (except type-only headers), `UserClient/`, `Snapshot/`,
+  `Diagnostics/` (M1 does not need metrics).
+
+## Ground facts (surveyed 2026-08-08, do not re-derive)
+
+- Subsystem sizes / files with DriverKit includes: Protocols 18670/18,
+  ConfigROM 5025/14, Discovery 2456/3, DeviceProfiles 734/0, Common
+  1453/5, Logging 1851/3, Scheduling 445/4, Service 1032/3.
+- The substitution point holds: `ROMReader`/`ROMScanner` take
+  `Async::IFireWireBus&` (`ROMReader.hpp:74`, `ROMScanner.hpp:74`).
+- The upper stack already compiles off-DriverKit for host tests via
+  `Testing/HostDriverKitStubs.hpp` (whole file inside
+  `#ifdef ASFW_HOST_TEST`), which already contains the big-endian/PPC
+  byte-order branch. It still includes `<DriverKit/IOReturn.h>` and
+  `<DriverKit/IOLib.h>` — those two includes need the `ASFW_LEGACY_HOST`
+  gate treatment (the pattern already exists in `Async/AsyncTypes.hpp`,
+  `Common/FWCommon.hpp`, `Common/ASFWIOReturn.hpp`).
+- DriverKit API usage in the M1 set (occurrence counts):
+  IOLock family ~330, os_log family ~100, OSSharedPtr 65,
+  IODispatchQueue 41, OSAction 23, IOTimerDispatchSource 23, IOSleep 15,
+  IOMemoryMap 15, IOBufferMemoryDescriptor 13, OSSynchronizeIO 6.
+  The memory-descriptor/map/sync users are concentrated in files already
+  excluded from M1 (`ConfigROM/Local/ConfigROMStager` → `Hardware/`,
+  SBP-2 `AddressSpaceManager`).
+- Known boundary crossings needing triage (full list in the Phase-A
+  output): `ConfigROM/Local/ConfigROMStager.cpp` → `Hardware/` (exclude);
+  `ConfigROM/Remote/ROMScanSessionIRM.cpp` → `Bus/TopologyManager`+IRM
+  (triage: the legacy OS's kext owns IRM); `ROMScanner.hpp` →
+  `Controller/ControllerTypes.hpp` + `Bus/Role/RolePolicy.hpp`
+  (types-only? verify); `Protocols/DV` → `Hardware/OHCIEventCodes.hpp`
+  (excluded with DV).
+
+## Strategy (decided; do not relitigate in sub-tasks)
+
+1. **Third build mode `ASFW_LEGACY_HOST`**, alongside dext (DriverKit) and
+   `ASFW_HOST_TEST` (CMake tests). It reuses `HostDriverKitStubs.hpp` for
+   type shims where the stub is production-adequate (e.g. std::mutex-backed
+   locks), and maps to real IOKit/CF primitives where it is not (timers,
+   logging, sleep). Per-primitive mapping is Phase-B output — no ad-hoc
+   choices in later tasks.
+2. **Build system: plain Makefile + sources manifest**, same
+   `?=`-everywhere packager contract as `tools/legacybus_probe/Makefile`
+   (proven on both targets, MacPorts-friendly, no new toolchain deps on
+   10.6). CMake stays test-only. Layout: `legacy/sources.mk` (manifest,
+   committed) + `legacy/Makefile` building `libasfwlegacy.a`; tools link
+   the archive.
+3. **Compile loop runs on the user's hardware** — no macOS SDK exists in
+   the agent sandbox on either tier. Agents edit; the user builds and
+   pastes errors; round-trip via `git archive` tarballs as established.
+4. **All cuts are build-level** (file not in manifest). Source deletions
+   are forbidden; `#if` gates only where a file is genuinely shared
+   between modes.
+
+## Phase A — Scope lock
+
+- **A1 [FABLE] Freeze the M1 file set.** Walk the include closure from the
+  M1 roots (`ROMScanner`, `ROMReader`, `ConfigROMParser`,
+  `ConfigROMStore`, `Discovery/*`, `DeviceProfiles/*`), decide every
+  boundary crossing (exclude / gate / small refactor), and commit
+  `legacy/sources.mk` plus an exclusion table (file → reason) appended to
+  this document. Also verify how `ROMScanner::ScheduleAdvanceFSM`
+  dispatches (which scheduler/queue seam it needs).
+- **A2 [FABLE] Triage `ROMScanSessionIRM` and `Bus/` type dependencies.**
+  Decide whether M1 scanning works without the IRM session (expected: yes
+  — the legacy kext owns IRM/bus policy; wire-compat rule says we must
+  NOT duplicate bus-policy actors on a bus the OS already manages).
+
+## Phase B — Platform seam
+
+- **B1 [FABLE] Per-primitive mapping table.** For each API in the ground
+  facts list: keep-stub / map-to-IOKit / map-to-CF / forbid-in-M1-set.
+  Includes the decision on how `HostDriverKitStubs.hpp` is shared between
+  `ASFW_HOST_TEST` and `ASFW_LEGACY_HOST` without duplicating it, and the
+  `os_log`-on-10.6 answer (no os_log before 10.12 — expected: fprintf
+  sink behind the existing `Logging/` seam). Output: table appended here.
+- **B2 [SONNET] Apply include gates.** Blocked by B1. Instructions:
+  1. Read the three existing gates first and copy their pattern exactly:
+     `Async/AsyncTypes.hpp`, `Common/FWCommon.hpp`,
+     `Common/ASFWIOReturn.hpp` (search `ASFW_LEGACY_HOST` in each).
+  2. For every file listed in the B1 output table as "gate", wrap its
+     `<DriverKit/...>` includes in the identical `#if` structure. Do not
+     invent new macros, do not reorder other includes, do not touch any
+     code outside the include block.
+  3. Verify with:
+     `grep -rn "include <DriverKit" <M1 dirs>` — every hit must be inside
+     a gate; paste the grep output into your report.
+  4. Do NOT commit; deliver the diff for Fable review (Ground Rules).
+- **B3 [FABLE] Legacy `ITimerScheduler` over CFRunLoop timers.** New small
+  implementation next to `FireWireLibBusImpl` (same run-loop model the
+  backend already uses); needed by `AVCDiscovery`/`FCPTransport` (M2) and
+  possibly the ROMScanner FSM dispatch (per A1 finding).
+- **B4 [SONNET] Logging legacy backend.** Blocked by B1. Instructions:
+  1. Read `Logging/Logging.hpp` and its existing `ASFW_HOST_TEST` branch.
+  2. Add the `ASFW_LEGACY_HOST` branch exactly per the B1 table row for
+     os_log (expected: fprintf-to-stderr sink with the same message
+     format; no new features, no timestamps beyond what the seam already
+     prints).
+  3. Report every call site the branch does not cover instead of
+     improvising around it.
+
+## Phase C — Build wiring proper
+
+- **C1 [SONNET] Author `legacy/Makefile` + wire `legacy/sources.mk`.**
+  Blocked by A1, B1. Instructions:
+  1. Template: `tools/legacybus_probe/Makefile`. Preserve the contract
+     comment block and every `?=` (CXX, CXXSTD=c++23, CXXFLAGS, CPPFLAGS,
+     LDFLAGS, ARCHFLAGS, PREFIX, DESTDIR, INSTALL). Required-by-source
+     flags stay separate and appended at use sites, exactly as the
+     template does.
+  2. `PROBE_CXXFLAGS` equivalent must define `-DASFW_LEGACY_HOST` and
+     `-I` the repo root (sources use `../..`-relative includes; verify
+     against two sample files from the manifest and note what you chose).
+  3. Build `libasfwlegacy.a` from `$(LEGACY_SOURCES)` included from
+     `sources.mk`; objects mirrored under `build-legacy/` (never beside
+     sources); `ar rcs` + `ranlib`. Provide `all`, `clean`, `install`
+     (lib + headers not required for M1 — lib only).
+  4. Deliverable: the Makefile, a `make -n` transcript showing the
+     command lines it would run (that is the only verification possible
+     off-macOS), and a note of any manifest file whose object name would
+     collide (duplicate basenames across dirs — if found, use
+     path-mirrored object names, which the template does not need but
+     this multi-dir build does).
+- **C2 [SONNET] Point `tools/legacybus_probe` at the library.** Blocked by
+  C1. Instructions: replace its direct compile of
+  `FireWireLibBusImpl.cpp` with linking `libasfwlegacy.a` IF AND ONLY IF
+  the archive contains that object per C1's manifest; otherwise leave the
+  probe untouched and say so. Keep the standalone fallback path working
+  (`make STANDALONE=1` keeping today's behavior) so the probe never
+  acquires a hard dependency on the library build.
+
+## Phase D — Compile loop (user hardware; both targets)
+
+- **D1 [SONNET] Mechanical compile-error fixes, 10.15 then 10.6.**
+  Iterative; the user pastes error logs. Allowed fixes: missing std
+  includes; `ASFW_LEGACY_HOST` gate misses following the B2 pattern;
+  manifest add/remove of files that A1's table already classified;
+  GCC-pedantry of the trivially-safe kind (missing `typename`, explicit
+  `this->` in dependent bases) — each with a one-line note. Everything
+  else — template/CRTP errors, endianness, anything suggesting a layer
+  crossing, any error whose fix would edit more than the erroring line's
+  immediate context — STOP and hand to D2 with the log.
+- **D2 [FABLE] Structural compile fixes.** Everything D1 escalates.
+  Expected hot spots: GCC-16-vs-clang divergence in C++23 usage,
+  `Service/DriverContext` coupling if any M1 file drags it in, and the
+  `Scheduling/` seam.
+
+## Phase E — `legacyscan` harness
+
+- **E1 [FABLE] Design + implement `tools/legacyscan`.** Composition root:
+  `FireWireLibBusImpl` + `SpeedPolicy` + `ROMScanner` + `ConfigROMStore` +
+  parser + `DeviceProfiles` match; prints the full ROM/unit tree for every
+  discovered node. This is where the round-8/round-10 backend gaps
+  (eager-open, controller scoping) get revisited if they bite.
+- **E2 [FABLE] Runtime rounds on both machines.** Same
+  round/trail/tarball methodology as rounds 1–13; trail continues in this
+  directory's README.
+
+## Phase F — Docs and closure
+
+- **F1 [SONNET] Doc updates.** Blocked by E2. Instructions: add a "Legacy
+  build" section to this directory's README (build commands, targets,
+  what M1 covers) and a `tools/legacyscan/README.md` following
+  `tools/legacybus_probe/README.md`'s structure. Content outline will be
+  provided by Fable in the task description at the time; do not write
+  claims about runtime behavior that the E2 trail does not contain.
+- **F2 [FABLE] Review, memory, CLAUDE.md pointer.** Fable reviews every
+  Sonnet diff before it is committed, updates project memory, and adds a
+  one-line pointer to this plan in CLAUDE.md's architecture notes if the
+  build lands.
+
+## Ground Rules for Sonnet sessions
+
+1. Work only tasks tagged [SONNET]; read this whole file first.
+2. **Never** delete a source file, move code across layer boundaries, or
+   edit `project.yml`/dext build settings. The transport stays excluded,
+   not removed.
+3. Follow the referenced existing pattern *exactly*; if the pattern does
+   not cover a case you hit, stop and report — do not improvise.
+4. No commits: deliver diffs + the verification output the task asks for.
+   Fable reviews and commits (F2).
+5. You cannot compile (no macOS SDK in the sandbox). Do not claim
+   "builds"; the only acceptable verification is the one the task
+   specifies (greps, `make -n`, reports).
+6. Reference the task ID (A1…F2) in your report.
