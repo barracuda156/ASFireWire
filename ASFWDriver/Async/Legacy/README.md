@@ -513,6 +513,31 @@ CompareSwap path in one shot. With the error-path trigger gone, retrying
 the `_v3` interfaces (for `SetMaxPacketSpeed`/speed support) is now a
 live option rather than a dead end — `_v3`'s guilt was never proven.
 
+**Twelfth round, same day: cleanup retest PASS — `Release()` confirmed
+safe, anomaly-only telemetry works, and CompareSwap round-trips the wire.**
+`--node 1 --test-async --test-lock`: sync and async reads both PASS with
+**zero** thunk lines (`ReadCallbackThunk` ran twice and `LockCallbackThunk`
+once, all with the restored `Release()` — no crash, so the round-4 theory
+is conclusively dead). The lock's single anomaly line did exactly its job:
+`completionStatus=0xe0008017` = `kIOFireWireResponseBase 0xE0008010 +
+kFWResponseAddressError 7` — "Address not valid in target device"
+(`IOFireWireFamilyCommon.h:316`). That is a *real 1394 response from the
+device*: the compare-swap went out on the wire, the Weiss parsed it and
+rejected a lock against its read-only Config ROM header with a proper
+response code, and the completion flowed back cleanly (mapped to
+`kHardwareError`, reported, no crash). The probe README had pre-registered
+exactly this class of result as a pass for the mechanism (it predicted
+type-error; the device chose address-error — both are legitimate
+rejections, and which one a device sends is its own policy). Still never
+exercised anywhere: `WriteBlock()`/`WriteCallbackThunk` (the probe has no
+write test), a *successful* lock (`DidLock`/`Locked` readback — needs a
+writable target, e.g. `BANDWIDTH_AVAILABLE` `0xF0000220`, meaningful only
+if the device is IRM-capable per its bus-options `irmc` bit), and 10.6/PPC
+with a device. With those caveats, everything this probe was built to
+answer is answered: discovery, session open, sync read, async read,
+generation handling, speed resolution, and the lock machinery are all
+runtime-verified against real hardware.
+
 Also observed, real and unresolved, but not (as far as we can tell) the
 cause of the above: this Mac has **two independent FireWire controllers**
 (`system_profiler SPFireWireDataType` shows two separate `FireWire Bus:`
