@@ -119,8 +119,12 @@ real build says otherwise:
    `_v2` everywhere (`Read`/`Write`/`CompareSwap` commands), which the
    header documents as already having everything actually used here.
    Whether `_v3` is unreliable specifically on 10.15, or on this exact
-   machine, or always — not established; simply not used anymore. 10.6
-   still hasn't been runtime-tested with a device attached at all.
+   machine, or always — not established; simply not used anymore (and
+   round ten later showed the crash's real trigger was our own wrong-bus
+   generation, so `_v3`'s guilt was never proven). **10.6/PPC runtime:
+   verified 2026-08-08 (round thirteen)** — the v6 device interface and
+   `_v2` command interfaces work end-to-end against a real device on the
+   G5, with output byte-identical to 10.15.
 3. **`"FireWire Node ID"`/`"GUID"` registry property names and format**,
    sourced from the kext's own `setProperty` call sites rather than a public
    header — kext-internal implementation detail, not guaranteed API, though
@@ -537,6 +541,25 @@ with a device. With those caveats, everything this probe was built to
 answer is answered: discovery, session open, sync read, async read,
 generation handling, speed resolution, and the lock machinery are all
 runtime-verified against real hardware.
+
+**Thirteenth round, same day: 10.6/PPC with the same device — full PASS,
+byte-identical to 10.15.** `--node 0 --test-async --test-lock` on the G5
+(the Weiss is node 0 there; the G5's phantom second PHY holds node 1 and
+the Mac is root at node 2): sync PASS, async PASS with zero thunk lines,
+negotiated speed S400, and the lock rejected with the same on-the-wire
+`0xe0008017` address-error. Identical quadlets (`0x0404faa6`,
+`0x31333934`) on a big-endian PPC and a little-endian x86 machine — the
+byte-order handling across IOFireWireLib, the buffer path, and the hex
+reporting is consistent end-to-end. This closes the last "inferred" item's
+runtime half: the v6 device interface and `_v2` command interfaces
+demonstrably work on the 10.6 runtime, not just its SDK headers, and the
+restored `Release()` is safe on both targets. One asymmetry to keep in
+mind: the G5 is single-controller, so the wrong-bus-generation trigger
+(round ten) *cannot* occur there — 10.6's error-completion dispatch has
+therefore never been exercised and its crash behavior is unknown, not
+known-good. The backend's full runtime matrix is otherwise green on both
+targets: discovery, session open, sync+async read, generation, speed, and
+lock machinery.
 
 Also observed, real and unresolved, but not (as far as we can tell) the
 cause of the above: this Mac has **two independent FireWire controllers**
