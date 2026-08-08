@@ -464,6 +464,12 @@ extern "C" void ReadCallbackThunk(void* refcon, IOReturn completionStatus) {
     std::unique_ptr<PendingRead> ctx(raw);
     ctx->owner->UnregisterInFlight(ctx->handle);
 
+    // TODO(legacy-port): temporary bring-up diagnostic -- see ReadBlock()'s
+    // submission-side print. Surfaces the raw completion code without
+    // needing a debugger attached.
+    std::fprintf(stderr, "[FireWireLibBus] ReadCallbackThunk: completionStatus=0x%08x\n",
+                 static_cast<unsigned>(completionStatus));
+
     AsyncStatus status = MapCompletionStatus(completionStatus);
     uint32_t transferred = 0;
     if (status == AsyncStatus::kSuccess) {
@@ -485,7 +491,15 @@ extern "C" void ReadCallbackThunk(void* refcon, IOReturn completionStatus) {
         ctx->callback(status, payload);
     }
 
-    (*ctx->command)->Release(ctx->command);
+    // TODO(legacy-port): Release() deliberately skipped -- see README's
+    // "Runtime-verified" section. First real test crashed inside this exact
+    // call (GPFLT); leading theory is IOKit's own completion delivery
+    // already drops its reference to the command by the time our callback
+    // runs, making a second Release() here a use-after-free. Leaks one
+    // IOFireWireLibCommandRef per read until this is confirmed one way or
+    // the other -- harmless for this one-shot diagnostic process, not
+    // acceptable for the production driver.
+    // (*ctx->command)->Release(ctx->command);
 }
 
 extern "C" void WriteCallbackThunk(void* refcon, IOReturn completionStatus) {
@@ -497,6 +511,9 @@ extern "C" void WriteCallbackThunk(void* refcon, IOReturn completionStatus) {
     std::unique_ptr<PendingWrite> ctx(raw);
     ctx->owner->UnregisterInFlight(ctx->handle);
 
+    std::fprintf(stderr, "[FireWireLibBus] WriteCallbackThunk: completionStatus=0x%08x\n",
+                 static_cast<unsigned>(completionStatus));
+
     AsyncStatus status = MapCompletionStatus(completionStatus);
     if (ctx->cancelFlag && ctx->cancelFlag->load()) {
         status = AsyncStatus::kAborted;
@@ -506,7 +523,9 @@ extern "C" void WriteCallbackThunk(void* refcon, IOReturn completionStatus) {
         ctx->callback(status, std::span<const uint8_t>{});
     }
 
-    (*ctx->command)->Release(ctx->command);
+    // TODO(legacy-port): Release() skipped -- see the matching comment and
+    // rationale in ReadCallbackThunk().
+    // (*ctx->command)->Release(ctx->command);
 }
 
 extern "C" void LockCallbackThunk(void* refcon, IOReturn completionStatus) {
@@ -517,6 +536,9 @@ extern "C" void LockCallbackThunk(void* refcon, IOReturn completionStatus) {
     }
     std::unique_ptr<PendingLock> ctx(raw);
     ctx->owner->UnregisterInFlight(ctx->handle);
+
+    std::fprintf(stderr, "[FireWireLibBus] LockCallbackThunk: completionStatus=0x%08x\n",
+                 static_cast<unsigned>(completionStatus));
 
     AsyncStatus status = MapCompletionStatus(completionStatus);
     std::array<uint8_t, 4> oldValueBE{};
@@ -553,7 +575,9 @@ extern "C" void LockCallbackThunk(void* refcon, IOReturn completionStatus) {
         ctx->callback(status, std::span<const uint8_t>{oldValueBE.data(), responseBytes});
     }
 
-    (*ctx->command)->Release(ctx->command);
+    // TODO(legacy-port): Release() skipped -- see the matching comment and
+    // rationale in ReadCallbackThunk().
+    // (*ctx->command)->Release(ctx->command);
 }
 
 } // namespace

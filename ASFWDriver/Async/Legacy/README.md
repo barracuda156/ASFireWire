@@ -258,6 +258,47 @@ currently an unused parameter in all three methods. **Not yet retested** —
 next real-hardware run is what tells us whether `_v2` is actually the fix or
 just a different unlucky guess.
 
+**Fourth round, same day: `_v2` moved the crash into our own code.** No
+more IOKit-internal crash — the completion legitimately reached
+`ReadCallbackThunk`, past the null-owner guard, through
+`UnregisterInFlight`, through the user callback (`main.cpp`'s lambda ran
+fine) — and then crashed (`EXC_BAD_ACCESS`/`EXC_I386_GPFLT`) on the very
+last line, `(*ctx->command)->Release(ctx->command)`. First time this
+codebase has ever exercised `Release()` on a real, successfully-submitted
+command object from inside its own async completion callback — nothing in
+`tools/dclprobe` does this (it releases isoch objects from `StopTransmit()`,
+never from inside a completion callback). Leading theory: IOKit's own
+completion delivery already drops its internal reference to the command by
+the time our callback runs, making a second `Release()` here a
+use-after-free — but this is genuinely untested against any prior
+precedent in the codebase, unlike the `_v3` theory which had the smoking-gun
+address-offset match.
+
+Worth noting: `completionStatus` was `0xE0008020` in this run — **the same
+exact value** seen in the second round's crash (before the `_v3`→`_v2`
+change). That recurrence across different interface versions suggests this
+specific read (Config ROM quadlet 0 on node 1) has never actually
+*succeeded* in any attempt so far; every run has hit this same underlying
+non-success completion, just crashing via different mechanisms before it
+could be reported cleanly. Decoding `0xE0008020` as an `iokit_family_err`
+gives `sys=iokit(0x38)`, and a subsystem/code split of roughly `(2, 0x20)`
+by the bit-layout `ASFWIOReturn.hpp` itself uses — but that's arithmetic on
+our own encoding scheme, not a confirmed read against the real
+`IOReturn.h`/`IOKitKeys.h` subsystem table, so treat the exact meaning as
+unknown rather than guessed at further.
+
+Fixed (as an isolating experiment, not a confirmed fix): `Release()` is
+commented out in all three completion thunks, each leaking one
+`IOFireWireLibCommandRef` per operation — harmless for this one-shot
+diagnostic process, not acceptable for the production driver long-term.
+Also added a raw `completionStatus` hex print in each thunk so a plain run
+(no debugger) surfaces it going forward. **Not yet retested.** If the crash
+is gone, that confirms the Release-after-completion theory and the real
+next question becomes *why this specific read never succeeds* — a separate
+problem from any of the crashes so far, possibly a bad understanding of
+what "success" looks like for this exact address/node, or a genuine
+`_v2`-vs-real-plugin issue, or something about the read itself.
+
 Also observed, real and unresolved, but not (as far as we can tell) the
 cause of the above: this Mac has **two independent FireWire controllers**
 (`system_profiler SPFireWireDataType` shows two separate `FireWire Bus:`
