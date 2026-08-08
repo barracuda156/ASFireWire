@@ -56,9 +56,9 @@ bits cleared.
 
 | `IFireWireBusOps` | IOFireWireLib | Notes |
 |---|---|---|
-| `ReadBlock` | `CreateReadCommand` (iid `kIOFireWireReadCommandInterfaceID_v3`) + `Submit` | Heap buffer sized to `length`, freed on completion. `GetTransferredBytes` handles short reads. `SetMaxPacketSpeed` before `Submit` (v3 addition, `IOFireWireLib.h:3111-3139`). |
-| `WriteBlock` | `CreateWriteCommand` (`..._v3`) + `Submit` | `data` is copied into a heap buffer immediately (contract only requires it survive the call), matching `IOFireWireLib.h`'s own `SetBuffer`-copies-by-default note. |
-| `Lock(kCompareSwap)` | `CreateCompareSwapCommand` (`kIOFireWireCompareSwapCommandInterfaceID_v3`) + `Submit`, then `Locked(cmd, &old)` | `operand` decoded as big-endian `[compare(4)‖new(4)]` per the interface doc; `old` re-encoded big-endian into the response payload regardless of `DidLock()`, matching existing call sites (`Protocols/AVC/PCRSpace.cpp:176-188` infers success by comparing the returned old value itself, not by trusting a status code). `DidLock()==false` still maps to `AsyncStatus::kLockCompareFail` for callers that do check it. |
+| `ReadBlock` | `CreateReadCommand` (iid `kIOFireWireReadCommandInterfaceID_v2`) + `Submit` | Heap buffer sized to `length`, freed on completion. `GetTransferredBytes` handles short reads. **Downgraded from `_v3` to `_v2`** after `_v3` produced a non-deterministic IOKit-internal crash on real hardware — see "Runtime-verified" below. `speed` is currently unused as a result (`SetMaxPacketSpeed` is `_v3`-only). |
+| `WriteBlock` | `CreateWriteCommand` (`..._v2`) + `Submit` | `data` is copied into a heap buffer immediately (contract only requires it survive the call), matching `IOFireWireLib.h`'s own `SetBuffer`-copies-by-default note. Same `_v3`→`_v2` downgrade as `ReadBlock`. |
+| `Lock(kCompareSwap)` | `CreateCompareSwapCommand` (`kIOFireWireCompareSwapCommandInterfaceID_v2`) + `Submit`, then `Locked(cmd, &old)` | `operand` decoded as big-endian `[compare(4)‖new(4)]` per the interface doc; `old` re-encoded big-endian into the response payload regardless of `DidLock()`, matching existing call sites (`Protocols/AVC/PCRSpace.cpp:176-188` infers success by comparing the returned old value itself, not by trusting a status code). `DidLock()==false` still maps to `AsyncStatus::kLockCompareFail` for callers that do check it. `DidLock`/`Locked` are documented as available in `_v2` and newer, so this downgrade cost nothing here. |
 | `Lock(anything else)` | **not implemented** | IOFireWireLib's public device interface only exposes `CompareSwap` (extTcode 0x2) — no generic lock for `kMaskSwap`/`kFetchAdd`/etc. Completes with `kHardwareError`. Checked every `Lock()` call site in the tree (`grep -rn "LockOp::"`): all of them — `PCRSpace`, `CMPClient`, `ProtocolRegisterIO`, `IRMClient`, `ROMScanSessionIRM` — pass `kCompareSwap` only, so this is a real API gap, not a functional regression. |
 | `Cancel` | command's own `Cancel(reason)` | Our own callback thunk overrides the eventual completion status to `kAborted` when the entry is marked cancelled, so the contract's "exactly once, with `kAborted`" holds regardless of what `IOFireWireLib` itself reports for a cancelled command. |
 | `GetSpeed` | `GetSpeedToNode` on that node's own session (`IOFireWireLib.h:1649-1660`) | Falls back to `S100` on error, per the interface's documented default. |
@@ -95,15 +95,20 @@ real build says otherwise:
    ASFW's own established local-bus convention (see table above) and is
    almost certainly also what the kext expects, but hasn't been checked
    against a real `IOFireWireDevice` session.
-2. **`v3` command interfaces on the 10.6 SDK — RESOLVED, compiles clean.**
-   `FireWireLibBusImpl.cpp` builds against the 10.6 SDK with MacPorts GCC 16,
-   so the `_v3` UUIDs and struct layouts (`SetMaxPacketSpeed`,
-   `GetAckCode`/`GetResponseCode`) are declared there, not just inferred.
-   Still open: whether a real 10.6 `IOFireWireDevice`'s plugin actually
-   *returns* a working `v3` object from `CreateReadCommand`/etc. at runtime
-   — a header declaring the shape doesn't guarantee the kext's plugin
-   implementation populates it. That's a runtime question a compile can't
-   answer; needs a real device attached.
+2. **`v3` command interfaces — compiles clean on both SDKs, unreliable at
+   runtime on 10.15, no longer used.** `_v3`'s UUIDs and struct layouts
+   (`SetMaxPacketSpeed`, `GetAckCode`/`GetResponseCode`) are genuinely
+   declared on both the 10.6 and 10.15 SDKs — a header-availability question
+   that's fully resolved. But requesting `_v3` for `CreateReadCommand`
+   against a real device produced a non-deterministic crash inside IOKit's
+   own completion dispatch on 10.15 (see "Runtime-verified" below) —
+   confirms the general lesson that a header declaring a shape says nothing
+   about whether the runtime plugin implements it correctly. Downgraded to
+   `_v2` everywhere (`Read`/`Write`/`CompareSwap` commands), which the
+   header documents as already having everything actually used here.
+   Whether `_v3` is unreliable specifically on 10.15, or on this exact
+   machine, or always — not established; simply not used anymore. 10.6
+   still hasn't been runtime-tested with a device attached at all.
 3. **`"FireWire Node ID"`/`"GUID"` registry property names and format**,
    sourced from the kext's own `setProperty` call sites rather than a public
    header — kext-internal implementation detail, not guaranteed API, though
@@ -229,8 +234,29 @@ call site logging the refcon actually submitted, to directly cross-check
 against what a future crash (or `LogUnexpectedNullOwner` call) reports —
 marked `TODO(legacy-port)` for removal once the mystery is resolved.
 
-Not yet retested after this round — next real-hardware run is what tells us
-whether the refcons now match, and if not, exactly how they diverge.
+**Third round, same day: back to the IOKit-internal crash, with a decisive
+clue.** Retesting the defensive fix reproduced the *first* crash shape again
+(inside `CFRelease`, no `ReadCallbackThunk` frame) — **not** the null-owner
+one from the retest immediately before it, despite byte-for-byte identical
+submission code between the two runs. That non-determinism, on its own, is
+evidence against a deterministic bug in our own refcon plumbing and for a
+race/uninitialized-read inside IOKit's own `_v3` handling. The fault address
+made it conclusive: `0xE0008028`, exactly 8 bytes past the `completionStatus`
+value observed in the previous run (`0xE0008020`), and the faulting
+instruction was `movq 0x8(%rdi), %rcx` — `CFRelease` was called with the raw
+`IOReturn` completion status **as if it were a CFTypeRef pointer**, then
+dereferenced `+8` into it. IOKit's internal message dispatch is misreading a
+status field as an object reference — a structural mismatch consistent with
+`_v3`'s completion-message shape not being what this real 10.15 runtime's
+dispatcher expects.
+
+Downgraded `ReadBlock`/`WriteBlock`/`Lock` from `_v3` to `_v2` on this
+evidence (see the op-mapping table and item 2 above). `_v2` is documented as
+already providing everything actually used (`GetTransferredBytes`,
+`DidLock`/`Locked`) — the only casualty is `SetMaxPacketSpeed`, so `speed` is
+currently an unused parameter in all three methods. **Not yet retested** —
+next real-hardware run is what tells us whether `_v2` is actually the fix or
+just a different unlucky guess.
 
 Also observed, real and unresolved, but not (as far as we can tell) the
 cause of the above: this Mac has **two independent FireWire controllers**

@@ -380,7 +380,7 @@ struct PendingWrite {
 struct PendingLock {
     FireWireLibBusImpl::Impl* owner{nullptr};
     AsyncHandle handle{};
-    IOFireWireLibCompareSwapCommandV3Ref command{nullptr};
+    IOFireWireLibCompareSwapCommandRef command{nullptr};
     uint32_t responseLength{0};
     InterfaceCompletionCallback callback;
     std::shared_ptr<std::atomic<bool>> cancelFlag;
@@ -673,8 +673,12 @@ void FireWireLibBusImpl::Close() {
 // --------------------------------------------------------------------- ops
 
 AsyncHandle FireWireLibBusImpl::ReadBlock(FW::Generation generation, FW::NodeId nodeId,
-                                          FWAddress address, uint32_t length, FW::FwSpeed speed,
+                                          FWAddress address, uint32_t length,
+                                          FW::FwSpeed /*speed*/,
                                           InterfaceCompletionCallback callback) {
+    // speed is currently unused: SetMaxPacketSpeed is v3-only, and v3 is not
+    // used here (see the v2-vs-v3 comment below). IOFireWireLib presumably
+    // negotiates a safe speed on its own without it; unconfirmed.
     UInt32 currentGeneration = 0;
     (*impl_->local.device)->GetBusGeneration(impl_->local.device, &currentGeneration);
     if (generation.value != currentGeneration) {
@@ -707,17 +711,22 @@ AsyncHandle FireWireLibBusImpl::ReadBlock(FW::Generation generation, FW::NodeId 
     // same handle.
     std::fprintf(stderr, "[FireWireLibBus] ReadBlock: submitting refcon=%p handle=%u\n",
                  static_cast<void*>(ctx.get()), handle.value);
+    // v2, not v3: dropped after the _v3 interface produced a non-deterministic
+    // IOKit-internal crash on real hardware (CFRelease called on the raw
+    // completionStatus value, not a real object -- see README's
+    // "Runtime-verified" section). v2 already has everything used here
+    // (GetTransferredBytes) per IOFireWireLib.h's own availability table;
+    // only SetMaxPacketSpeed (v3-only) is given up.
     IOFireWireLibCommandRef command =
         (*session->device)
             ->CreateReadCommand(session->device, session->service, &appleAddr,
                                 ctx->buffer.get(), length, &ReadCallbackThunk,
                                 /*failOnReset=*/true, currentGeneration, /*inRefCon=*/ctx.get(),
-                                CFUUIDGetUUIDBytes(kIOFireWireReadCommandInterfaceID_v3));
+                                CFUUIDGetUUIDBytes(kIOFireWireReadCommandInterfaceID_v2));
     if (command == nullptr) {
         PostDeferredCompletion(impl_->runLoop, std::move(ctx->callback), AsyncStatus::kHardwareError);
         return handle;
     }
-    (*command)->SetMaxPacketSpeed(command, static_cast<IOFWSpeed>(speed));
 
     ctx->command = command;
     impl_->RegisterInFlight(handle, command, ctx->cancelFlag);
@@ -740,8 +749,9 @@ AsyncHandle FireWireLibBusImpl::ReadBlock(FW::Generation generation, FW::NodeId 
 
 AsyncHandle FireWireLibBusImpl::WriteBlock(FW::Generation generation, FW::NodeId nodeId,
                                            FWAddress address, std::span<const uint8_t> data,
-                                           FW::FwSpeed speed,
+                                           FW::FwSpeed /*speed*/,
                                            InterfaceCompletionCallback callback) {
+    // speed unused -- see the matching comment in ReadBlock().
     UInt32 currentGeneration = 0;
     (*impl_->local.device)->GetBusGeneration(impl_->local.device, &currentGeneration);
     if (generation.value != currentGeneration) {
@@ -770,18 +780,18 @@ AsyncHandle FireWireLibBusImpl::WriteBlock(FW::Generation generation, FW::NodeId
     // TODO(legacy-port): see the matching diagnostic in ReadBlock().
     std::fprintf(stderr, "[FireWireLibBus] WriteBlock: submitting refcon=%p handle=%u\n",
                  static_cast<void*>(ctx.get()), handle.value);
+    // v2, not v3 -- see the matching comment in ReadBlock().
     IOFireWireLibCommandRef command =
         (*session->device)
             ->CreateWriteCommand(session->device, session->service, &appleAddr,
                                  ctx->buffer.get(), static_cast<UInt32>(data.size()),
                                  &WriteCallbackThunk,
                                  /*failOnReset=*/true, currentGeneration, /*inRefCon=*/ctx.get(),
-                                 CFUUIDGetUUIDBytes(kIOFireWireWriteCommandInterfaceID_v3));
+                                 CFUUIDGetUUIDBytes(kIOFireWireWriteCommandInterfaceID_v2));
     if (command == nullptr) {
         PostDeferredCompletion(impl_->runLoop, std::move(ctx->callback), AsyncStatus::kHardwareError);
         return handle;
     }
-    (*command)->SetMaxPacketSpeed(command, static_cast<IOFWSpeed>(speed));
 
     ctx->command = command;
     impl_->RegisterInFlight(handle, command, ctx->cancelFlag);
@@ -804,7 +814,8 @@ AsyncHandle FireWireLibBusImpl::WriteBlock(FW::Generation generation, FW::NodeId
 AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeId,
                                      FWAddress address, FW::LockOp lockOp,
                                      std::span<const uint8_t> operand, uint32_t responseLength,
-                                     FW::FwSpeed speed, InterfaceCompletionCallback callback) {
+                                     FW::FwSpeed /*speed*/, InterfaceCompletionCallback callback) {
+    // speed unused -- see the matching comment in ReadBlock().
     if (lockOp != FW::LockOp::kCompareSwap) {
         // IOFireWireLib's public device interface only exposes CompareSwap
         // (extTcode 0x2). Every Lock() call site in the tree passes
@@ -859,27 +870,30 @@ AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeI
     // TODO(legacy-port): see the matching diagnostic in ReadBlock().
     std::fprintf(stderr, "[FireWireLibBus] Lock: submitting refcon=%p handle=%u\n",
                  static_cast<void*>(ctx.get()), handle.value);
+    // v2, not v3 -- see the matching comment in ReadBlock(). v2 already has
+    // DidLock()/Locked() ("available in v2 and newer" per IOFireWireLib.h's
+    // own doc on IOFireWireCompareSwapCommandInterface_t); only
+    // SetMaxPacketSpeed (v3-only) is given up.
     IOFireWireLibCommandRef rawCommand =
         (*session->device)
             ->CreateCompareSwapCommand(
                 session->device, session->service, &appleAddr, compareValue, newValue,
                 &LockCallbackThunk,
                 /*failOnReset=*/true, currentGeneration, /*inRefCon=*/ctx.get(),
-                CFUUIDGetUUIDBytes(kIOFireWireCompareSwapCommandInterfaceID_v3));
+                CFUUIDGetUUIDBytes(kIOFireWireCompareSwapCommandInterfaceID_v2));
     if (rawCommand == nullptr) {
         PostDeferredCompletion(impl_->runLoop, std::move(ctx->callback), AsyncStatus::kHardwareError);
         return handle;
     }
-    // Submit/Release/SetMaxPacketSpeed are declared (via the shared
-    // IOFIREWIRELIBCOMMAND_C_GUTS* macros) with `self` explicitly typed as
-    // the generic IOFireWireLibCommandRef, even though they're embedded in
-    // IOFireWireCompareSwapCommandInterface_v3_t's vtable too -- C++ won't
+    // Submit/Release are declared (via the shared IOFIREWIRELIBCOMMAND_C_GUTS*
+    // macros) with `self` explicitly typed as the generic
+    // IOFireWireLibCommandRef, even though they're embedded in
+    // IOFireWireCompareSwapCommandInterface_t's vtable too -- C++ won't
     // implicitly convert between the two distinct pointer-to-struct types
     // (unlike C), so those calls go through `rawCommand`, not the
     // CompareSwap-specific cast below. Only Locked()/DidLock() (genuinely
     // CompareSwap-specific, not part of the shared macro) need the cast.
-    (*rawCommand)->SetMaxPacketSpeed(rawCommand, static_cast<IOFWSpeed>(speed));
-    auto* command = reinterpret_cast<IOFireWireLibCompareSwapCommandV3Ref>(rawCommand);
+    auto* command = reinterpret_cast<IOFireWireLibCompareSwapCommandRef>(rawCommand);
 
     ctx->command = command;
     impl_->RegisterInFlight(handle, rawCommand, ctx->cancelFlag);
