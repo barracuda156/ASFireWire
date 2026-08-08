@@ -95,11 +95,15 @@ real build says otherwise:
    ASFW's own established local-bus convention (see table above) and is
    almost certainly also what the kext expects, but hasn't been checked
    against a real `IOFireWireDevice` session.
-2. **`v3` command interfaces on the 10.6 SDK.** dclprobe confirmed the `v6`
-   *device* interface exists on 10.6; the `_v3` *command* sub-interfaces
-   (`SetMaxPacketSpeed`, `GetAckCode`/`GetResponseCode`) are a much smaller,
-   older addition and very likely present, but that's inference, not a
-   verified fact yet.
+2. **`v3` command interfaces on the 10.6 SDK — RESOLVED, compiles clean.**
+   `FireWireLibBusImpl.cpp` builds against the 10.6 SDK with MacPorts GCC 16,
+   so the `_v3` UUIDs and struct layouts (`SetMaxPacketSpeed`,
+   `GetAckCode`/`GetResponseCode`) are declared there, not just inferred.
+   Still open: whether a real 10.6 `IOFireWireDevice`'s plugin actually
+   *returns* a working `v3` object from `CreateReadCommand`/etc. at runtime
+   — a header declaring the shape doesn't guarantee the kext's plugin
+   implementation populates it. That's a runtime question a compile can't
+   answer; needs a real device attached.
 3. **`"FireWire Node ID"`/`"GUID"` registry property names and format**,
    sourced from the kext's own `setProperty` call sites rather than a public
    header — kext-internal implementation detail, not guaranteed API, though
@@ -143,11 +147,12 @@ real build says otherwise:
 
 ## Compile-verified
 
-As of the first real build attempt (2026-08-08, clang 17 / MacPorts on
-10.15 x86_64, MacPorts GCC 16 on 10.6 PPC), this file now compiles clean on
-at least the 10.15 side with `-DASFW_LEGACY_HOST` (10.6 wasn't re-run past
-the `IOReturn.h` fix at time of writing — see below). Bugs the first build
-attempt actually caught, beyond the missing macro guards:
+As of 2026-08-08, `FireWireLibBusImpl.cpp` compiles clean with
+`-DASFW_LEGACY_HOST` on **both** targets: clang 17 / MacPorts on 10.15
+x86_64, and MacPorts GCC 16 on 10.6 PPC. This resolves README item 2 above
+("`v3` command interfaces on the 10.6 SDK") — they're present and usable
+there, not just inferred. Bugs the build attempts actually caught, beyond
+the missing macro guards:
 - `Impl` was `private` in the header; the .cpp's file-local `PendingRead`/
   `PendingWrite`/`PendingLock` structs (which need an `Impl*` field to
   unregister themselves on completion) couldn't name it. Now `public` —
