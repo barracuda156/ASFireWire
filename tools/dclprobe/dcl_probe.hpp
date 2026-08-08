@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 ASFireWire Project
+//
+// dcl_probe.hpp — NuDCL isochronous transmit probe over IOFireWireLib.
+//
+// Answers the questions that decide whether ASFW's audio stack can sit on
+// IOFireWireFamily's userspace isoch API instead of its own OHCI transport:
+//
+//   1. Do per-packet DCL timestamps land in shared memory and advance?
+//   2. What is the timestamp encoding? (raw is reported; both plausible
+//      decodings are printed rather than assumed)
+//   3. Can a cadence-baked DCL ring transmit with zero Notify() in steady
+//      state, so the hot path is buffer writes only?
+//   4. How does callback delivery compare with polling?
+//
+// No ObjC, no blocks, no libdispatch: buildable by MacPorts GCC on 10.6/PPC
+// and by clang on 10.15 from identical source.
+
+#ifndef ASFW_DCLPROBE_DCL_PROBE_HPP
+#define ASFW_DCLPROBE_DCL_PROBE_HPP
+
+#include "wire_math.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+// UInt32, not uint32_t, for every word IOFireWireLib writes into our buffer.
+// On 32-bit PowerPC UInt32 is `unsigned long` while uint32_t is `unsigned int`:
+// same width, distinct types, so uint32_t* does not convert to UInt32* -- and
+// reading through the wrong one would violate strict aliasing even though the
+// sizes match. wire_math.hpp stays free of this and of every platform header.
+//
+// Via CFBase.h, not <MacTypes.h>: on 10.6 MacTypes.h is not a top-level header
+// (it lives inside CoreServices/CarbonCore) and only became reachable that way
+// in later SDKs. CFBase.h defines UInt8..SInt64 itself when __MACTYPES__ is not
+// already set, so it is the one spelling that resolves on both targets.
+#include <CoreFoundation/CFBase.h>
+
+namespace dclprobe {
+
+class DclProbe {
+  public:
+    DclProbe();
+    ~DclProbe();
+
+    /// Opens the local FireWire node and acquires the device interface.
+    /// Does not touch isochronous resources.
+    bool OpenBus(std::string& error);
+
+    /// Allocates the shared buffer, builds the NuDCL ring with pre-baked
+    /// cadence headers, and creates the local isoch port.
+    bool BuildRing(const IsochConfig& config, std::string& error);
+
+    /// Allocates an isoch channel, sets this port as talker, and starts it.
+    bool StartTransmit(std::string& error);
+
+    void StopTransmit();
+    void CloseBus();
+
+    // ---- polled, RT-safe accessors (no allocation, no locks) ----
+
+    /// Volatile read of the timestamp written for ring slot `index`.
+    uint32_t TimestampAt(uint32_t index) const;
+    /// Volatile read of the status word written for ring slot `index`.
+    uint32_t StatusAt(uint32_t index) const;
+
+    uint32_t RingPackets() const { return ringPackets_; }
+    const Cadence& GetCadence() const { return cadence_; }
+
+    /// Payload writer used by the RT thread. Writes a recognisable pattern into
+    /// the slot's audio region; deliberately does NOT call Notify(), which is
+    /// the property under test.
+    void FillSlotPayload(uint32_t index, uint32_t sequence);
+
+    /// Times `iterations` Notify() round trips on a single DCL so the cost of
+    /// a rate or cadence change can be quantified. Not called on the RT path.
+    bool MeasureNotifyCost(uint32_t iterations, double& outMeanNs, std::string& error);
+
+    /// Callback bookkeeping. 32-bit and single-writer on purpose: 64-bit
+    /// atomics on 32-bit PPC would pull in libatomic for what is only a
+    /// liveness count.
+    uint32_t CallbackCount() const { return callbackCount_; }
+
+    /// Diagnostics gathered during open, for the report header.
+    const std::string& BusSummary() const { return busSummary_; }
+
+    /// Bus generation, re-read on demand. Opening the local node user client
+    /// provokes a bus reset, and a reset force-stops a running isoch channel --
+    /// so a generation that moves between start and end explains a dead ring.
+    /// Prints the library's own view of the program (ranges, branch, callback,
+    /// timestamp pointer) plus the port's GetSupported result. Diagnostic only.
+    void DumpProgram() const;
+
+    uint32_t CurrentGeneration() const;
+    uint32_t StartGeneration() const { return startGeneration_; }
+
+    /// Force stops delivered by the kernel (bus reset, channel torn down, ...).
+    /// Requires the run loop to be serviced, which is why the probe now always
+    /// installs the callback dispatchers rather than only under --callbacks.
+    uint32_t ForceStopCount() const { return forceStopCount_; }
+    uint32_t LastStopCondition() const { return lastStopCondition_; }
+
+  private:
+    struct Impl;
+    Impl* impl_;
+
+    // Mirrored out of Impl so the RT path never dereferences through the
+    // CF plugin interfaces.
+    volatile UInt32* timestamps_;
+    volatile UInt32* statuses_;
+    unsigned char* payloadBase_;
+    std::size_t payloadStride_;
+    uint32_t ringPackets_;
+    Cadence cadence_;
+    std::string busSummary_;
+    uint32_t startGeneration_;
+
+  public:
+    // Written by the NuDCL callback thunk (single writer).
+    volatile uint32_t callbackCount_;
+    // Written by the channel force-stop handler (single writer).
+    volatile uint32_t forceStopCount_;
+    volatile uint32_t lastStopCondition_;
+
+  private:
+    DclProbe(const DclProbe&);
+    DclProbe& operator=(const DclProbe&);
+};
+
+} // namespace dclprobe
+
+#endif // ASFW_DCLPROBE_DCL_PROBE_HPP
