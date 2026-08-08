@@ -374,6 +374,42 @@ stays unloaded — IOKit may reprobe and reload it immediately since the
 device is still plugged in and matches) and retest uncontended. Not yet
 done.
 
+**Eighth round, same day (after reboot and kext unload): both round-7
+conclusions overturned.** With `kextstat | grep -i weiss` confirming the
+vendor kext gone: (1) the synchronous path still failed both quadlets with
+the identical `0xe00002c5` — deterministically, in two consecutive runs;
+(2) the async path still segfaulted right after `ReadBlock: submitting` —
+now provably *uncontended*, refuting round 7's contention hypothesis for
+the five async crashes and reinstating round 5's conclusion (a genuine
+`IOFireWireLib`/IOKit completion-dispatch bug, external to this backend).
+The real exclusive-access holder was **our own process all along**:
+`FireWireLibBusImpl::Open()` arms its `IOFireWireDevice` matching
+notification and immediately drains the initial iterator
+(`DeviceAddedThunk`), which eagerly opens a `NodeSession` — an exclusive
+device `Open()` — on *every* `IOFireWireDevice` already in the registry
+and holds it until `Close()`. Round 6's fix removed the only *explicit*
+pre-sync-test open (`GetSpeed`) but missed this implicit one. Both round-7
+anomalies dissolve: "failed on the very first open of the whole process"
+had a false premise (the arm-drain inside `bus.Open()` had already opened
+the node), and the backend's "successful open moments later" was never a
+second open at all — `ResolveRemoteSession` hit the `remotes` cache on the
+very session the arm-drain created. No intermittent vendor-kext hold is
+needed to explain any observation in rounds 6–8. Fix (in
+`tools/legacybus_probe`, backend untouched): `TrySynchronousRead()` now
+runs *before* `FireWireLibBusImpl` is even constructed, fetching its own
+generation via the device interface's `GetBusGeneration()` (v4+,
+`IOFireWireLib.h:1610`) — which also means the generation now always
+belongs to the target device's own bus on a multi-controller Mac. If
+exclusive-access recurs in this ordering, the holder really is external.
+Also added: on sync-test failure the probe lists every `IOFireWireDevice`
+in the registry with its `"FireWire Node ID"` — the failing runs showed
+`localNodeID=1`, so node 1 may now be the Mac itself after post-reboot
+renumbering, with the device at node 0; the listing settles that without
+an `ioreg` round trip. **Not yet retested.** Design note this exposes,
+worth revisiting: while this backend is open it exclusively holds every
+`IOFireWireDevice` on the system — hostile to any coexisting FireWire
+client and unscoped across controllers (see the paragraph below).
+
 Also observed, real and unresolved, but not (as far as we can tell) the
 cause of the above: this Mac has **two independent FireWire controllers**
 (`system_profiler SPFireWireDataType` shows two separate `FireWire Bus:`

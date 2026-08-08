@@ -45,6 +45,20 @@ above through a code path that doesn't touch the buggy machinery at all.
 `FireWireLibBusImpl::ReadBlock()`/`Lock()` are still exercised, but only
 opt-in via `--test-async` — see that section below.
 
+**The synchronous test runs *before* `FireWireLibBusImpl::Open()` — the
+order is load-bearing.** `Open()` arms an `IOFireWireDevice` matching
+notification and drains it immediately, eagerly taking an exclusive device
+`Open()` on every `IOFireWireDevice` already in the registry and holding
+those sessions until `Close()`. Any separate open of the same node later in
+the process is then rejected with `kIOReturnExclusiveAccess` (`0xe00002c5`) —
+which is exactly what two earlier rounds misread, first as a `GetSpeed()`
+ordering bug (round 6, real but not the whole story) and then as a vendor
+kext holding the device (round 7, wrong — the "external holder" was this
+same process). With the sync test first, nothing of ours holds any device
+when it opens; if exclusive-access still shows up there, the holder really
+is external. Full trail in `ASFWDriver/Async/Legacy/README.md`'s
+"Runtime-verified" section, rounds 6–8.
+
 ## Building
 
 ```sh
@@ -77,10 +91,15 @@ device and `--node N`.
 
 Don't know the node number? `system_profiler SPFireWireDataType` lists
 attached devices; on a small bus (this port's dev rig is a 2-node bus per
-`[[legacy-macos-port]]`) it's usually `0` or `1`. `FireWireLibBusImpl` doesn't
-expose a "list discovered nodes" method (that's a real, documented gap — see
-the `Async/Legacy` README's "Deferred" section on node-appeared events), so
-guessing against `system_profiler`'s output is the only way to find it today.
+`[[legacy-macos-port]]`) it's usually `0` or `1` — and it **moves across bus
+resets** (root election renumbers the whole bus), so a node number that
+worked before a reboot is not evidence it's still right after one. When the
+synchronous test fails for any reason, the probe now prints every
+`IOFireWireDevice` currently in the registry with its `"FireWire Node ID"`
+property, so a renumbered device shows up in the same run's output.
+(`FireWireLibBusImpl` itself still doesn't expose a "list discovered nodes"
+method — that's a real, documented gap — see the `Async/Legacy` README's
+"Deferred" section on node-appeared events.)
 
 A `localNodeID` other than `0` with nothing knowingly attached is a sign the
 bus isn't actually empty (a solo node normally self-IDs as node 0/root) —

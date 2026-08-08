@@ -94,9 +94,11 @@ void PrintUsage(const char* argv0) {
         "                        needed for that, but it doesn't exercise\n"
         "                        ReadBlock(), node discovery, or the\n"
         "                        FWAddress.nodeID convention.\n"
-        "  --settle N            seconds to wait after Open() before testing\n"
-        "                        (default 2 -- lets the open-triggered bus\n"
-        "                        reset and node-discovery notifications land)\n"
+        "  --settle N            seconds to wait after FireWireLibBusImpl::Open()\n"
+        "                        before the --test-async tests (default 2 -- lets\n"
+        "                        the open-triggered bus reset and node-discovery\n"
+        "                        notifications land). The synchronous test runs\n"
+        "                        BEFORE Open() and is not affected.\n"
         "  --test-async          also exercise FireWireLibBusImpl's async\n"
         "                        ReadBlock()/Lock() (the CreateReadCommand/\n"
         "                        callback path). Off by default: this path has\n"
@@ -210,7 +212,17 @@ void PrintHexLine(const std::string& label, const uint8_t* bytes, size_t length)
 /// FireWireLibBusImpl::NodeSession::Open() (IOCreatePlugInInterfaceForService
 /// + QueryInterface v6 + Open()) -- session/device opening has never been
 /// where any of the five crashes so far happened, only the async read.
-bool TrySynchronousRead(uint32_t generation, uint8_t node6, uint16_t addressHi,
+///
+/// Fully self-contained: fetches its own bus generation from the target
+/// device's interface (GetBusGeneration, v4+ -- IOFireWireLib.h:1610), so it
+/// takes no state from FireWireLibBusImpl and MUST be called before
+/// FireWireLibBusImpl::Open() in this process. The backend's matching
+/// notification arm-drain (DeviceAddedThunk) exclusively opens every
+/// IOFireWireDevice already in the registry and holds those sessions until
+/// bus.Close() -- any later, separate open of the same node from this
+/// function is then correctly rejected with kIOReturnExclusiveAccess
+/// (0xe00002c5). See main() for the full ordering rationale.
+bool TrySynchronousRead(uint8_t node6, uint16_t addressHi,
                         uint32_t addressLo, std::array<uint8_t, 4>& outBytes,
                         std::string& error) {
     CFMutableDictionaryRef matching = IOServiceMatching("IOFireWireDevice");
@@ -282,6 +294,24 @@ bool TrySynchronousRead(uint32_t generation, uint8_t node6, uint16_t addressHi,
         return false;
     }
 
+    // Generation from the target device's own interface, not from
+    // FireWireLibBusImpl -- besides keeping this function callable before
+    // the backend exists (see the header comment), on a Mac with more than
+    // one FireWire controller this guarantees the generation belongs to the
+    // same bus as the target device, rather than to whichever
+    // IOFireWireLocalNode the backend happened to bind first.
+    UInt32 generation = 0;
+    const IOReturn genRet = (*device)->GetBusGeneration(device, &generation);
+    if (genRet != kIOReturnSuccess) {
+        (*device)->Close(device);
+        (*device)->Release(device);
+        IOObjectRelease(found);
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "GetBusGeneration failed (0x%08x)", genRet);
+        error = buf;
+        return false;
+    }
+
     ::FWAddress addr{};
     addr.nodeID = static_cast<UInt16>(0xFFC0u | (node6 & 0x3Fu));
     addr.addressHi = addressHi;
@@ -290,7 +320,7 @@ bool TrySynchronousRead(uint32_t generation, uint8_t node6, uint16_t addressHi,
     UInt32 size = 4;
     const IOReturn readRet =
         (*device)->Read(device, found, &addr, outBytes.data(), &size, /*failOnReset=*/true,
-                        static_cast<UInt32>(generation));
+                        generation);
 
     (*device)->Close(device);
     (*device)->Release(device);
@@ -309,6 +339,53 @@ bool TrySynchronousRead(uint32_t generation, uint8_t node6, uint16_t addressHi,
         return false;
     }
     return true;
+}
+
+/// Failure diagnostic: list every IOFireWireDevice currently in the registry
+/// with its "FireWire Node ID" property. Node numbers move across bus resets
+/// (root election renumbers the whole bus -- the Weiss was node 1 in one
+/// session and can be node 0 after a reboot), so when --node misses or a
+/// read fails this shows where the devices actually are without another
+/// ioreg/system_profiler round trip.
+void PrintAllFireWireDevices() {
+    CFMutableDictionaryRef matching = IOServiceMatching("IOFireWireDevice");
+    if (matching == nullptr) {
+        return;
+    }
+    io_iterator_t iter = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMasterPortDefault, matching, &iter) != KERN_SUCCESS) {
+        return;
+    }
+    io_service_t candidate = IO_OBJECT_NULL;
+    bool any = false;
+    while ((candidate = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+        io_name_t name = {};
+        IORegistryEntryGetName(candidate, name);
+        SInt32 raw = 0;
+        bool haveNode = false;
+        CFTypeRef prop = IORegistryEntryCreateCFProperty(candidate, CFSTR("FireWire Node ID"),
+                                                          kCFAllocatorDefault, 0);
+        if (prop != nullptr) {
+            if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+                haveNode = CFNumberGetValue(static_cast<CFNumberRef>(prop), kCFNumberSInt32Type,
+                                            &raw);
+            }
+            CFRelease(prop);
+        }
+        if (haveNode) {
+            std::printf("    %s: FireWire Node ID=0x%04x -> node %u\n", name,
+                        static_cast<unsigned>(static_cast<uint32_t>(raw) & 0xFFFFu),
+                        static_cast<unsigned>(static_cast<uint32_t>(raw) & 0x3Fu));
+        } else {
+            std::printf("    %s: (no \"FireWire Node ID\" property)\n", name);
+        }
+        any = true;
+        IOObjectRelease(candidate);
+    }
+    IOObjectRelease(iter);
+    if (!any) {
+        std::printf("    (none -- no IOFireWireDevice in the registry at all)\n");
+    }
 }
 
 /// Blocking ReadBlock -- fine for a one-shot CLI probe, never something the
@@ -344,6 +421,60 @@ int main(int argc, char** argv) {
         return 0;
     }
     std::printf("legacybus_probe -- runtime smoke test for FireWireLibBusImpl\n");
+
+    // -- synchronous Read() FIRST, before FireWireLibBusImpl exists ----------
+    //
+    // The order is load-bearing. FireWireLibBusImpl::Open() arms its
+    // IOFireWireDevice matching notification and immediately drains the
+    // initial iterator (DeviceAddedThunk), which eagerly opens a
+    // NodeSession -- an exclusive device Open() -- on EVERY IOFireWireDevice
+    // already in the registry, and holds those sessions until bus.Close() at
+    // the very end of main(). Any later, separate open of the same node in
+    // this process is then correctly rejected with kIOReturnExclusiveAccess
+    // (0xe00002c5). Round 6 deferred bus.GetSpeed() for exactly this reason
+    // but missed this second, implicit open; round 7 then misread the
+    // resulting deterministic failure as an external (vendor-kext) exclusive
+    // hold -- and the backend's own "successful" open moments later was in
+    // fact a cache hit on the very session the arm-drain had opened, not a
+    // second open. Running the sync test before the backend exists at all is
+    // the only ordering with zero self-collisions: if Open() still fails
+    // exclusive here, the holder really is external.
+    //
+    // CSR base for Config ROM is 0xFFFFF0000400 (IEEE 1212). Quadlet 1 (+4)
+    // is the fixed "1394" magic (0x31333934) on every compliant node -- the
+    // sharpest available signal that the FWAddress.nodeID convention and
+    // node discovery are correct end-to-end. See CLAUDE.md's Config ROM
+    // subsystem section for the full quadlet layout.
+    bool syncReadOk = true;
+    bool syncMagicMatched = false;
+    if (opts.node >= 0) {
+        std::printf("\n-- node %d: synchronous Read() (no FireWireLibBusImpl yet) --\n", opts.node);
+        std::array<uint8_t, 4> headerBytes{};
+        std::string syncError;
+        if (!TrySynchronousRead(static_cast<uint8_t>(opts.node), 0xFFFF, 0xF0000400, headerBytes,
+                                syncError)) {
+            std::printf("  %-32s FAILED: %s\n", "quadlet 0 (length/CRC header)", syncError.c_str());
+            syncReadOk = false;
+        } else {
+            PrintHexLine("quadlet 0 (length/CRC header)", headerBytes.data(), 4);
+        }
+
+        std::array<uint8_t, 4> magicBytes{};
+        if (!TrySynchronousRead(static_cast<uint8_t>(opts.node), 0xFFFF, 0xF0000404, magicBytes,
+                                syncError)) {
+            std::printf("  %-32s FAILED: %s\n", "quadlet 1 (\"1394\" magic)", syncError.c_str());
+            syncReadOk = false;
+        } else {
+            PrintHexLine("quadlet 1 (\"1394\" magic)", magicBytes.data(), 4);
+            syncMagicMatched = (magicBytes[0] == 0x31 && magicBytes[1] == 0x33 &&
+                                magicBytes[2] == 0x39 && magicBytes[3] == 0x34);
+        }
+
+        if (!syncReadOk) {
+            std::printf("  IOFireWireDevice entries currently in the registry:\n");
+            PrintAllFireWireDevices();
+        }
+    }
 
     FireWireLibBusImpl bus;
     std::string error;
@@ -383,52 +514,13 @@ int main(int argc, char** argv) {
     }
 
     const FW::NodeId targetNode{static_cast<uint8_t>(opts.node)};
-    std::printf("\n-- node %d --\n", opts.node);
 
-    // speed is resolved later, only if --test-async runs -- NOT here. Calling
-    // bus.GetSpeed(targetNode) opens node's device exclusively inside
-    // FireWireLibBusImpl (via ResolveRemoteSession) and never closes it until
-    // bus.Close() at the very end of main(). Doing that before
-    // TrySynchronousRead() below made its own, separate open of the same
-    // node fail with kIOReturnExclusiveAccess (0xe00002c5) -- not a real
-    // finding about the device or the addressing convention, just this
-    // harness's own two opens colliding with each other. First real-hardware
-    // instance of this: 2026-08-08.
+    // The synchronous test already ran, before bus.Open() -- see the top of
+    // main(). speed is resolved only inside --test-async: bus.GetSpeed()
+    // opens the node's device exclusively via ResolveRemoteSession (the
+    // round-6 collision), harmless now that nothing else in this process
+    // opens that device afterwards.
     FW::FwSpeed speed = FW::FwSpeed::S100;
-
-    // -- Config ROM Bus Info Block, via a SYNCHRONOUS Read() ------------------
-    //
-    // CSR base for Config ROM is 0xFFFFF0000400 (IEEE 1212). Quadlet 1
-    // (+4) is the fixed "1394" magic (0x31333934) on every compliant node --
-    // the sharpest available signal that the FWAddress.nodeID convention and
-    // node discovery are correct end-to-end. See CLAUDE.md's Config ROM
-    // subsystem section for the full quadlet layout. This uses
-    // TrySynchronousRead(), NOT FireWireLibBusImpl::ReadBlock() -- see that
-    // function's header comment for why.
-    bool syncReadOk = true;
-    bool syncMagicMatched = false;
-    {
-        std::array<uint8_t, 4> headerBytes{};
-        std::string syncError;
-        if (!TrySynchronousRead(bus.GetGeneration().value, static_cast<uint8_t>(opts.node), 0xFFFF,
-                                0xF0000400, headerBytes, syncError)) {
-            std::printf("  %-32s FAILED: %s\n", "quadlet 0 (length/CRC header)", syncError.c_str());
-            syncReadOk = false;
-        } else {
-            PrintHexLine("quadlet 0 (length/CRC header)", headerBytes.data(), 4);
-        }
-
-        std::array<uint8_t, 4> magicBytes{};
-        if (!TrySynchronousRead(bus.GetGeneration().value, static_cast<uint8_t>(opts.node), 0xFFFF,
-                                0xF0000404, magicBytes, syncError)) {
-            std::printf("  %-32s FAILED: %s\n", "quadlet 1 (\"1394\" magic)", syncError.c_str());
-            syncReadOk = false;
-        } else {
-            PrintHexLine("quadlet 1 (\"1394\" magic)", magicBytes.data(), 4);
-            syncMagicMatched = (magicBytes[0] == 0x31 && magicBytes[1] == 0x33 &&
-                                magicBytes[2] == 0x39 && magicBytes[3] == 0x34);
-        }
-    }
 
     bool readOk = true;
     bool magicMatched = false;
