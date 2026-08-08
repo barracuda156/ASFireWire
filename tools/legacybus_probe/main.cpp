@@ -58,7 +58,16 @@
 #include <vector>
 
 using ASFW::Async::AsyncStatus;
-using ASFW::Async::FWAddress;
+// Not `using ASFW::Async::FWAddress` -- IOFireWireLib.h (included below,
+// unlike in FireWireLibBusImpl.cpp which never pulls it into this header
+// directly) transitively defines its own *global* `FWAddress` typedef
+// (IOFireWireFamilyCommon.h:384), and a using-declaration at this file's
+// global scope would collide with it ("ambiguous", since both become
+// visible as unqualified `FWAddress` in the same scope -- unlike
+// FireWireLibBusImpl.cpp, where unqualified `FWAddress` lives inside
+// `namespace ASFW::Async::Legacy` and lookup stops at the enclosing
+// namespace's version before ever reaching the global one).
+using AsfwFWAddress = ASFW::Async::FWAddress;
 using ASFW::Async::Legacy::FireWireLibBusImpl;
 namespace FW = ASFW::FW;
 
@@ -305,7 +314,7 @@ bool TrySynchronousRead(uint32_t generation, uint8_t node6, uint16_t addressHi,
 /// Blocking ReadBlock -- fine for a one-shot CLI probe, never something the
 /// real driver would do on a hot path.
 std::shared_ptr<WaitState> BlockingRead(FireWireLibBusImpl& bus, FW::NodeId node,
-                                        const FWAddress& addr, FW::FwSpeed speed,
+                                        const AsfwFWAddress& addr, FW::FwSpeed speed,
                                         double timeoutSeconds) {
     auto wait = std::make_shared<WaitState>();
     bus.ReadBlock(bus.GetGeneration(), node, addr, 4, speed,
@@ -421,8 +430,8 @@ int main(int argc, char** argv) {
     // the open, non-deterministic IOKit crash.
     if (opts.testAsync) {
     std::printf("\n-- --test-async: FireWireLibBusImpl::ReadBlock() --\n");
-    const FWAddress romHeaderAddr{FWAddress::AddressParts{.addressHi = 0xFFFF, .addressLo = 0xF0000400}};
-    const FWAddress romMagicAddr{FWAddress::AddressParts{.addressHi = 0xFFFF, .addressLo = 0xF0000404}};
+    const AsfwFWAddress romHeaderAddr{AsfwFWAddress::AddressParts{.addressHi = 0xFFFF, .addressLo = 0xF0000400}};
+    const AsfwFWAddress romMagicAddr{AsfwFWAddress::AddressParts{.addressHi = 0xFFFF, .addressLo = 0xF0000404}};
 
     auto headerWait = BlockingRead(bus, targetNode, romHeaderAddr, speed, 3.0);
     if (headerWait->status != AsyncStatus::kSuccess || headerWait->payload.size() != 4) {
@@ -448,7 +457,7 @@ int main(int argc, char** argv) {
     // -- optional: self-referential CompareSwap (also async -- see above) ----
     if (opts.testAsync && opts.testLock) {
         std::printf("\n-- --test-lock: self-referential CompareSwap --\n");
-        const FWAddress lockAddr{FWAddress::AddressParts{
+        const AsfwFWAddress lockAddr{AsfwFWAddress::AddressParts{
             .addressHi = static_cast<uint16_t>(opts.lockAddressHi),
             .addressLo = static_cast<uint32_t>(opts.lockAddressLo)}};
 
