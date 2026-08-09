@@ -41,8 +41,11 @@ runtime-verified `FireWireLibBusImpl` backend on the two legacy targets
   i.e. the substitution point would sit at/above ASFW's FCP layer
   (`AVCUnit` owns `FCPTransport` and implements `IAVCCommandSubmitter`,
   `AVCUnit.hpp:68`), not at raw address spaces.
-- **M3 — SBP-2: deprioritized indefinitely** (user 2026-08-09): the
-  legacy OSes drive SBP-2 disks natively; nothing user-visible to gain.
+- **M3 — SBP-2: stays on the roadmap, after audio** (user 2026-08-09):
+  supporting FW enclosures is a natural part of a FireWire stack and
+  worth doing — but the legacy OSes already drive SBP-2 disks natively,
+  so it's a "nice to have" behind the audio work, not a value driver.
+  Ordering: M2 (DICE control) → audio streaming (isoch un-park) → M3.
 - **End goal on record (user, 2026-08-09): audio streaming.** Isoch
   stays parked per `tools/dclprobe/README.md` (do not restart the NuDCL
   bisection without a new information source — candidate: Apple FireWire
@@ -606,11 +609,22 @@ stays deferred again.**
   `dice-transaction.c` before writing it.
 - `CompareSwap64BE` rides `ProtocolRegisterIO` →
   `IFireWireBusOps::Lock` (`ProtocolRegisterIO.hpp:181/197`). The M1
-  backend has only runtime-proven **32-bit** CAS (E-round lock test);
-  **M2-B must verify the 64-bit path through IOFireWireLib's
-  CompareSwapCommandInterface against the 10.6 SDK header** — declared
-  shape AND at runtime (a header declaring it doesn't prove the plugin
-  populates it; M1 lesson).
+  backend has only runtime-proven **32-bit** CAS (E-round lock test).
+  **Header-verified 2026-08-09 against the in-tree userlib source**
+  (`references/IOFireWireFamily/IOFireWireLib.CFPlugInProj/IOFireWireLib.h`
+  — note: `IOFireWireFamily/`, not the `.kmodproj` dir): `SetValues64`
+  (:1417) and `Locked64` (:3295) live on the **base**
+  `IOFireWireLibCompareSwapCommandRef` interface — no v3 needed, so the
+  post-round-3 `_v2` downgrade stands. Runtime proof still owed (a
+  header declaring a method doesn't prove the plugin populates it; M1
+  `_v3` lesson) — make the OWNER claim the E-round's first check.
+- `CreatePseudoAddressSpace` header-verified same file:
+  `(self, inSize, inRefCon, inQueueBufferSize, inBackingStore, inFlags,
+  iid)` → ref (:1229); the kernel-allocated address comes back via
+  `GetFWAddress(ref, FWAddress*)` (:2035); inbound writes via
+  `SetWriteHandler` (:1986). M1 round-one lesson applies: check whether
+  the address-space interface needs its own notification turn-on beyond
+  the device interface's (`NotificationIsOn` scoping bit us before).
 - Inbound delivery contract to reproduce: the dext matches
   `NotificationMailbox::MatchesDestOffset(ctx.destOffset)` and calls
   `PublishWireQuadlet` (`Service/LocalRequestWiring.cpp:150-157`);
