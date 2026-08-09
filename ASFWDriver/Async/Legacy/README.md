@@ -753,3 +753,15 @@ immediate packs ordered/device_type flags in its upper 8 bits and the
 LUN in the low 16 (Linux sbp2.c:983); both parse sites now mask.
 Still untested (the one remaining scan dimension): multiple remote
 nodes on a single bus — needs two devices daisy-chained on one port.
+
+Same day, G5 (10.6/PPC) with the original enclosure ("FirePen", Oxford
+OUI 0x0030e0, the very device that exposed the eager-open flaw): **PASS —
+the absolute-addressing fallback is confirmed on both targets.** Same
+`0xe00002c5` refusal line, full 41-quadlet scan over absolute commands
+on big-endian PPC, `kind=Storage`, SBP-2 unit + "FirePen" unit-dir text
+leaf parsed. GUID matches the Disk Utility device-tree path from the
+diagnosing screenshot (`fw/node@30e002000000cb`). Quirks, both benign:
+`crcLength=40` (CRC covering the full ROM, legal per IEEE 1212), empty
+vendor name (no text leaf, OUI not in the audio-oriented name table).
+`lun=5111808` expected on this pre-LUN-fix binary. Remaining scan
+dimension: multiple remote nodes on one bus (daisy-chain round).
