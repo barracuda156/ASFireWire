@@ -2,7 +2,9 @@
 // resolves to OS_LOG_DEFAULT. We rely on the ASFW_LOG macro to add readable
 // prefixes for filtering.
 #include "Logging.hpp"
+#if !defined(ASFW_LEGACY_HOST)
 #include <os/log.h>
+#endif
 
 namespace {
 inline os_log_t MakeCategory(const char *category) {
