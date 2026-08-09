@@ -15,7 +15,7 @@
 #include <cstdint>
 
 #include "../../Common/CSRSpace.hpp"            // FullBMActivityLevel (capability ladder)
-#include "../../Controller/ControllerTypes.hpp" // TopologySnapshot
+#include "../TopologyTypes.hpp"                 // TopologySnapshot
 
 namespace ASFW::Driver::Role {
 

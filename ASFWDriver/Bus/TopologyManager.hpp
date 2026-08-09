@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "../Controller/ControllerTypes.hpp"
+#include "TopologyTypes.hpp"
 #include "SelfIDCapture.hpp"
 
 namespace ASFW::Driver {

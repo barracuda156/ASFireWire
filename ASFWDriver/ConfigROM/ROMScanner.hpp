@@ -12,7 +12,7 @@
 #include <DriverKit/OSSharedPtr.h>
 #endif
 
-#include "../Controller/ControllerTypes.hpp"
+#include "../Bus/TopologyTypes.hpp"
 #include "../Discovery/DiscoveryTypes.hpp"
 #include "../Discovery/SpeedPolicy.hpp"
 #include "../Bus/Role/RolePolicy.hpp"
