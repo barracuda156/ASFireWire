@@ -43,6 +43,9 @@ struct IOAddressSegment {
 
 // Forward declare for Create
 class IOBufferMemoryDescriptor;
+// Forward declare for IOService::CopyProperties -- the real class lives in
+// its own mock header (DriverKit/OSDictionary.h), included separately.
+class OSDictionary;
 
 class OSObject {
 public:
@@ -59,11 +62,28 @@ class IOService : public OSObject {
 public:
     virtual kern_return_t Start(IOService*) { return kIOReturnSuccess; }
     virtual void Stop(IOService*) {}
+    // Host/legacy stub: no Info.plist-backed personality dictionary exists
+    // outside the real DriverKit runtime, so this always reports "no
+    // properties" -- callers (e.g. LogConfig::ReadUInt8Property) already
+    // treat that as "use the default", which is the correct behavior here.
+    virtual kern_return_t CopyProperties(OSDictionary** properties) {
+        if (properties) {
+            *properties = nullptr;
+        }
+        return kIOReturnUnsupported;
+    }
 };
 
 using IODispatchQueueName = const char*;
 
 #define OSDynamicCast(T, obj) dynamic_cast<T*>(obj)
+#define OSSafeReleaseNULL(obj) \
+    do { \
+        if ((obj) != nullptr) { \
+            (obj)->release(); \
+            (obj) = nullptr; \
+        } \
+    } while (0)
 
 #define kPCIBARTypeM32 1
 #define kPCIBARTypeM32PF 2
