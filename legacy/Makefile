@@ -44,12 +44,18 @@ include sources.mk
 # IOReturn/IOTypes, plain IOKit) across the ASFWDriver headers this pulls in
 # -- see BUILD_PLAN.md Phase B. -I tests/mocks resolves the mock tree; -I
 # $(ASFW_ROOT) is the repo root. The sources themselves use only "../"-
-# relative quote-includes (verified against ConfigROM/Remote/ROMReader.cpp
-# and ConfigROM/Parse/ConfigROMParser.cpp -- neither needs the repo root on
-# the path to resolve), but B1's mode definition puts it on the path
-# regardless, so it stays here too for parity with that decision.
+# relative quote-includes (verified by a full closure walk from the
+# sources.mk roots -- zero unresolved quote-includes), but B1's mode
+# definition puts the repo root on the path regardless, so it stays here
+# too for parity with that decision. -I ASFWDriver/Testing is NOT optional:
+# 9 of the mock headers (IODispatchQueue.h, IOMemoryMap.h, OSSharedPtr.h,
+# OSAction.h, IOService.h, IODispatchSource.h, IOInterruptDispatchSource.h,
+# IOTimerDispatchSource.h, OSObject.h) do a bare #include "HostDriverKitStubs.hpp"
+# with no relative path, same as the CMake host-test build's
+# ${ASFW_DRIVER_DIR}/Testing include dir -- without it those includes fail.
 LEGACY_CXXFLAGS = -std=$(CXXSTD) -Wall -Wextra -DASFW_LEGACY_HOST \
-                  -I$(ASFW_ROOT)/tests/mocks -I$(ASFW_ROOT)
+                  -I$(ASFW_ROOT)/tests/mocks -I$(ASFW_ROOT) \
+                  -I$(ASFW_ROOT)/ASFWDriver/Testing
 
 # LDFLAGS has no effect on this target (ar does not link) -- kept as a `?=`
 # only for contract parity with the probe template; nothing appends it.
