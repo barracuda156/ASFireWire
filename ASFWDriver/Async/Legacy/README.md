@@ -730,3 +730,26 @@ they sit on DIFFERENT buses, so one run scans one of them (the
 device-bearing-controller rule picks; with devices on both, it binds the
 first found). For the multi-node-single-bus case, daisy-chain both
 devices on one port.
+
+Same day, absolute-fallback retest (10.15 mini, LaCie 4big Quadra RAID
+in active OS use): **PASS on the first try — the E2 addendum round is
+green and the fallback design is runtime-proven.** The predicted
+`exclusive open refused (0xe00002c5)` line appeared, then a complete
+58-quadlet scan ran entirely over absolute-addressed commands on the
+local session. What this single run validated: (1) **round-nine's
+`FWAddress.nodeID = 0xFFC0|node6` encoding is now confirmed on the
+wire** (first path where the kernel consumes it); (2) unopened-device
+discovery + `DiscoveredRemoteNodes()`; (3) `kind=Storage
+audioCandidate=0` classification via the SBP-2 unit
+(`0x00609e/0x010483`); (4) first multi-unit-directory device — SBP-2
+unit + LaCie's vendor "button" unit (`0x00d04b/0x484944`, ASCII "HID"),
+both with unit-dir text leaves parsed ("4big Quadra" / "4big Quadra
+(button)"), a 39-entry directory handled, and per-unit Model_Id
+forwarding shown working multi-unit (0x000000 vs 0x004136, both
+matching the raw dirs); (5) an S800 device (linkSpd=3, maxRec=5)
+scanned cleanly at S400. One real parser bug found and fixed on the
+spot: `lun=5111808` (0x4E0000) — the SBP-2 Logical_Unit_Number
+immediate packs ordered/device_type flags in its upper 8 bits and the
+LUN in the low 16 (Linux sbp2.c:983); both parse sites now mask.
+Still untested (the one remaining scan dimension): multiple remote
+nodes on a single bus — needs two devices daisy-chained on one port.
