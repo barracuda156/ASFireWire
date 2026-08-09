@@ -58,7 +58,15 @@ target_compile_definitions(asfw_test_common_interface INTERFACE ASFW_HOST_TEST)
 target_compile_features(asfw_test_common_interface INTERFACE cxx_std_23)
 
 if (CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "GNU")
-  target_compile_options(asfw_test_common_interface INTERFACE -Wno-character-conversion)
+  # -Wcharacter-conversion only exists in newer clang; probe before passing so
+  # older toolchains (e.g. the 10.15 legacy rig's clang 17) don't warn on it.
+  # Probe the positive form: clang accepts unknown -Wno-* silently unless some
+  # other warning fires, which would make a -Wno- probe pass everywhere.
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag(-Wcharacter-conversion ASFW_HAS_WNO_CHARACTER_CONVERSION)
+  if (ASFW_HAS_WNO_CHARACTER_CONVERSION)
+    target_compile_options(asfw_test_common_interface INTERFACE -Wno-character-conversion)
+  endif()
 endif()
 
 # Define shared static libraries used by tests

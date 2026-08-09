@@ -2,12 +2,35 @@
 
 #include "ASFWDriver/ConfigROM/ConfigROMStore.hpp"
 
-#include <barrier>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <thread>
 #include <vector>
 
 namespace {
+
+// One-shot start gate. Deliberately not std::barrier: libc++ marks it
+// unavailable before macOS 11 (needs atomic-wait runtime support in
+// libc++.dylib), and the host tests also build on the 10.15 legacy rig.
+class StartGate {
+public:
+    explicit StartGate(int count) : remaining_(count) {}
+
+    void ArriveAndWait() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (--remaining_ == 0) {
+            cv_.notify_all();
+        } else {
+            cv_.wait(lock, [this] { return remaining_ == 0; });
+        }
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    int remaining_;
+};
 
 ASFW::Discovery::ConfigROM MakeROM(ASFW::Discovery::Generation gen,
                                   uint8_t nodeId,
@@ -40,13 +63,13 @@ TEST(ConfigROMStoreConcurrencyTests, ConcurrentInsertAndLookupDoesNotCrash) {
     constexpr int kThreads = 8;
     constexpr int kIterationsPerThread = 500;
 
-    std::barrier startGate(kThreads + 1);
+    StartGate startGate(kThreads + 1);
     std::vector<std::thread> threads;
     threads.reserve(kThreads);
 
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&, t] {
-            startGate.arrive_and_wait();
+            startGate.ArriveAndWait();
 
             for (int i = 0; i < kIterationsPerThread; ++i) {
                 const auto gen = static_cast<ASFW::Discovery::Generation>((i % 4) + 1);
@@ -62,7 +85,7 @@ TEST(ConfigROMStoreConcurrencyTests, ConcurrentInsertAndLookupDoesNotCrash) {
         });
     }
 
-    startGate.arrive_and_wait();
+    startGate.ArriveAndWait();
 
     for (auto& thread : threads) {
         thread.join();
