@@ -22,15 +22,39 @@ runtime-verified `FireWireLibBusImpl` backend on the two legacy targets
   legacy OS's own kext already does), `Discovery/`, `DeviceProfiles/`,
   `Common/`, `Logging/`, `Async/Interfaces` + `Async/Legacy`, a legacy
   `ITimerScheduler`.
-- **M2 — AVC:** `Protocols/AVC` (FCP needs *inbound* writes → pseudo
-  address spaces via `IOFireWireLib::CreatePseudoAddressSpace` — new
-  backend surface, Fable-only).
-- **M3 — SBP-2:** address spaces + ORB semantics. Not planned in detail
-  yet.
+- **M2 — DICE control (`tools/legacydice`), REDEFINED 2026-08-09** —
+  see the "M2 plan" section below. Was "AVC"; re-scoped after M1 closed,
+  on two findings: (1) no AVC hardware exists on the bench (the Weiss
+  INT_202 is DICE/TCAT, `unitSpecId=0x001c6a` vendor-specific, not
+  `0x00A02D`; the enclosures are SBP-2; user: "no camcorders here"), so
+  an AVC milestone would end review-only with no runtime rounds; (2) the
+  user's stated value target is *audio devices* (Weiss / Metric Halo /
+  Mytek class) — "without audio it remains a curiosity exercise" — and
+  DICE control is the direct first step on that path.
+- **AVC (deferred, unscheduled).** Design finding preserved for whenever
+  AVC hardware appears: raw `CreatePseudoAddressSpace` FCP is **ruled
+  out** — on the legacy OSes `IOFireWireAVC.kext` matches every AVC unit
+  and its `IOFireWireAVCTargetSpace` owns FCP-response arbitration
+  kernel-side; the designed userspace surface is `IOFireWireAVCLib`'s
+  unit interface (`AVCCommand`/`AVCCommandInGeneration`,
+  `references/IOFireWireAVC/IOFireWireAVCLib/IOFireWireAVCLib.h:244/258`),
+  i.e. the substitution point would sit at/above ASFW's FCP layer
+  (`AVCUnit` owns `FCPTransport` and implements `IAVCCommandSubmitter`,
+  `AVCUnit.hpp:68`), not at raw address spaces.
+- **M3 — SBP-2: deprioritized indefinitely** (user 2026-08-09): the
+  legacy OSes drive SBP-2 disks natively; nothing user-visible to gain.
+- **End goal on record (user, 2026-08-09): audio streaming.** Isoch
+  stays parked per `tools/dclprobe/README.md` (do not restart the NuDCL
+  bisection without a new information source — candidate: Apple FireWire
+  SDK's `AVCVideoServices` as a known-good DCL client, or a bus
+  analyzer), but it is the acknowledged critical path after M2 — DICE
+  control alone does not make sound.
 - **Out of scope:** `Protocols/DV` (isoch; NuDCL transmit is parked per
-  `tools/dclprobe/README.md`), `Audio/`, `Bus/`, `Isoch/`, `Hardware/`,
+  `tools/dclprobe/README.md`), `Bus/`, `Isoch/`, `Hardware/`,
   `Controller/` (except type-only headers), `UserClient/`, `Snapshot/`,
-  `Diagnostics/` (M1 does not need metrics).
+  `Diagnostics/` (M1 does not need metrics). `Audio/` is no longer
+  wholesale out of scope: M2 pulls `Audio/Protocols/DICE/{Core,TCAT}`
+  (control plane only — see the M2 plan's scope fence).
 
 ## Ground facts (surveyed 2026-08-08, do not re-derive)
 
@@ -476,6 +500,76 @@ fallback macros already `#ifndef`-guard in `Logging.hpp:15-40` and
 inherit the shim unchanged. `Logging.cpp`'s `MakeCategory` already
 returns `OS_LOG_DEFAULT` (dexts have no `os_log_create`) — no edit.
 Report any os_log call site the shim cannot cover; do not improvise.
+
+## M2 plan — DICE control over the legacy backend (drafted 2026-08-09)
+
+**Milestone:** `tools/legacydice` — controller-side DICE/TCAT control of
+a real device (the Weiss INT_202) on both targets: read the global
+register block (owner, clock caps/select, rate, status, nickname),
+subscribe to and print device notifications, and (E-phase judgment call)
+one safe mutating operation such as a clock/rate change. Control plane
+only: no isoch, no stream bring-up, no AudioDriverKit.
+
+**Ground facts already verified (2026-08-09, don't re-derive):**
+- ASFW's DICE stack lives in `Audio/Protocols/DICE/{Core,TCAT}` +
+  vendor extensions; protocols are constructed with `(busOps, busInfo,
+  routeRegistry, …)` (`DeviceProtocolFactory.cpp:36`) — i.e. they
+  consume the same `IFireWireBus` seam M1 already substitutes. The
+  Weiss profile is keyed to Linux `sound/firewire/dice/dice.c`
+  (`AudioDeviceIds.hpp:33`).
+- DICE notifications are device-initiated FW writes to a host-published
+  local address, latched via `DICENotificationMailbox`
+  (`DICENotificationMailbox.hpp:13`). The legacy equivalent is
+  `IOFireWireLib`'s pseudo address space at a **private** local address
+  — unlike FCP-response, uncontested by any OS stack.
+- References on hand: ASFW's own DICE code, Linux
+  `sound/firewire/dice/`, `alsa-userspace-control-protocols-impl`
+  (TCAT protocols incl. every Weiss model, `README.rst:185-189`).
+
+**Phase M2-A [FABLE] — scope fence + file-set freeze.** Closure-walk
+from a `tools/legacydice` root. Decide and record: which DICE Core files
+are control-plane (`DICETransaction`, `DICETypes`,
+`DICENotificationMailbox`, `DICETcatProtocol`) vs stream-coupled and
+excluded (`DICEDuplexBringupController`, `DICERestartSession` — verify,
+don't assume); whether `DeviceProtocolFactory`/`IDeviceProtocol` ride
+along or `legacydice` wires `DICETcatProtocol` directly (M1 precedent:
+compose directly, skip framework glue); what `Audio/Protocols` common
+headers (`AudioTypes.hpp`, …) get pulled and whether any reaches
+AudioDriverKit (hard stop if so — find the type-only cut, per the M1
+`ControllerTypes.hpp` lesson). Extend `legacy/sources.mk` append-only.
+- **M2-A also answers:** how the dext registers the notification
+  address space + how the device learns it (OWNER register write? read
+  the DICE code + Linux `dice-transaction.c`), and what timer surface
+  DICE control needs (`ITimerScheduler`? plain CFRunLoop? — B3 lands
+  only if actually consumed).
+
+**Phase M2-B [FABLE] — backend surface: inbound address space.** Extend
+the `IFireWireBus` seam (or add a sibling port — decide in M2-A) with a
+minimal register-local-address-space primitive; implement it in
+`FireWireLibBusImpl` over `CreatePseudoAddressSpace` (verify the exact
+v1-interface signature against the 10.6 SDK header, not from memory —
+run-loop dispatch rules from the M1 rounds apply: `TurnOnNotification`
+etc.). Wire it to `DICENotificationMailbox`. New surface is Fable-only.
+
+**Phase M2-C [SONNET] — build wiring.** `tools/legacydice/{main.cpp,
+Makefile}` mirroring `legacyscan`'s (C1/E1 pattern), umbrella Makefile
+target, `sources.mk` additions from M2-A. Ground Rules unchanged.
+
+**Phase M2-D — compile loop** on both targets (user hardware, tarball
+workflow — full-repo `git archive`, canonical CMake/CTest for the test
+half; expect availability-gate class issues on 10.15 per
+[[ppc-toolchain-constraints]]'s inversion note).
+
+**Phase M2-E — runtime rounds** against the Weiss on both rigs, trail
+in `ASFWDriver/Async/Legacy/README.md` as before. Round one bar: global
+register block read + decoded print. Later rounds: notification
+subscription (plug/unplug clock cable, watch NOTIFY), one mutating op.
+Watch item from E2: the Weiss's vendor kext may hold the device on
+10.15 (round-7 history) — the absolute-fallback path does NOT cover
+address-space registration, so an unopenable device is a real limit
+here, not a fallback case.
+
+**Phase M2-F — docs + closure,** same F1/F2 split.
 
 ## Ground Rules for Sonnet sessions
 
