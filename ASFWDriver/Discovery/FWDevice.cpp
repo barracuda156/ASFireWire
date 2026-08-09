@@ -123,6 +123,16 @@ std::vector<RomEntry> FWDevice::ExtractUnitDirectory(
                     entries.push_back(RomEntry{CfgKey::Management_Agent_Offset, value, keyType, 0});
                 }
                 break;
+            case 0x17:  // Model_Id -- per-unit model, read from unit directories by
+                        // Apple's kext too (IOFireWireDevice.cpp:1349 getKeyValue(
+                        // kConfigModelIdKey) against the unit dir). Without this,
+                        // FWUnit::ParseEntries' CfgKey::ModelId case is unreachable
+                        // and every unit reports model 0 (found in E2 round one:
+                        // the Weiss unit dir carries modelId=0x000006).
+                if (keyType == 0) {  // Immediate
+                    entries.push_back(RomEntry{CfgKey::ModelId, value, keyType, 0});
+                }
+                break;
             case 0x38:  // Legacy non-standard fallback for Management_Agent_Offset
                 if (keyType == 1) {
                     entries.push_back(RomEntry{CfgKey::Management_Agent_Offset, value, keyType, 0});
