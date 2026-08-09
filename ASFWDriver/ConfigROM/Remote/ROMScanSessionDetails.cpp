@@ -756,7 +756,13 @@ void ROMScanSession::DetailsDiscovery::OnUnitDirDataReady(bool ok) {
             parsedUnit.unitSwVersion = entry.value;
             break;
         case ASFW::FW::ConfigKey::kUnitDependentInfo:
-            parsedUnit.logicalUnitNumber = entry.value;
+            // SBP-2 Logical_Unit_Number immediates pack ordered/device_type
+            // flags in the upper 8 bits; the LUN itself is the low 16
+            // (cross-validated with Linux sbp2.c:983, `lun_entry & 0xffff` --
+            // a LaCie 4big Quadra carries 0x4E0000 here, LUN 0). The flag
+            // bits are dropped for now; revisit if M3 (SBP-2) needs
+            // device_type.
+            parsedUnit.logicalUnitNumber = entry.value & 0xFFFFu;
             break;
         case ASFW::FW::ConfigKey::kModelId:
             parsedUnit.modelId = entry.value;

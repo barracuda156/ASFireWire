@@ -55,7 +55,9 @@ void FWUnit::ParseEntries(const std::vector<RomEntry>& entries)
                 break;
 
             case CfgKey::Logical_Unit_Number:
-                logicalUnitNumber_ = entry.value;
+                // Low 16 bits only -- the upper 8 carry SBP-2 ordered/
+                // device_type flags (Linux sbp2.c:983, `lun_entry & 0xffff`).
+                logicalUnitNumber_ = entry.value & 0xFFFFu;
                 break;
 
             case CfgKey::ModelId:
