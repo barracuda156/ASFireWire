@@ -186,6 +186,45 @@ runtime-verified `FireWireLibBusImpl` backend on the two legacy targets
   round/trail/tarball methodology as rounds 1–13; trail continues in this
   directory's README.
 
+## E1 output — `tools/legacyscan` design (2026-08-09, not yet compile-verified)
+
+Implemented as `tools/legacyscan/{main.cpp,Makefile}`, linking
+`libasfwlegacy.a` (Makefile mirrors `legacybus_probe`'s post-C2 default
+mode — no `STANDALONE` option here; this tool needs a dozen-plus
+translation units, not just `FireWireLibBusImpl.cpp`, so there's no
+lighter local-compile alternative worth offering).
+
+**"parser" and "DeviceProfiles match" from the composition-root list are
+satisfied transitively, not called directly:**
+- `ROMScanner`'s completion callback already hands back fully-parsed
+  `ConfigROM` (verified `ROMScanSession.cpp`/`ROMScanSessionDetails.cpp`
+  both call into `ConfigROMParser`) — `rootDirMinimal`, `vendorName`,
+  `modelName`, `unitDirectories` arrive populated.
+- `DeviceRegistry::UpsertFromROM` already queries
+  `DeviceProfiles::Audio::AudioProfileRegistry::LookupIdentity` +
+  `LookupBestAudioProfile` internally (`DeviceRegistry.cpp:51,145`) as
+  part of building each `DeviceRecord` — this is where Weiss INT_202
+  gets matched, with zero extra code in `legacyscan` itself.
+
+**No `TopologySnapshot`/`TopologyManager` instance is built.** M1
+excludes `SelfIDCapture`/`TopologyManager.cpp` entirely (types-only, per
+A1). `ROMScanRequest::targetNodes` is populated instead from the same
+`IOFireWireDevice` → `"FireWire Node ID"` registry walk
+`legacybus_probe` already uses for node discovery (rounds 1–13) —
+verified against `ROMScanSession.cpp:104-133` that a non-empty
+`targetNodes` bypasses `request.topology` entirely except for the
+(here-irrelevant, `doIRMCheck=false`) IRM/root checks, and that the
+local node is filtered out unconditionally either way (`:125`). A
+default-constructed `Driver::TopologySnapshot{}` is passed and never
+consulted.
+
+**Not yet compile-verified** — no macOS SDK in the agent sandbox; every
+type/signature used was cross-checked directly against the real headers
+(`ROMScanner.hpp`, `ConfigROMStore.hpp`, `DeviceRegistry.hpp`,
+`DeviceManager.hpp`, `FWDevice.hpp`, `FWUnit.hpp`, `SpeedPolicy.hpp`,
+`FWTypes.hpp`) rather than compiled. First real build is D-loop work,
+same as the rest of this session.
+
 ## Phase F — Docs and closure
 
 - **F1 [SONNET] Doc updates.** Blocked by E2. Instructions: add a "Legacy
