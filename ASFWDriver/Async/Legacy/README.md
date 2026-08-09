@@ -203,6 +203,85 @@ macro it came from (`IOFIREWIRELIBCOMMAND_C_GUTS*` → generic
 ref), not just whether the call "looks like" it should work on the object
 you have in hand.
 
+## Legacy build
+
+`BUILD_PLAN.md` Phases A–C decided and landed the build wiring. This section
+is the practical how-to; `BUILD_PLAN.md` stays the authoritative record of
+*why* each piece is shaped the way it is (exclusion table, per-primitive
+seam mapping).
+
+**Build commands.** A repo-root `Makefile` is the umbrella over `legacy/`
+(the static archive) and both consumer tools — it's unrelated to the
+DriverKit dext build (`./build.sh` / `project.yml` / Xcode, see the top-level
+`CLAUDE.md`) and never touches `ASFWDriver.xcodeproj`:
+
+```sh
+make                     # build libasfwlegacy.a, legacybus_probe, legacyscan
+make legacy              # just the archive
+make legacybus_probe     # just that tool (builds the archive first)
+make legacyscan          # just that tool (builds the archive first)
+make install             # honours DESTDIR and PREFIX for all three
+make clean               # cleans all three
+```
+
+Every tunable is `?=` and propagates from the root Makefile into each
+sub-make (`legacy/Makefile`, `tools/legacybus_probe/Makefile`,
+`tools/legacyscan/Makefile`): `CXX`, `CXXSTD` (default `c++23`), `CXXFLAGS`,
+`CPPFLAGS`, `LDFLAGS`, `LDLIBS`, `ARCHFLAGS`, `PREFIX`, `DESTDIR`. MacPorts-
+style example (from the root Makefile's own header comment):
+
+```sh
+make CXX=${configure.cxx} CXXFLAGS="${configure.cxxflags}" \
+     LDFLAGS="${configure.ldflags}" PREFIX=${prefix}
+make install DESTDIR=${destroot} PREFIX=${prefix}
+```
+
+**10.6/PPC needs `LDLIBS=-latomic`.** `legacyscan`'s first real link on
+MacPorts GCC 16 (32-bit PowerPC) failed with unresolved `std::atomic`
+symbols that clang on 10.15 x86_64 never hits — the M1 set genuinely uses
+`std::atomic` outside test code (e.g. `Logging/LogRing.hpp`,
+`Discovery/DeviceManager.hpp`), and GCC/PPC needs libatomic linked in for
+some of it. Pass it as `LDLIBS`, not `LDFLAGS`: every Makefile here links
+with `$(ALL_LDFLAGS) -o $@ <objects> <libs> $(ALL_LDLIBS)` (see e.g.
+`tools/legacyscan/Makefile`'s `$(SCAN)` rule) — flags meant to affect the
+compile/link step go first, but a library that resolves symbols *used by*
+the objects before it has to come after them on the command line, which is
+what `LDLIBS` is for. Putting `-latomic` in `LDFLAGS` puts it on the wrong
+side of that link line and it silently has no effect.
+
+**What M1 covers.** `libasfwlegacy.a` = Config ROM scan/parse/store
+(`ConfigROM/` minus `Local/`) + device/unit discovery (`Discovery/`) +
+`DeviceProfiles` matching + `Logging`, all running over the
+`FireWireLibBusImpl` (`IOFireWireLib`) backend instead of ASFW's OHCI
+transport. Excluded (build-level only, nothing deleted — see
+`[[exclude-dont-delete]]`): all OHCI transport (`Hardware/`, `Isoch/`,
+`Bus/` bus-policy internals, `Async/` minus `Interfaces/`+`Legacy/`),
+local Config ROM staging, SelfID/topology capture, `Protocols/AVC` (M2 —
+needs a pseudo-address-space backend surface first) and `Protocols/SBP2`
+(M3). The full file-by-file reasoning is `BUILD_PLAN.md`'s "A1 output"
+exclusion table — read that before adding or removing anything from
+`legacy/sources.mk` rather than re-deriving it here.
+
+**The `ASFW_LEGACY_HOST` seam.** A third build mode alongside the DriverKit
+dext and the CMake-test `ASFW_HOST_TEST` mode: it defines `-DASFW_LEGACY_HOST`
+and puts `-I tests/mocks -I ASFWDriver/Testing -I .` on the include path, so
+every `<DriverKit/...>` include in the M1 closure resolves against the
+vendored mock tree (`tests/mocks/DriverKit/`) instead of a real SDK that
+doesn't exist for these targets — with a couple of primitives (`IOReturn`,
+`os_log`) mapped to the real platform instead of the mock where the mock
+isn't production-adequate. Full per-primitive table and the reasoning behind
+each mapping is `BUILD_PLAN.md`'s Phase B ("B1 output").
+
+**Tarball packaging rule.** When shipping a source tarball for one of the
+legacy targets, include only `tests/mocks/DriverKit/` from the mock tree —
+**not** the whole `tests/mocks/`. The other mock subdirs (`libkern/`,
+`mach/`, `os/`) are Linux-host shims built to shadow the real macOS SDK on
+this repo's CI/CMake host; on an actual macOS target with `-Itests/mocks`
+on the path they instead shadow the *real* SDK headers those subdirs
+duplicate (first hit: `<libkern/OSByteOrder.h>` resolving to a shim lacking
+`OSHostByteOrder`, breaking `CFByteOrder.h`). Found packaging the first E2
+source tarball for the 10.15 run.
+
 ## Runtime-verified
 
 2026-08-08, `tools/legacybus_probe` against a real device (a Weiss INT_202)
