@@ -184,7 +184,21 @@ runtime-verified `FireWireLibBusImpl` backend on the two legacy targets
   (eager-open, controller scoping) get revisited if they bite.
 - **E2 [FABLE] Runtime rounds on both machines.** Same
   round/trail/tarball methodology as rounds 1–13; trail continues in this
-  directory's README.
+  directory's README. **CLOSED 2026-08-09 — see "E2 output" below.**
+
+## E2 output — runtime matrix (closed 2026-08-09)
+
+Full round-by-round trail in this directory's README ("Runtime-verified").
+Summary: 10.15 x86_64 (two-controller mini) — first run exposed the
+multi-controller scoping gap (scan completed empty; target node number
+collided with the other bus's local node ID), fixed by controller-scoped
+discovery/resolution in `FireWireLibBusImpl` (commit `1cbf409`), then
+PASS; replug/renumber-across-runs PASS; Model_Id fix (commit `3d21b44`,
+found by E2 — `FWDevice::ExtractUnitDirectory` dropped key 0x17) PASS.
+10.6 PPC (G5) — Open()-rewrite regression PASS, Model_Id PASS, output
+byte-identical across endianness. Caveats: one device class tested
+(Weiss INT_202); in-session renumber/removal paths verified by review
+only (legacyscan's lifetime is too short to exercise them manually).
 
 ## E1 output — `tools/legacyscan` design (2026-08-09, not yet compile-verified)
 
@@ -227,12 +241,52 @@ same as the rest of this session.
 
 ## Phase F — Docs and closure
 
-- **F1 [SONNET] Doc updates.** Blocked by E2. Instructions: add a "Legacy
-  build" section to this directory's README (build commands, targets,
-  what M1 covers) and a `tools/legacyscan/README.md` following
-  `tools/legacybus_probe/README.md`'s structure. Content outline will be
-  provided by Fable in the task description at the time; do not write
-  claims about runtime behavior that the E2 trail does not contain.
+- **F1 [SONNET] Doc updates.** ~~Blocked by E2~~ — **E2 closed 2026-08-09
+  (see "E2 output" below); F1 is UNBLOCKED and its content outline
+  follows.** Instructions: add a "Legacy build" section to this
+  directory's README (build commands, targets, what M1 covers) and a
+  `tools/legacyscan/README.md` following
+  `tools/legacybus_probe/README.md`'s structure. Do not write claims
+  about runtime behavior that the E2 trail (README "Runtime-verified"
+  section) does not contain.
+
+  **F1 content outline (Fable, 2026-08-09):**
+  1. README "Legacy build" section (place it right before
+     "Runtime-verified"):
+     - Build commands: repo-root `make` / `make install` / `make clean`
+       (umbrella over `legacy/` + both tools); per-target `make legacy`,
+       `make legacybus_probe`, `make legacyscan`; every tunable is `?=`
+       (CXX, CXXSTD, CXXFLAGS, CPPFLAGS, LDFLAGS, LDLIBS, ARCHFLAGS,
+       PREFIX, DESTDIR) and propagates to sub-makes; the MacPorts-style
+       example from the root Makefile header; note `LDLIBS=-latomic` is
+       needed on the 10.6/PPC MacPorts GCC target and why it must be
+       LDLIBS not LDFLAGS (link order — see the tool Makefile comments).
+     - What M1 covers: `libasfwlegacy.a` = ConfigROM scan/parse/store +
+       Discovery (FWDevice/FWUnit/DeviceRegistry/DeviceManager) +
+       DeviceProfiles matching + Logging over the IOFireWireLib backend;
+       excluded: all OHCI transport, isoch, SelfID/topology, AVC (M2),
+       SBP-2 (M3). Cite this file's exclusion table rather than
+       restating it.
+     - The `ASFW_LEGACY_HOST` seam in one paragraph + pointer to Phase B
+       of this file; tarball packaging rule: ship only
+       `tests/mocks/DriverKit/` from the mock tree (the other mock
+       subdirs shadow real SDK headers — see E2 trail).
+  2. `tools/legacyscan/README.md` (mirror legacybus_probe README's
+     section order): what it is (M1 composition root; wiring list from
+     main.cpp's header comment); usage (`legacyscan`, `--settle N`);
+     how discovery works (backend's controller-scoped
+     DiscoveredRemoteNodes, NOT a registry walk — one paragraph, cite
+     main.cpp's header comment); expected output annotated from a real
+     E2 run (Weiss INT_202, either target — copy from the trail, do not
+     invent); known noise: `[TempROMScan*]` lines (temporary triage
+     logging pending the Saffire question, prints at all levels under
+     the legacy shim) and the 10.6 `malloc_error_break` note
+     (dual-libstdc++, harmless — cite the trail); runtime-verified
+     matrix table (10.6/PPC + 10.15/x86_64, single device class, the
+     two caveats from the E2 closure entry).
+  3. Ground rules unchanged: work only this task, commit message
+     `docs: F1 -- legacy-build + legacyscan docs (BUILD_PLAN.md)`, no
+     code changes, no claims beyond the trail.
 - **F2 [FABLE] Review, memory, CLAUDE.md pointer.** Fable reviews every
   Sonnet diff before it is committed, updates project memory, and adds a
   one-line pointer to this plan in CLAUDE.md's architecture notes if the

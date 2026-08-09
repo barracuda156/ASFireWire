@@ -669,3 +669,18 @@ rebuild (checked via `grep -c "case 0x17"` guidance; the rebuilt binary
 prints `model=0x000006` on the unit line, confirming the
 ExtractUnitDirectory fix end-to-end on real hardware). Still pending:
 the G5 rerun (Open() rewrite regression + Model_Id on big-endian PPC).
+
+Same day, G5 rerun (10.6/PPC, Weiss attached): **PASS — E2's runtime
+matrix is closed.** Single-controller path of the rewritten `Open()`
+regression-checked (no controllers line printed, correct — it only
+appears when >1 exist; `localNodeID=2` matches the rig's known
+device+phantom-PHY+Mac topology), the phantom PHY at node 1 correctly
+absent from discovery (no IOFireWireDevice object → 1 remote node found),
+scan output byte-identical to 10.15 on big-endian PPC, and
+`model=0x000006` on the unit line verifies the Model_Id fix on the
+big-endian target too. Final E2 matrix: 10.15 x86_64 — controller
+scoping, replug/renumber across runs, Model_Id, all PASS; 10.6 PPC —
+Open()-rewrite regression, Model_Id, endian parity, all PASS. Caveats
+kept honest: single device class tested (Weiss INT_202 only — a
+second-device round appends here if hardware appears); in-session
+renumber/removal paths verified by review only.
