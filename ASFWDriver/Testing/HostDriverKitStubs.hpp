@@ -240,12 +240,19 @@ public:
 
     kern_return_t SetHandler(OSAction*) { return kIOReturnUnsupported; }
     kern_return_t SetEnableWithCompletion(bool, void*) { return kIOReturnUnsupported; }
+#if defined(__BLOCKS__)
     kern_return_t Cancel(void (^handler)(void)) {
         if (handler) {
             handler();
         }
         return kIOReturnSuccess;
     }
+#else
+    // GCC has no Blocks support at all (not just on PPC) -- this stub class is
+    // unreachable from the legacy M1 closure, so the fallback signature only
+    // needs to parse, not match the real DriverKit ABI.
+    kern_return_t Cancel(void*) { return kIOReturnSuccess; }
+#endif
 };
 
 class IOTimerDispatchSource : public OSObject {
@@ -264,10 +271,16 @@ public:
         return kIOReturnUnsupported;
     }
 
+#if defined(__BLOCKS__)
     kern_return_t Enqueue(unsigned int, void (^)(void*, size_t)) {
         return kIOReturnUnsupported;
     }
-    
+#else
+    // Same GCC-has-no-Blocks reasoning as IOInterruptDispatchSource::Cancel
+    // above -- this stub class is unreachable from the legacy M1 closure.
+    kern_return_t Enqueue(unsigned int, void*) { return kIOReturnUnsupported; }
+#endif
+
     kern_return_t SetEnable(bool) { return kIOReturnUnsupported; }
     kern_return_t Cancel(void*) { return kIOReturnUnsupported; }
 };
