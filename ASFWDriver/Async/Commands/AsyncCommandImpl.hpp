@@ -76,7 +76,8 @@ AsyncHandle AsyncCommand<Derived>::Submit(AsyncSubsystem& subsys) {
         return AsyncHandle{0};
     }
 
-    // TODO: Temporary topology/ROM triage log. Remove once Saffire init is understood.
+    // Opt-in AT header triage (define ASFW_DEBUG_TEMP_RX_TX=1), for device
+    // bring-up debugging. Compiled out by default.
     // The whole block only feeds the log, so gate it entirely — otherwise the
     // decoded fields are unused in every translation unit that includes this
     // header, which is the bulk of the driver's -Wunused-variable noise.

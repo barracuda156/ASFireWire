@@ -350,7 +350,8 @@ void RxPath::ProcessReceivedPacket(ARContextType contextType,
     ASFW_LOG_V2(Async, "📥 AR/RSP: tCode=0x%X rCode=0x%X tLabel=%u src=0x%04X→dst=0x%04X payload=%zu bytes",
                tCode, rCode, tLabel, sourceID, destinationID, payloadLen);
 
-    // TODO: Temporary topology/ROM triage log. Remove once Saffire init is understood.
+    // Opt-in AR packet triage (define ASFW_DEBUG_TEMP_RX_TX=1), for device
+    // bring-up debugging. Compiled out by default.
 #if ASFW_DEBUG_TEMP_RX_TX
     ASFW_LOG_V4(Async,
              "[TempRX] gen=%u src=0x%04x dst=0x%04x tLabel=%u tCode=0x%x rCode=0x%x event=0x%02x payloadBytes=%zu q0=0x%08x q1=0x%08x",
