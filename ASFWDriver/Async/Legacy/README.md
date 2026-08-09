@@ -621,3 +621,37 @@ Not yet retested on hardware. Expected on the two-controller mini: an
 `[FireWireLibBus] 2 FireWire controllers present...` stderr line, then a
 normal scan finding the Weiss. The G5 (single controller) should behave
 byte-identically to the pre-fix milestone run.
+
+Same day, round-one retest after the scoping fix: **PASS on the
+two-controller mini — open track "multi-controller scoping" is closed on
+the very machine that exposed it.** Output confirmed every element of the
+fix: `[FireWireLibBus] 2 FireWire controllers present; bound the one with
+1 remote device(s)`, then `localNodeID=0 generation=145` (the *right*
+controller this time — the Weiss sits at node 1 on that bus, no more
+collision with the local node ID), a clean 36-quadlet scan at S400, and
+BIB/text/unit/DeviceProfiles output byte-identical to the 10.6/PPC
+milestone run (GUID `0x001c6a0001800124`, "Weiss_Engineering_Ltd." /
+"INT_202", unitSpecId=0x001c6a unitSwVersion=0x000001 modelId=0x000006,
+`vendor=Weiss Engineering model=INT202 kind=VendorSpecificAudio
+audioCandidate=1`). G5 regression rerun still pending.
+
+Two findings from reading that output closely:
+
+- **Real production bug, found and fixed (not legacy-specific):** the
+  unit line printed `model=0x000000` while the raw unit directory carried
+  `modelId=0x000006`. `FWDevice::ExtractUnitDirectory` re-parses raw
+  unit-directory quadlets but had no `case 0x17` (Model_Id), so
+  `FWUnit::ParseEntries`' `CfgKey::ModelId` case was unreachable — every
+  FWUnit everywhere (dext included) reported model 0. Apple's kext reads
+  Model_Id from unit directories the same way
+  (`IOFireWireDevice.cpp:1349`). Fixed; every *other* key ParseEntries
+  handles was checked and is forwarded. Expected next run:
+  `model=0x000006` on the unit line.
+- **Expected-empty, not bugs:** unit `vendor=""/product=""` —
+  `FWUnit::ExtractTextLeaves` is a deliberate stub in production code.
+  The per-quadlet `[TempROMScanTX/RX]` chatter is an unconditional
+  `ASFW_LOG` pair in `ROMReader.cpp` marked "Temporary ROM discovery
+  triage log. Remove once Saffire init is understood" — visible here
+  because the legacy os_log shim prints every level to stderr. Left
+  alone pending the Saffire question; if it is resolved, deleting those
+  two lines (or gating them V2+) makes legacyscan output nearly silent.
