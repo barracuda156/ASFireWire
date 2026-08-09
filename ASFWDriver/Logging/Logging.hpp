@@ -85,6 +85,10 @@ inline void LegacyOsLogWithType(os_log_t, os_log_type_t, const char* fmt, ...) {
 #define os_log_with_type(log, type, fmt, ...) os_log((log), fmt, ##__VA_ARGS__)
 #endif
 
+#ifndef os_log
+#define os_log(log, fmt, ...) os_log_with_type((log), OS_LOG_TYPE_DEFAULT, fmt, ##__VA_ARGS__)
+#endif
+
 #ifndef ASFW_DEBUG_BUS_RESET_PACKET
 #define ASFW_DEBUG_BUS_RESET_PACKET 0
 #endif
