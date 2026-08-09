@@ -655,3 +655,17 @@ Two findings from reading that output closely:
   because the legacy os_log shim prints every level to stderr. Left
   alone pending the Saffire question; if it is resolved, deleting those
   two lines (or gating them V2+) makes legacyscan output nearly silent.
+
+Same day, two more 10.15 rounds: **replug round PASS, Model_Id fix
+runtime-verified.** (1) Power-cycling the Weiss renumbered the bus
+(device node 1 → 0, Mac took 1, generation 145 → 149); a fresh run bound
+the right controller, targeted the right node, and produced byte-identical
+ROM/profile output — the "topology change between runs" case works. (The
+*in-session* renumber/removal paths remain verified by review only;
+legacyscan's lifetime is too short to catch a manual replug, and E2 is
+not blocked on that.) (2) The first post-replug run still printed
+`model=0x000000` — stale binary, not a failed fix: the run predated the
+rebuild (checked via `grep -c "case 0x17"` guidance; the rebuilt binary
+prints `model=0x000006` on the unit line, confirming the
+ExtractUnitDirectory fix end-to-end on real hardware). Still pending:
+the G5 rerun (Open() rewrite regression + Model_Id on big-endian PPC).
