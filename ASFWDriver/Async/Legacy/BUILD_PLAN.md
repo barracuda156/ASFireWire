@@ -526,7 +526,8 @@ only: no isoch, no stream bring-up, no AudioDriverKit.
   `sound/firewire/dice/`, `alsa-userspace-control-protocols-impl`
   (TCAT protocols incl. every Weiss model, `README.rst:185-189`).
 
-**Phase M2-A [FABLE] — scope fence + file-set freeze.** Closure-walk
+**Phase M2-A [FABLE] — scope fence + file-set freeze.** **DONE
+2026-08-09 — see "M2-A output" below.** Closure-walk
 from a `tools/legacydice` root. Decide and record: which DICE Core files
 are control-plane (`DICETransaction`, `DICETypes`,
 `DICENotificationMailbox`, `DICETcatProtocol`) vs stream-coupled and
@@ -570,6 +571,56 @@ address-space registration, so an unopenable device is a real limit
 here, not a fallback case.
 
 **Phase M2-F — docs + closure,** same F1/F2 split.
+
+## M2-A output — DICE control file set (frozen 2026-08-09)
+
+Closure walk from a `tools/legacydice` root, every edge verified by
+reading the includes (not assumed):
+
+**One new .cpp** — `Audio/Protocols/DICE/Core/DICETransaction.cpp`
+(appended to `legacy/sources.mk`). Headers riding along, all clean:
+`DICETypes.hpp` (→ `Async/AsyncTypes.hpp`, already M1),
+`DICENotificationMailbox.hpp` (pure `<atomic>`),
+`Protocols/Ports/ProtocolRegisterIO.hpp` + `FireWireBusPort.hpp`
+(→ `IFireWireBusInfo/Ops` — the exact M1-substituted seam — plus
+`Discovery/DeviceRegistry.hpp`, already M1),
+`Common/WireFormat.hpp` + `Common/CallbackUtils.hpp` (pure std). The
+`<DriverKit/IOReturn.h>` includes resolve via the existing B1 seam.
+**Zero AudioDriverKit reachability. No timer surface consumed — B3
+stays deferred again.**
+
+**Excluded (stream-coupled or framework glue):**
+`DICETcatProtocol.{hpp,cpp}` (hard-includes
+`DICEDuplexBringupController.hpp` + `Duplex/IDuplexDeviceControl.hpp` +
+`IDeviceProtocol.hpp`), `DICEDuplexBringupController`,
+`DICERestartSession`, `Backends/DiceAudioBackend`,
+`DeviceProtocolFactory`. Per the M1 precedent, `legacydice` composes
+`DICETransaction` over `ProtocolRegisterIO` directly.
+
+**Owner-claim / notification design facts (for M2-B and the tool):**
+- The dext claims the DICE OWNER register with a 64-bit CAS of
+  `(localNodeId << 48) | NotificationMailbox::kHandlerOffset`
+  (`DICEDuplexBringupController.cpp:281/470-522`) — that logic lives in
+  an *excluded* file, so `legacydice` re-composes the same small
+  read→CAS sequence itself; cross-check against Linux
+  `dice-transaction.c` before writing it.
+- `CompareSwap64BE` rides `ProtocolRegisterIO` →
+  `IFireWireBusOps::Lock` (`ProtocolRegisterIO.hpp:181/197`). The M1
+  backend has only runtime-proven **32-bit** CAS (E-round lock test);
+  **M2-B must verify the 64-bit path through IOFireWireLib's
+  CompareSwapCommandInterface against the 10.6 SDK header** — declared
+  shape AND at runtime (a header declaring it doesn't prove the plugin
+  populates it; M1 lesson).
+- Inbound delivery contract to reproduce: the dext matches
+  `NotificationMailbox::MatchesDestOffset(ctx.destOffset)` and calls
+  `PublishWireQuadlet` (`Service/LocalRequestWiring.cpp:150-157`);
+  consumers observe via `NotificationMailbox::SetObserver`
+  (`DiceAudioBackend.cpp:66`). **Address caveat:**
+  `kHandlerOffset` is a fixed dext-chosen offset, but IOFireWireLib's
+  `CreatePseudoAddressSpace` allocates its own address — the legacy
+  path must claim OWNER with the *returned* address and publish to the
+  mailbox from its own handler, bypassing `MatchesDestOffset`. Decide
+  the exact shape in M2-B, not ad hoc in the tool.
 
 ## Ground Rules for Sonnet sessions
 
