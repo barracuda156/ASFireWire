@@ -765,3 +765,11 @@ diagnosing screenshot (`fw/node@30e002000000cb`). Quirks, both benign:
 vendor name (no text leaf, OUI not in the audio-oriented name table).
 `lun=5111808` expected on this pre-LUN-fix binary. Remaining scan
 dimension: multiple remote nodes on one bus (daisy-chain round).
+
+Same day, mini with devices on BOTH controllers (Weiss on built-in,
+LaCie on dock): first firing of the "devices on the other controller(s)
+are OUT OF SCOPE" warning — the multi-controller selection log works as
+designed (both controllers device-bearing, first-found wins, skip
+disclosed). LaCie output byte-identical to its earlier round on the same
+pre-LUN-fix binary. Note this is NOT the multi-node-single-bus round:
+two buses, one device each.
