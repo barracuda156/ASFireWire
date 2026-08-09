@@ -1,0 +1,193 @@
+# dclprobe vs. Apple's known-good NuDCL transmitter
+
+Diff of `dclprobe`'s ring construction and start sequence against
+`UniversalTransmitter.cpp` from Apple's AVCVideoServices
+(`references/FireWireSDK26/Examples/AVCVideoServices-42/`, the NuDCL-only
+transmit client in FireWire SDK 26). This is the "new information source"
+required by the un-park rule; analysis done 2026-08-09, no code changed yet.
+
+AVS sources have CR-only line endings; all `UniversalTransmitter.cpp` line
+numbers below refer to the CR→LF-converted view (`tr '\r' '\n'`). Userlib and
+kext cites are `references/IOFireWireFamily/` (IOFireWireLib.CFPlugInProj and
+IOFireWireFamily.kmodproj).
+
+## The park symptom, restated
+
+A cadence-baked NuDCL send ring is accepted end-to-end (every call succeeds,
+`PrintDCL` shows the program landed, port `GetSupported` healthy) but never
+executes: no packets, no timestamps, no callbacks, no error, on both 10.6/PPC
+and 10.15/x86_64. Crucially, `--minimal-program` (no user headers, no
+timestamp/status pointers, no callbacks) is *also* dead — so per-DCL
+decorations are exonerated. Whatever kills it lives in **start conditions,
+program topology, DCL flags, or port/channel wiring**. The diff below covers
+exactly that space.
+
+## Differences, ranked by likelihood of being the killer
+
+### S1 — Start conditions: AVS never starts "immediately" (PRIME SUSPECT)
+
+AVS constructs a cycle-match mask from `numStartupCycleMatchBits` (default
+**13**, `AVSShared.h:101`, constructor `UniversalTransmitter.cpp:129-137`) and
+creates the local port with:
+
+```
+startEvent = kFWDCLCycleEvent      (whenever mask != 0)
+startState = 0
+startMask  = 0x01FFF000            (13 bits: the full cycleCount field)
+```
+
+(`UniversalTransmitter.cpp:446-457`). The test app comment spells it out:
+*"13 bits means start on any 1-second boundary"*
+(`UniversalTransmitTest.cpp:156`). So the known-good client **always arms the
+talker to start on a cycle match** — it never exercises immediate start.
+
+dclprobe passes `0, 0, 0` (`dcl_probe.cpp:387-395`). Per the API contract
+(`IOFireWireBus.h:228-243`) `kFWDCLImmediateEvent` is legal for "start without
+waiting" — but its numeric value is only documented prose in the OSS drop (the
+enum lives in installed SDK headers; **verify on the Mac that
+`kFWDCLImmediateEvent == 0`**), and more importantly the immediate-start talker
+path through closed `AppleFWOHCI` is exactly the corner no Apple client tests.
+A silently-never-armed IT context here reproduces the park symptom perfectly.
+
+**Experiment:** add a `--start-on-second` mode replicating AVS verbatim:
+`kFWDCLCycleEvent / 0 / 0x01FFF000`. Cheapest possible bisect, highest prior.
+
+### S2 — Program topology: AVS never compiles a closed loop
+
+dclprobe builds a compile-time-closed ring: last DCL branches to first
+(`dcl_probe.cpp:362-368`), no exit, no overrun DCL, zero `Notify()` calls.
+
+AVS never does this — in either API generation. The NuDCL program is built
+**open**: no branches at all at pool-build time (`UniversalTransmitter.cpp:
+364-416`), plus one extra "overrun" DCL with a callback and no successor
+(`:418-439`). Then, per start (`prepareForTransmit`, `:645-708`):
+
+1. segment-end DCLs get branches to the next segment start, except the last,
+   which branches to the **overrun DCL** (`:668-670`) — the compiled program
+   always has a terminating tail;
+2. every cycle buffer is filled (`:676-682`);
+3. **the entire program is pushed with `Notify(kFWNuDCLModifyNotification)`
+   in batches of ≤30 DCLs** (`:687-706`; `kMaxNuDCLsPerNotify = 30`, `:80-81`
+   — "the maximum number of DCLs that can be passed in a Notify call");
+4. only then `AllocateChannel` → `Start` (`startTransmit`, `:506-547`).
+
+While running, each segment callback refills its segment, re-aims the *previous*
+tail back into the ring with `SetDCLBranch` +
+`Notify(kFWNuDCLModifyJumpNotification, 1 DCL)` (`:1061, :1084-1096`), keeping
+exactly one overrun tail alive at all times. Overrun/force-stop → full
+stop/re-prepare/restart (`:904-948`). The classic-DCL transmitters
+(`DVTransmitter`, `MPEG2Transmitter` classic path) use the same virtual-ring
+idiom with `DCLJump` re-patching — **no Apple client ever ships a
+compile-time-closed ring to the DCL compiler.** If the translator/compiler
+walks the program expecting a terminated chain, a pre-closed loop failing to
+arm (without an error surface) is plausible.
+
+**Experiment:** replicate the open-tail shape: build unbranched, add overrun
+DCL, set branches, full-program Modify-notify sweep, then allocate/start.
+Note: a branch-only change pushed later must use
+`kFWNuDCLModifyJumpNotification`, not `kFWNuDCLModifyNotification`.
+
+### S3 — DCL flags: AVS sets `kNuDCLDynamic | kNuDCLUpdateBeforeCallback` on every DCL
+
+Every packet DCL and the overrun DCL get
+`SetDCLFlags(dcl, kNuDCLDynamic | kNuDCLUpdateBeforeCallback)`
+(`UniversalTransmitter.cpp:387, :433`). dclprobe deliberately calls no
+`SetDCLFlags` (README inference item 4 — the enumerator wasn't in the OSS kext
+drop). AVS compiles against the stock 10.4/10.5 SDKs, so **the enumerators are
+in the installed SDK headers** — that availability question is now closed. If
+the compiler treats flag-less DCLs as fusable/static in a way that breaks the
+ring's branch, this is the third structural difference that survives the
+`--minimal-program` exoneration.
+
+**Experiment:** set both flags on every DCL, matching AVS.
+
+### S4 — User-header mask scope: AVS claims only SY and TAG
+
+AVS per-cycle header/mask (4 quadlets per DCL, header at +0, mask at +2,
+`SetDCLUserHeaderPtr(dcl, &q[0], &q[2])`, `:393-395`):
+
+```
+header[0] = (tag << 14) | sy
+mask[0]   = 0x0000C00F      // "User-control of just the SY and TAG field"
+mask[1]   = 0x00000000      // "All bits in this header quad are auto-set!"
+```
+
+(`:809-813`). dclprobe's default mask claims **tcode** in quadlet 0 and
+**data_length** (`0xFFFF0000`) in quadlet 1 (`wire_math.cpp BuildHeaderMask`);
+`--own-full-header` additionally claims spd + channel. README inference item 1
+("is data_length honoured or recomputed?") is **answered by policy**: the
+known-good client doesn't claim it — leave data_length, tcode, channel, spd to
+the DCL engine. (Can't explain the minimal-program failure — `--no-user-header`
+was also dead — but the default mask should shrink to `0x0000C00F / 0x0` for
+wire correctness. Note `--own-full-header` bakes a channel number before
+`AllocateChannel` has picked one — wrong-channel hazard if ever used.)
+
+### S5 — No remote/listener port (structurally cleared, one caveat)
+
+AVS always creates a remote isoch port (`CreateRemoteIsochPort(nub, false, …)`,
+`:343-362`) with all five handlers, adds it as **listener**, and the local port
+as talker (`:483-487`). Channel and speed selection flow through the remote
+port's `GetSupported` (`:824-847`) — note it returns `~1ULL` for "any channel",
+i.e. **it excludes bit 0 = channel 63**, and a specific channel as bit
+`(63 - chan)`.
+
+dclprobe is talker-only. The userlib source clears this structurally:
+`IsochChannel::AllocateChannel` intersects only existing ports' masks
+(`IOFireWireLibIsochChannel.cpp:163-180`), calls `AllocatePort` on the talker
+(`:204-205`), and `Start()` starts listeners-then-talker, talker alone fine
+(`:268-269`). So the missing listener shouldn't prevent start — but with no
+listener the channel comes from the talker's full hardware mask, so the chosen
+channel number differs from any AVS-shaped run. Low suspicion; replicate only
+if S1–S3 all fail.
+
+### S6 — Environment / lifecycle differences (noted, low suspicion)
+
+- **AVS never calls `Open()` on the device.** It gets the local node with the
+  plain nub UUID (`kIOFireWireNubInterfaceID`) and no session
+  (`AVSCommon.cpp GetFireWireLocalNodeInterface`). dclprobe Opens a v6
+  interface. Open succeeding suggests harmless, but the known-good baseline is
+  session-less.
+- AVS allocates the DCL/data buffer with `vm_allocate` (whole-page), dclprobe
+  with `posix_memalign(4096)`. Equivalent on paper.
+- `CreateNuDCLPool(nub, 0, …)` — capacity hint 0 vs dclprobe's exact count.
+- Timestamp pointer only on **segment-end** DCLs (`:403`); dclprobe stamps
+  every DCL. AVS TX never uses `SetDCLStatusPtr` at all.
+- Update list of a segment-end DCL is `{itself}` (the saveBag passed to
+  `AllocateSendPacket` at `:375-378` collects only the segment-end DCL, then
+  `SetDCLUpdateList(dcl, bag)` `:406`) — dclprobe's `--self-update-list`
+  matches known-good practice.
+- Local port gets `SetFinalizeCallback`; `stopTransmit` waits for it before
+  returning (`:464-466, :583-584`). Matters for clean teardown, not start.
+- Geometry: default 3 segments × 1000 cycles (`AVSShared.h:97-98`) — one
+  callback per 125 ms. Apple's stack is engineered for coarse service
+  granularity; ASFW's 750 µs cadence expectation rides buffer writes, not
+  callbacks, which is consistent with this.
+
+## README inference items — status after this diff
+
+| Item | Status |
+|---|---|
+| 1. `data_length` honoured vs recomputed | **Answered by policy: don't claim it.** AVS masks quadlet 1 to 0 entirely; engine owns data_length (and tcode/channel/spd). |
+| 2. Header byte order on PPC | **Answered: host order.** AVS stores plain host-order `UInt32` values on both PPC and i386 (`:811-813`); the header words are numeric values, not wire bytes. `--be-headers` unnecessary. |
+| 3. v6 interface on 10.6 SDK | Already closed (compiles on both targets). |
+| 4. `SetDCLFlags` / `kNuDCLDynamic` | **Answered: exists in installed SDK headers; known-good sets `kNuDCLDynamic \| kNuDCLUpdateBeforeCallback` on every DCL.** → S3. |
+| 5. `kFWNuDCLModifyNotification` enumerators | **Confirmed in use**, plus `kFWNuDCLModifyJumpNotification` specifically for branch changes, and a ≤30-DCL-per-Notify limit. |
+| 6. Cycle-matched start | **Now the prime suspect** — known-good always starts `kFWDCLCycleEvent / 0 / 0x01FFF000` (next 1-second boundary). → S1. |
+
+## Experiment ladder for the next hardware session
+
+Each step is a small dclprobe flag; run in order, stop at first success:
+
+1. `--start-on-second` — S1: `kFWDCLCycleEvent / 0 / 0x01FFF000` (verify the
+   `kFWDCLCycleEvent` enumerator value from the installed SDK header first).
+2. `--avs-shape` — S2: open-tail program + overrun DCL + pre-start
+   full-program Modify-notify sweep (≤30 DCLs per call).
+3. `--dcl-flags` — S3: `kNuDCLDynamic | kNuDCLUpdateBeforeCallback` on every
+   DCL.
+4. Shrink default mask to SY+TAG only (S4) — correctness change regardless of
+   which step un-parks it.
+5. If 1–3 all fail: add the remote listener port (S5), then the session-less
+   local node (S6), converging on a literal AVS replica. If a literal replica
+   is also dead, the rig/OS is implicated → run Apple's prebuilt IsocHammer
+   (`references/FireWireSDK26/Applications/`, PPC/i386 — G5 only) to settle
+   machine vs. program.
