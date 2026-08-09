@@ -1,6 +1,40 @@
 #pragma once
 
+#if defined(ASFW_LEGACY_HOST)
+// os/log.h does not exist before macOS 10.12 -- shim os_log_t/os_log_type_t
+// and os_log_with_type to a stderr sink, reusing the same annotation
+// stripper the ring backend uses for its own os_log mirror (LogRing.cpp
+// SanitizeOsLogFormat) so "%{public}s"-style specifiers never reach printf.
+#include <cstdint>
+#include <cstdio>
+#include <cstdarg>
+
+typedef struct asfw_legacy_os_log_s* os_log_t;
+typedef uint8_t os_log_type_t;
+#define OS_LOG_DEFAULT ((os_log_t)0)
+
+namespace ASFW::Logging {
+void SanitizeOsLogFormat(const char* input, char* output,
+                         size_t outputSize) noexcept;
+} // namespace ASFW::Logging
+
+namespace ASFW::LogDetail {
+inline void LegacyOsLogWithType(os_log_t, os_log_type_t, const char* fmt, ...) {
+    char sanitized[256];
+    ::ASFW::Logging::SanitizeOsLogFormat(fmt, sanitized, sizeof(sanitized));
+    va_list args;
+    va_start(args, fmt);
+    std::vfprintf(stderr, sanitized, args);
+    va_end(args);
+    std::fputc('\n', stderr);
+}
+} // namespace ASFW::LogDetail
+
+#define os_log_with_type(log, type, fmt, ...) \
+    ::ASFW::LogDetail::LegacyOsLogWithType((log), (type), fmt, ##__VA_ARGS__)
+#else
 #include <os/log.h>
+#endif
 #include <atomic>
 #ifdef ASFW_HOST_TEST
 #include <mach/mach_time.h>
