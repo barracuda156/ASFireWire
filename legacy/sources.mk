@@ -12,9 +12,17 @@
 # must stay disabled at runtime on legacy targets: pass doIRMCheck=false in
 # ROMScannerParams -- the legacy OS's own IOFireWireFamily kext is the IRM
 # actor on that bus, and ASFW must not second-guess it (wire-compat rule).
+#
+# TopologyManagerIRMStub.cpp is REQUIRED FOR LINK for the same reason:
+# ROMScanSessionIRM.cpp references TopologyManager::MarkNodeAsBadIRM behind
+# a `topologyManager_ != nullptr` guard that's always false in the legacy
+# composition root (nothing calls ROMScanner::SetTopologyManager), but the
+# static linker still needs a definition. TopologyManager.cpp itself stays
+# excluded (SelfID/OHCI-coupled) -- see the stub's own header comment.
 
 LEGACY_SOURCES := \
   ASFWDriver/Async/Legacy/FireWireLibBusImpl.cpp \
+  ASFWDriver/Async/Legacy/TopologyManagerIRMStub.cpp \
   ASFWDriver/Bus/Role/RolePolicy.cpp \
   ASFWDriver/ConfigROM/Parse/ConfigROMParser.cpp \
   ASFWDriver/ConfigROM/Remote/ROMReader.cpp \
