@@ -241,9 +241,9 @@ same as the rest of this session.
 
 ## Phase F — Docs and closure
 
-- **F1 [SONNET] Doc updates.** ~~Blocked by E2~~ — **E2 closed 2026-08-09
-  (see "E2 output" below); F1 is UNBLOCKED and its content outline
-  follows.** Instructions: add a "Legacy build" section to this
+- **F1 [SONNET] Doc updates.** ~~Blocked by E2~~ — **DONE 2026-08-09,
+  commit `716f4c5`; reviewed and closed by F2 (see "F2 output" below).**
+  Instructions: add a "Legacy build" section to this
   directory's README (build commands, targets, what M1 covers) and a
   `tools/legacyscan/README.md` following
   `tools/legacybus_probe/README.md`'s structure. Do not write claims
@@ -299,7 +299,33 @@ same as the rest of this session.
 - **F2 [FABLE] Review, memory, CLAUDE.md pointer.** Fable reviews every
   Sonnet diff before it is committed, updates project memory, and adds a
   one-line pointer to this plan in CLAUDE.md's architecture notes if the
-  build lands.
+  build lands. **DONE 2026-08-09 — see "F2 output" below.**
+
+## F2 output — F1 review + closure (2026-08-09)
+
+F1 (commit `716f4c5`) reviewed against this outline, the trail, and the
+sources it describes. Verified correct: build commands/tunables/MacPorts
+example (verbatim vs the root `Makefile`), the `LDLIBS=-latomic` link-order
+explanation (matches `tools/legacyscan/Makefile`'s link rule; the named
+`std::atomic` users `Logging/LogRing.hpp` + `Discovery/DeviceManager.hpp`
+are real and in `sources.mk`), all three quoted backend log lines
+(byte-exact vs `FireWireLibBusImpl.cpp:451/861` incl. the OUT-OF-SCOPE
+suffix), every output-shape claim vs `main.cpp`'s printfs (zero-node path
+really is a clean `return 0`), `--settle` default/no-`--node`, Weiss/LaCie
+facts, `clang 17`/`gcc-mp-16` toolchains, `[TempROMScan*]` and
+`malloc_error_break` notes, and the matrix caveats (match the E2-output
+pair; the "mixing session-path + absolute-path devices on one bus never
+exercised in a single run" caveat is a true negative — the daisy-chain
+round ran two absolute-path devices). **One error found and fixed in the
+F2 commit:** the seam paragraph claimed `os_log` maps "to the real
+platform"; per the B1 table it is a stderr shim via B4 (10.6 predates
+`<os/log.h>`), and the real-platform mappings are `IOReturn` and
+`mach_time`. CLAUDE.md pointer added (Architecture, after "Key entry
+points"). **Phase F closed — M1 done.** Still open before merging
+`tools/dclprobe` to main (tracked in project memory, not part of M1's
+definition): the `./build.sh` dext regression check (include redirects +
+FWDevice `0x17` + LUN masks touch production code) and the Saffire
+`[TempROMScan*]` question.
 
 ## A1 output — M1 file set (frozen 2026-08-08)
 

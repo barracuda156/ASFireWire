@@ -129,6 +129,8 @@ Key entry points:
 - `ASFWDriver/UserClient/Core/ASFWDriverUserClient.iig` — user-client interface
 - `ASFWDriver/Audio/DriverKit/ASFWAudioDriver.iig` + `ASFWAudioNub.iig` — AudioDriverKit engine + nub
 
+**Legacy-macOS port (10.6/PPC, 10.15/x86_64):** the upper stack (ConfigROM scan + Discovery + DeviceProfiles) also builds over an `IOFireWireLib` backend via the root `Makefile` (unrelated to the dext build) — plan and record in `ASFWDriver/Async/Legacy/BUILD_PLAN.md`.
+
 ### Audio Pipeline (direct-binding model)
 
 ```

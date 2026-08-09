@@ -267,10 +267,11 @@ dext and the CMake-test `ASFW_HOST_TEST` mode: it defines `-DASFW_LEGACY_HOST`
 and puts `-I tests/mocks -I ASFWDriver/Testing -I .` on the include path, so
 every `<DriverKit/...>` include in the M1 closure resolves against the
 vendored mock tree (`tests/mocks/DriverKit/`) instead of a real SDK that
-doesn't exist for these targets — with a couple of primitives (`IOReturn`,
-`os_log`) mapped to the real platform instead of the mock where the mock
-isn't production-adequate. Full per-primitive table and the reasoning behind
-each mapping is `BUILD_PLAN.md`'s Phase B ("B1 output").
+doesn't exist for these targets — with the primitives the mock can't serve
+production-adequately mapped elsewhere: `IOReturn` and `mach_time` to the
+real platform headers, `os_log` to a stderr shim (10.6 predates
+`<os/log.h>`, which appeared in 10.12). Full per-primitive table and the
+reasoning behind each mapping is `BUILD_PLAN.md`'s Phase B ("B1 output").
 
 **Tarball packaging rule.** When shipping a source tarball for one of the
 legacy targets, include only `tests/mocks/DriverKit/` from the mock tree —
