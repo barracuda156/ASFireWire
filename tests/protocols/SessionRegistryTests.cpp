@@ -989,7 +989,9 @@ TEST(SessionRegistryTests, DeviceDiscoveryParsesNikonStyleManagementAgentCSRKey)
     ASSERT_TRUE(unit->GetManagementAgentOffset().has_value());
     EXPECT_EQ(*unit->GetManagementAgentOffset(), 0x00C000u);
     ASSERT_TRUE(unit->GetLUN().has_value());
-    EXPECT_EQ(*unit->GetLUN(), 0x060000u);
+    // The 0x06 upper byte is SBP-2 ordered/device_type flags, not part of the
+    // LUN (Linux sbp2.c:983, `lun_entry & 0xffff`); the LUN itself is 0.
+    EXPECT_EQ(*unit->GetLUN(), 0x0000u);
 }
 
 // Reproduces the v45 HW sequence: push-mode command → ORB timeout → LUN-reset

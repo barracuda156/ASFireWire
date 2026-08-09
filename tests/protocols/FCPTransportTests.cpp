@@ -81,6 +81,11 @@ protected:
     std::shared_ptr<FWDevice> device_;
     std::shared_ptr<FCPTransport> transport_;
     FCPTransportConfig config_{};
+    // For tests whose command is still pending when the body returns:
+    // TearDown's Shutdown() delivers the terminal completion, so the counter
+    // it writes must outlive the body. A body-scoped local here is a dangling
+    // stack reference by then (found as a segfault on the 10.15 rig).
+    int lateCompletionCount_{0};
 };
 
 TEST_F(FCPTransportTests, AcceptsResponseBeforeCommandWriteCompletion) {
@@ -125,10 +130,9 @@ TEST_F(FCPTransportTests, IgnoresResponseFromDifferentGeneration) {
 }
 
 TEST_F(FCPTransportTests, RejectsResponseForInvalidatedRouteAfterRebind) {
-    int completionCount = 0;
     ASSERT_TRUE(transport_->SubmitCommand(
                              MakeUnitInfoCommand(),
-                             [&completionCount](FCPStatus, const FCPFrame&) { ++completionCount; })
+                             [this](FCPStatus, const FCPFrame&) { ++lateCompletionCount_; })
                     .IsValid());
     ASSERT_EQ(bus_.WriteCount(), 1U);
     EXPECT_EQ(bus_.WriteAt(0).nodeId.value, 2U);
@@ -140,17 +144,16 @@ TEST_F(FCPTransportTests, RejectsResponseForInvalidatedRouteAfterRebind) {
 
     const auto response = MakeAcceptedUnitInfoResponse();
     transport_->OnFCPResponse(3, 1, response);
-    EXPECT_EQ(completionCount, 0);
+    EXPECT_EQ(lateCompletionCount_, 0);
 
     transport_->OnFCPResponse(2, 1, response);
-    EXPECT_EQ(completionCount, 0);
+    EXPECT_EQ(lateCompletionCount_, 0);
 }
 
 TEST_F(FCPTransportTests, RejectsWriteCompletionFromInvalidatedRoute) {
-    int completionCount = 0;
     ASSERT_TRUE(transport_->SubmitCommand(
                              MakeUnitInfoCommand(),
-                             [&completionCount](FCPStatus, const FCPFrame&) { ++completionCount; })
+                             [this](FCPStatus, const FCPFrame&) { ++lateCompletionCount_; })
                     .IsValid());
     ASSERT_EQ(bus_.WriteCount(), 1U);
     EXPECT_EQ(bus_.WriteAt(0).nodeId.value, 2U);
@@ -163,10 +166,10 @@ TEST_F(FCPTransportTests, RejectsWriteCompletionFromInvalidatedRoute) {
     ASSERT_TRUE(bus_.CompleteNextWrite(AsyncStatus::kSuccess));
     const auto response = MakeAcceptedUnitInfoResponse();
     transport_->OnFCPResponse(3, 2, response);
-    EXPECT_EQ(completionCount, 0);
+    EXPECT_EQ(lateCompletionCount_, 0);
 
     transport_->OnFCPResponse(2, 1, response);
-    EXPECT_EQ(completionCount, 0);
+    EXPECT_EQ(lateCompletionCount_, 0);
 }
 
 TEST_F(FCPTransportTests, StartsTimeoutOnlyAfterCommandWriteCompletes) {
