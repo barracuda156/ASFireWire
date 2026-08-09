@@ -33,7 +33,11 @@
 // If you have the DriverKit SDK headers available, it’s nice to reuse IOReturn
 // and types. If not, you can replace these includes with your own typedefs.
 #include <DriverKit/IOReturn.h>
+#if defined(ASFW_LEGACY_HOST)
+#include <IOKit/IOTypes.h>
+#else
 #include <DriverKit/IOTypes.h>
+#endif
 #include <TargetConditionals.h>
 
 //------------------------------------------------------------------------------
@@ -473,11 +477,12 @@ inline void * IOThreadLocalStorageGet(uint64_t key) {
 // IOCallOnce
 //------------------------------------------------------------------------------
 
-typedef void (^IOCallOnceBlock)(void);
-
 struct IOCallOnceFlag {
     intptr_t opaque;
 };
+
+#if defined(__BLOCKS__)
+typedef void (^IOCallOnceBlock)(void);
 
 inline void IOCallOnce(struct IOCallOnceFlag *flag, IOCallOnceBlock block) {
     if (!flag || !block) {
@@ -505,6 +510,7 @@ inline void IOCallOnce(struct IOCallOnceFlag *flag, IOCallOnceBlock block) {
 
     std::call_once(wrapper->once, block);
 }
+#endif // __BLOCKS__
 
 //------------------------------------------------------------------------------
 // IOVMPageSize

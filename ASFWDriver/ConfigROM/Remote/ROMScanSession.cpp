@@ -176,9 +176,13 @@ void ROMScanSession::DispatchAsync(std::function<void()> work) {
 
     auto queue = dispatchQueue_;
     auto captured = std::make_shared<std::function<void()>>(std::move(work));
+#if defined(ASFW_LEGACY_HOST)
+    queue->DispatchAsync([captured]{ (*captured)(); });
+#else
     queue->DispatchAsync(^{
       (*captured)();
     });
+#endif
 }
 
 void ROMScanSession::DispatchDelayed(std::function<void()> work, uint64_t delayNs) {
@@ -213,6 +217,17 @@ void ROMScanSession::DispatchDelayed(std::function<void()> work, uint64_t delayN
     const uint64_t trailingNs = delayNs % 1'000'000ULL;
     auto queue = dispatchQueue_;
     auto captured = std::make_shared<std::function<void()>>(std::move(work));
+#if defined(ASFW_LEGACY_HOST)
+    queue->DispatchAsync([captured, delayMs, trailingNs]{
+      if (delayMs > 0) {
+          IOSleep(delayMs);
+      }
+      if (trailingNs > 0) {
+          IODelay((trailingNs + 999ULL) / 1000ULL);
+      }
+      (*captured)();
+    });
+#else
     queue->DispatchAsync(^{
       if (delayMs > 0) {
           IOSleep(delayMs);
@@ -222,6 +237,7 @@ void ROMScanSession::DispatchDelayed(std::function<void()> work, uint64_t delayN
       }
       (*captured)();
     });
+#endif
 #endif
 }
 

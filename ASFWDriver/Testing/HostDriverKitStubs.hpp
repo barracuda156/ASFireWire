@@ -5,7 +5,7 @@
 
 #pragma once
 
-#ifdef ASFW_HOST_TEST
+#if defined(ASFW_HOST_TEST) || defined(ASFW_LEGACY_HOST)
 
 #include <mach/kern_return.h>
 #include <algorithm>
@@ -455,4 +455,4 @@ private:
     std::shared_ptr<T> ptr_;
 };
 
-#endif // ASFW_HOST_TEST
+#endif // ASFW_HOST_TEST || ASFW_LEGACY_HOST

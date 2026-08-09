@@ -1,5 +1,9 @@
 #pragma once
 
+#if defined(ASFW_LEGACY_HOST) && defined(__APPLE__)
+#include <IOKit/IOReturn.h>
+#else
+
 #include <cstdint>
 
 #ifdef __cplusplus
@@ -142,3 +146,5 @@ typedef kern_return_t IOReturn;
 #ifdef __cplusplus
 }
 #endif
+
+#endif // ASFW_LEGACY_HOST && __APPLE__

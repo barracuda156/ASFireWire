@@ -217,7 +217,7 @@ void ROMReader::ScheduleNextQuadlet(OSSharedPtr<IODispatchQueue> dispatchQueue,
     }
 
     if (!dispatchQueue) {
-#ifdef ASFW_HOST_TEST
+#if defined(ASFW_HOST_TEST) || defined(ASFW_LEGACY_HOST)
         // Trampoline to avoid unbounded recursion without spawning detached threads.
         struct HostTrampoline {
             std::deque<std::function<void()>> queue;
@@ -245,9 +245,13 @@ void ROMReader::ScheduleNextQuadlet(OSSharedPtr<IODispatchQueue> dispatchQueue,
 
     auto queue = std::move(dispatchQueue);
     auto captured = std::make_shared<std::function<void()>>(std::move(task));
+#if defined(ASFW_LEGACY_HOST)
+    queue->DispatchAsync([captured]{ (*captured)(); });
+#else
     queue->DispatchAsync(^{
       (*captured)();
     });
+#endif
 }
 
 void ROMReader::ReadBIB(uint8_t nodeId, Generation generation, FwSpeed speed,
