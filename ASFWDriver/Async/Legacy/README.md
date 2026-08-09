@@ -574,3 +574,50 @@ principle belong to a different physical bus than `local`, with its
 generation checked against the wrong bus. Needs fixing before this backend
 can be trusted on a multi-controller Mac, but is a separate issue from the
 notification crash above.
+
+2026-08-09, E2 round one (`tools/legacyscan`, 10.15 x86_64, Weiss INT_202
+attached): **the multi-controller gap above finally bit, exactly as
+predicted — and is now fixed.** The scan completed instantly with
+`0 ROM(s) read`: `Open()` had bound the *other* controller
+(`localNodeID=1`), the Weiss's registry `"FireWire Node ID"` masked to 1
+on *its* bus, and `ROMScanSession::Start()`'s local-node filter
+(`nodeId == localNodeId_` → skip) discarded the only target, so the
+empty-target path fired the completion immediately. Diagnosis was
+code-verified on both sides (the filter in `ROMScanSession.cpp`, the
+unscoped walk in the old `legacyscan` discovery). Fix, in
+`FireWireLibBusImpl`:
+
+- **Controller scoping.** Both `IOFireWireLocalNode` and every
+  `IOFireWireDevice` attach directly to their bus's `IOFireWireController`
+  in the IOService plane (`IOFireWireFamily.kmodproj/
+  IOFireWireController.cpp:1133` `localNode->attach(this)`, `:3128`
+  `newDevice->attach(this)`), so "same immediate registry parent" is the
+  bus-identity key — checked with `IORegistryEntryGetParentEntry` +
+  `IOObjectIsEqualTo` only (both 10.0-era APIs, no class-name or
+  `GetRegistryEntryID` availability assumptions). `Open()` now enumerates
+  all local nodes and binds the first controller owning ≥1 remote device
+  (falling back to the first local node — the old behavior — when there's
+  one controller or no devices), logs the choice when several controllers
+  exist, and `DeviceAddedThunk`/`ResolveRemoteSession` accept only
+  devices on the bound controller.
+- **Identity-based removal.** `DeviceRemovedThunk` previously erased by
+  node number — wrong across buses (numbers are only unique per bus) and
+  wrong after renumbering. It now matches the terminated service against
+  each session's retained `io_service_t`.
+- **Renumber self-healing.** Map keys are node numbers captured at
+  discovery time; a bus reset can renumber (or even swap) them. Cache
+  hits in `ResolveRemoteSession` are now validated against the session's
+  *current* registry node number (stale → fall through to the fresh
+  registry scan), and the scan re-keys an existing session for the same
+  service instead of double-opening it (which could only fail with
+  `kIOReturnExclusiveAccess` — the round-6/round-8 lesson). Both paths
+  log anomaly-only.
+- **`DiscoveredRemoteNodes()`** (new, not part of `IFireWireBus`):
+  returns the current node numbers of the bound bus's discovered devices;
+  `legacyscan` now uses it for `targetNodes` instead of its own unscoped
+  registry walk (deleted — no double paths).
+
+Not yet retested on hardware. Expected on the two-controller mini: an
+`[FireWireLibBus] 2 FireWire controllers present...` stderr line, then a
+normal scan finding the Weiss. The G5 (single controller) should behave
+byte-identically to the pre-fix milestone run.

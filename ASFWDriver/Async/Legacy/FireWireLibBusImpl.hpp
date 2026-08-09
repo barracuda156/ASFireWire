@@ -1,8 +1,10 @@
 #pragma once
 #include "../Interfaces/IFireWireBus.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace ASFW::Async::Legacy {
 
@@ -54,6 +56,15 @@ class FireWireLibBusImpl final : public IFireWireBus {
     /// Cancels in-flight operations, closes every node session, and stops
     /// watching for device matches. Safe to call from Close-only state.
     void Close();
+
+    /// Current node numbers of every remote device discovered on the bound
+    /// bus (and only that bus -- discovery is scoped to the controller
+    /// Open() bound; see Open()'s multi-controller note in the .cpp).
+    /// Numbers are re-read from the registry at call time, so they reflect
+    /// any renumbering since discovery. Not part of IFireWireBus: the
+    /// production OHCI stack derives nodes from Self-ID topology, which
+    /// this backend deliberately has no access to.
+    [[nodiscard]] std::vector<uint8_t> DiscoveredRemoteNodes() const;
 
     // IFireWireBusOps
     AsyncHandle ReadBlock(FW::Generation generation, FW::NodeId nodeId, FWAddress address,

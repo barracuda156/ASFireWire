@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace ASFW::Async::Legacy {
 
@@ -95,6 +96,20 @@ const CFStringRef kNodeIDPropertyName = CFSTR("FireWire Node ID");
     }
     CFRelease(prop);
     return ok;
+}
+
+/// IOService-plane parent of a FireWire node service. Both IOFireWireLocalNode
+/// and every IOFireWireDevice attach directly to their bus's
+/// IOFireWireController (IOFireWireFamily.kmodproj/IOFireWireController.cpp:
+/// 1133 `localNode->attach(this)`, 3128 `newDevice->attach(this)`), so "same
+/// immediate parent" identifies "same physical bus/controller" without
+/// assuming any registry class name. Caller releases the returned service.
+[[nodiscard]] io_service_t CopyServiceParent(io_service_t service) {
+    io_service_t parent = IO_OBJECT_NULL;
+    if (IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent) != KERN_SUCCESS) {
+        return IO_OBJECT_NULL;
+    }
+    return parent;
 }
 
 } // namespace
@@ -232,6 +247,15 @@ struct FireWireLibBusImpl::Impl {
     NodeSession local;
     std::unordered_map<uint8_t, NodeSession> remotes; // key: 6-bit node number
 
+    /// IOService-plane parent (the IOFireWireController) of the bound local
+    /// node, retained. All remote-device discovery/resolution is scoped to
+    /// children of this controller -- a machine can have several independent
+    /// FireWire buses (e.g. built-in + Thunderbolt dock), and bare 6-bit node
+    /// numbers collide across them (E2 round one: the target device's node
+    /// number equalled the *other* bus's local node ID, so the scan filtered
+    /// it out as "local" and completed empty).
+    io_service_t controllerService{IO_OBJECT_NULL};
+
     IONotificationPortRef notifyPort{nullptr};
     io_iterator_t addedIter{IO_OBJECT_NULL};
     io_iterator_t removedIter{IO_OBJECT_NULL};
@@ -280,6 +304,21 @@ struct FireWireLibBusImpl::Impl {
 
     // ---------------------------------------------------------- node lookup
 
+    /// True when `candidate` (an IOFireWireDevice) sits on the same
+    /// controller as the bound local node -- see `controllerService` above.
+    [[nodiscard]] bool OnBoundBus(io_service_t candidate) const {
+        if (controllerService == IO_OBJECT_NULL) {
+            return true; // pre-Open, or parent lookup failed at bind time
+        }
+        const io_service_t parent = CopyServiceParent(candidate);
+        if (parent == IO_OBJECT_NULL) {
+            return false;
+        }
+        const bool same = IOObjectIsEqualTo(parent, controllerService);
+        IOObjectRelease(parent);
+        return same;
+    }
+
     /// Primary path is the matching-notification watcher below, which keeps
     /// `remotes` populated as devices appear. This is the fallback for a node
     /// requested before its notification has been drained -- real Config-ROM
@@ -291,7 +330,21 @@ struct FireWireLibBusImpl::Impl {
             std::lock_guard<std::mutex> lock(mutex);
             auto it = remotes.find(node6);
             if (it != remotes.end() && it->second.opened) {
-                return &it->second;
+                // Validate the hit: keys are node numbers captured at
+                // discovery time, and a bus reset since then can renumber
+                // (worst case, two devices *swap* numbers -- a raw key match
+                // would then return the wrong device). Re-read the session's
+                // current number; on mismatch fall through to the registry
+                // scan, which resolves by fresh numbers and re-keys.
+                uint8_t current = node6;
+                if (it->second.service == IO_OBJECT_NULL ||
+                    !ReadNodeNumber(it->second.service, current) || current == node6) {
+                    return &it->second;
+                }
+                std::fprintf(stderr,
+                             "[FireWireLibBus] stale session key %u (device now node %u);"
+                             " re-resolving\n",
+                             node6, current);
             }
         }
 
@@ -309,7 +362,8 @@ struct FireWireLibBusImpl::Impl {
         io_service_t candidate = IO_OBJECT_NULL;
         while ((candidate = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
             uint8_t candidateNode = 0;
-            if (ReadNodeNumber(candidate, candidateNode) && candidateNode == node6) {
+            if (ReadNodeNumber(candidate, candidateNode) && candidateNode == node6 &&
+                OnBoundBus(candidate)) {
                 found = candidate;
                 break;
             }
@@ -321,6 +375,21 @@ struct FireWireLibBusImpl::Impl {
         }
 
         std::lock_guard<std::mutex> lock(mutex);
+        // A renumbered device may already have an open session keyed under
+        // its old node number. Re-key that session instead of opening a
+        // second one on the same service -- the existing session holds the
+        // device's exclusive open, so a second Open() could only fail with
+        // kIOReturnExclusiveAccess anyway (the round-6/round-8 lesson).
+        for (auto it = remotes.begin(); it != remotes.end(); ++it) {
+            if (it->second.service != IO_OBJECT_NULL &&
+                IOObjectIsEqualTo(it->second.service, found)) {
+                IOObjectRelease(found);
+                NodeSession moved = std::move(it->second);
+                remotes.erase(it);
+                auto [nit, inserted] = remotes.insert_or_assign(node6, std::move(moved));
+                return &nit->second;
+            }
+        }
         NodeSession session;
         std::string error;
         if (!session.Open(found, runLoop, error)) {
@@ -339,7 +408,7 @@ struct FireWireLibBusImpl::Impl {
         io_service_t service = IO_OBJECT_NULL;
         while ((service = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
             uint8_t node6 = 0;
-            if (ReadNodeNumber(service, node6)) {
+            if (ReadNodeNumber(service, node6) && self->OnBoundBus(service)) {
                 std::lock_guard<std::mutex> lock(self->mutex);
                 if (self->remotes.find(node6) == self->remotes.end()) {
                     NodeSession session;
@@ -357,14 +426,21 @@ struct FireWireLibBusImpl::Impl {
         auto* self = static_cast<Impl*>(refcon);
         io_service_t service = IO_OBJECT_NULL;
         while ((service = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
-            uint8_t node6 = 0;
-            const bool haveNode = ReadNodeNumber(service, node6);
-            IOObjectRelease(service);
-            if (!haveNode) {
-                continue;
-            }
+            // Match by service identity, not node number: a terminating
+            // device on *another* controller can share our node numbers
+            // (they're only unique per bus), and a device renumbered by a
+            // bus reset no longer matches the key it was inserted under.
+            // Each session retained its own service, so compare against
+            // that -- also avoids registry lookups on a terminated object.
             std::lock_guard<std::mutex> lock(self->mutex);
-            self->remotes.erase(node6);
+            for (auto it = self->remotes.begin(); it != self->remotes.end(); ++it) {
+                if (it->second.service != IO_OBJECT_NULL &&
+                    IOObjectIsEqualTo(it->second.service, service)) {
+                    self->remotes.erase(it);
+                    break;
+                }
+            }
+            IOObjectRelease(service);
         }
     }
 };
@@ -620,19 +696,99 @@ bool FireWireLibBusImpl::Open(std::string& error) {
     impl_->runLoop = CFRunLoopGetCurrent();
     CFRetain(impl_->runLoop);
 
+    // A machine can have several independent FireWire controllers (built-in
+    // + Thunderbolt dock, say), each its own bus with its own node numbering
+    // and generation counter. Bind the first controller that has at least
+    // one remote IOFireWireDevice; with no devices anywhere (or a single
+    // controller), fall back to the first local node found, preserving the
+    // old single-controller behavior. Everything downstream (discovery,
+    // ResolveRemoteSession) is then scoped to the chosen controller via
+    // `controllerService`.
     CFMutableDictionaryRef localMatching = IOServiceMatching("IOFireWireLocalNode");
     if (localMatching == nullptr) {
         error = "IOServiceMatching(IOFireWireLocalNode) returned null";
         return false;
     }
-    const io_service_t localService =
-        IOServiceGetMatchingService(kIOMasterPortDefault, localMatching);
-    if (localService == IO_OBJECT_NULL) {
+    io_iterator_t localIter = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMasterPortDefault, localMatching, &localIter) !=
+        KERN_SUCCESS) {
+        error = "IOServiceGetMatchingServices(IOFireWireLocalNode) failed";
+        return false;
+    }
+    struct LocalCandidate {
+        io_service_t node{IO_OBJECT_NULL};   // retained
+        io_service_t parent{IO_OBJECT_NULL}; // retained; the controller
+        unsigned deviceCount{0};
+    };
+    std::vector<LocalCandidate> locals;
+    {
+        io_service_t candidate = IO_OBJECT_NULL;
+        while ((candidate = IOIteratorNext(localIter)) != IO_OBJECT_NULL) {
+            LocalCandidate lc;
+            lc.node = candidate;
+            lc.parent = CopyServiceParent(candidate); // may be null; then unscoped
+            locals.push_back(lc);
+        }
+    }
+    IOObjectRelease(localIter);
+    if (locals.empty()) {
         error = "no IOFireWireLocalNode found (is a FireWire controller present?)";
         return false;
     }
-    const bool localOk = impl_->local.Open(localService, impl_->runLoop, error);
-    IOObjectRelease(localService);
+
+    size_t chosen = 0;
+    if (locals.size() > 1) {
+        CFMutableDictionaryRef devMatching = IOServiceMatching("IOFireWireDevice");
+        io_iterator_t devIter = IO_OBJECT_NULL;
+        if (devMatching != nullptr &&
+            IOServiceGetMatchingServices(kIOMasterPortDefault, devMatching, &devIter) ==
+                KERN_SUCCESS) {
+            io_service_t dev = IO_OBJECT_NULL;
+            while ((dev = IOIteratorNext(devIter)) != IO_OBJECT_NULL) {
+                const io_service_t devParent = CopyServiceParent(dev);
+                if (devParent != IO_OBJECT_NULL) {
+                    for (auto& lc : locals) {
+                        if (lc.parent != IO_OBJECT_NULL &&
+                            IOObjectIsEqualTo(lc.parent, devParent)) {
+                            ++lc.deviceCount;
+                        }
+                    }
+                    IOObjectRelease(devParent);
+                }
+                IOObjectRelease(dev);
+            }
+            IOObjectRelease(devIter);
+        }
+        for (size_t i = 0; i < locals.size(); ++i) {
+            if (locals[i].deviceCount > 0) {
+                chosen = i;
+                break;
+            }
+        }
+        unsigned elsewhere = 0;
+        for (size_t i = 0; i < locals.size(); ++i) {
+            if (i != chosen) {
+                elsewhere += locals[i].deviceCount;
+            }
+        }
+        std::fprintf(stderr,
+                     "[FireWireLibBus] %zu FireWire controllers present; bound the one with"
+                     " %u remote device(s)%s\n",
+                     locals.size(), locals[chosen].deviceCount,
+                     elsewhere != 0 ? " -- devices on the other controller(s) are OUT OF"
+                                      " SCOPE for this session"
+                                    : "");
+    }
+
+    const bool localOk = impl_->local.Open(locals[chosen].node, impl_->runLoop, error);
+    impl_->controllerService = locals[chosen].parent; // transfer the retain
+    locals[chosen].parent = IO_OBJECT_NULL;
+    for (auto& lc : locals) {
+        IOObjectRelease(lc.node);
+        if (lc.parent != IO_OBJECT_NULL) {
+            IOObjectRelease(lc.parent);
+        }
+    }
     if (!localOk) {
         return false;
     }
@@ -711,11 +867,39 @@ void FireWireLibBusImpl::Close() {
         impl_->inflight.clear();
     }
     impl_->local.Close();
+    if (impl_->controllerService != IO_OBJECT_NULL) {
+        IOObjectRelease(impl_->controllerService);
+        impl_->controllerService = IO_OBJECT_NULL;
+    }
     if (impl_->runLoop != nullptr) {
         CFRelease(impl_->runLoop);
         impl_->runLoop = nullptr;
     }
     impl_->opened = false;
+}
+
+std::vector<uint8_t> FireWireLibBusImpl::DiscoveredRemoteNodes() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::vector<uint8_t> nodes;
+    nodes.reserve(impl_->remotes.size());
+    for (const auto& [keyedNode, session] : impl_->remotes) {
+        // Report the device's *current* node number, re-read from the
+        // registry: a bus reset since discovery (the open itself triggers
+        // one) can renumber nodes, and the map key is whatever the number
+        // was at notification time. Anomaly-only log when they differ --
+        // ResolveRemoteSession's registry-scan fallback still finds the
+        // device under its current number, but a renumber mid-session is
+        // worth seeing in an E2 trail.
+        uint8_t current = keyedNode;
+        if (session.service != IO_OBJECT_NULL && ReadNodeNumber(session.service, current) &&
+            current != keyedNode) {
+            std::fprintf(stderr,
+                         "[FireWireLibBus] node renumbered since discovery: %u -> %u\n",
+                         keyedNode, current);
+        }
+        nodes.push_back(current);
+    }
+    return nodes;
 }
 
 // --------------------------------------------------------------------- ops

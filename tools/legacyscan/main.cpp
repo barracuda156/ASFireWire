@@ -20,13 +20,16 @@
 // machinery (SelfIDCapture/TopologyManager) is excluded from M1 by design
 // (the legacy OS's own IOFireWireFamily kext already owns bus policy and
 // topology; ASFW must not duplicate it -- see BUILD_PLAN.md's exclusion
-// table and A2's IRM decision). Instead this reads the same "FireWire Node
-// ID" registry property tools/legacybus_probe already uses for discovery
-// (proven pattern, rounds 1-13 in Async/Legacy/README.md) to build an
-// explicit ROMScanRequest::targetNodes list. A default-constructed
-// Driver::TopologySnapshot{} is safe to pass alongside it: ROMScanSession
-// only consults request.topology when targetNodes is empty, and separately
-// filters out the local node either way (see ROMScanSession.cpp's Start()).
+// table and A2's IRM decision). Instead ROMScanRequest::targetNodes comes
+// from FireWireLibBusImpl::DiscoveredRemoteNodes() -- the backend's own
+// matching-notification map, which is scoped to the one controller Open()
+// bound. (E2 round one on a two-controller machine proved why an unscoped
+// registry walk is wrong here: the target device's node number equalled the
+// OTHER bus's local node ID, so the scan filtered it out as "local" and
+// completed empty.) A default-constructed Driver::TopologySnapshot{} is
+// safe to pass alongside it: ROMScanSession only consults request.topology
+// when targetNodes is empty, and separately filters out the local node
+// either way (see ROMScanSession.cpp's Start()).
 
 #include "../../ASFWDriver/Async/Legacy/FireWireLibBusImpl.hpp"
 #include "../../ASFWDriver/ConfigROM/ROMScanner.hpp"
@@ -36,7 +39,6 @@
 #include "../../ASFWDriver/Discovery/SpeedPolicy.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
-#include <IOKit/IOKitLib.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -90,39 +92,6 @@ bool ParseArgs(int argc, char** argv, Options& opts, bool& wantHelp) {
         }
     }
     return true;
-}
-
-// Same "FireWire Node ID" registry walk tools/legacybus_probe uses (see its
-// main.cpp PrintAllFireWireDevices) -- collects node numbers instead of
-// printing them. This needs no self-ID/topology tracking at all: the legacy
-// OS's own kext already did that work; this just reads its published result.
-std::vector<uint8_t> DiscoverNodesViaRegistry() {
-    std::vector<uint8_t> nodes;
-    CFMutableDictionaryRef matching = IOServiceMatching("IOFireWireDevice");
-    if (matching == nullptr) {
-        return nodes;
-    }
-    io_iterator_t iter = IO_OBJECT_NULL;
-    if (IOServiceGetMatchingServices(kIOMasterPortDefault, matching, &iter) != KERN_SUCCESS) {
-        return nodes;
-    }
-    io_service_t candidate = IO_OBJECT_NULL;
-    while ((candidate = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
-        CFTypeRef prop = IORegistryEntryCreateCFProperty(candidate, CFSTR("FireWire Node ID"),
-                                                          kCFAllocatorDefault, 0);
-        if (prop != nullptr) {
-            if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
-                SInt32 raw = 0;
-                if (CFNumberGetValue(static_cast<CFNumberRef>(prop), kCFNumberSInt32Type, &raw)) {
-                    nodes.push_back(static_cast<uint8_t>(static_cast<uint32_t>(raw) & 0x3Fu));
-                }
-            }
-            CFRelease(prop);
-        }
-        IOObjectRelease(candidate);
-    }
-    IOObjectRelease(iter);
-    return nodes;
 }
 
 // Same run-loop-pumping idiom as tools/legacybus_probe's RunLoopUntil:
@@ -250,8 +219,8 @@ int main(int argc, char** argv) {
     }
 
     const FW::Generation gen = bus.GetGeneration();
-    const std::vector<uint8_t> nodes = DiscoverNodesViaRegistry();
-    std::printf("generation=%u, %zu IOFireWireDevice(s) in the registry\n", gen.value,
+    const std::vector<uint8_t> nodes = bus.DiscoveredRemoteNodes();
+    std::printf("generation=%u, %zu remote node(s) discovered on the bound bus\n", gen.value,
                 nodes.size());
     if (nodes.empty()) {
         std::printf("no remote nodes found -- nothing to scan. Is a device attached?\n");
