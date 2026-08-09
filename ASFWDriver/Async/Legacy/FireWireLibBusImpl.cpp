@@ -247,6 +247,14 @@ struct FireWireLibBusImpl::Impl {
     NodeSession local;
     std::unordered_map<uint8_t, NodeSession> remotes; // key: 6-bit node number
 
+    /// Bound-bus IOFireWireDevices whose exclusive Open() failed -- typically
+    /// because an in-kernel driver owns them (E2 addendum: an SBP-2 HDD in
+    /// active use by the OS storage stack). Retained services, mutex-guarded.
+    /// These nodes are still real and still scannable: ops fall back to
+    /// absolute-addressed commands on the *local* session, which need no open
+    /// of the target (see the fallback comment in ReadBlock).
+    std::vector<io_service_t> unopenedDevices;
+
     /// IOService-plane parent (the IOFireWireController) of the bound local
     /// node, retained. All remote-device discovery/resolution is scoped to
     /// children of this controller -- a machine can have several independent
@@ -304,6 +312,38 @@ struct FireWireLibBusImpl::Impl {
 
     // ---------------------------------------------------------- node lookup
 
+    /// Record a bound-bus device whose exclusive open failed. Caller need
+    /// not hold the mutex. Returns true when newly recorded (false = already
+    /// known), so the caller can log the anomaly exactly once per device.
+    bool NoteUnopenable(io_service_t service) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (io_service_t known : unopenedDevices) {
+            if (IOObjectIsEqualTo(known, service)) {
+                return false;
+            }
+        }
+        IOObjectRetain(service);
+        unopenedDevices.push_back(service);
+        return true;
+    }
+
+    /// True when `node6` is the *current* node number of a known-unopenable
+    /// device. Lets ops skip a doomed registry-scan + re-open attempt per
+    /// call and go straight to the absolute-addressing fallback. No retry
+    /// path: a device an in-kernel driver owns stays owned for the life of
+    /// a scan-tool process, and a wrongly-sticky entry only costs falling
+    /// back to absolute reads, which work regardless.
+    bool IsKnownUnopenable(uint8_t node6) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (io_service_t known : unopenedDevices) {
+            uint8_t current = 0;
+            if (ReadNodeNumber(known, current) && current == node6) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// True when `candidate` (an IOFireWireDevice) sits on the same
     /// controller as the bound local node -- see `controllerService` above.
     [[nodiscard]] bool OnBoundBus(io_service_t candidate) const {
@@ -348,6 +388,12 @@ struct FireWireLibBusImpl::Impl {
             }
         }
 
+        // Known-unopenable node: skip the doomed registry-scan + re-open per
+        // op and let the caller take the absolute-addressing fallback.
+        if (IsKnownUnopenable(node6)) {
+            return nullptr;
+        }
+
         CFMutableDictionaryRef matching = IOServiceMatching("IOFireWireDevice");
         if (matching == nullptr) {
             return nullptr;
@@ -374,31 +420,40 @@ struct FireWireLibBusImpl::Impl {
             return nullptr;
         }
 
-        std::lock_guard<std::mutex> lock(mutex);
-        // A renumbered device may already have an open session keyed under
-        // its old node number. Re-key that session instead of opening a
-        // second one on the same service -- the existing session holds the
-        // device's exclusive open, so a second Open() could only fail with
-        // kIOReturnExclusiveAccess anyway (the round-6/round-8 lesson).
-        for (auto it = remotes.begin(); it != remotes.end(); ++it) {
-            if (it->second.service != IO_OBJECT_NULL &&
-                IOObjectIsEqualTo(it->second.service, found)) {
-                IOObjectRelease(found);
-                NodeSession moved = std::move(it->second);
-                remotes.erase(it);
-                auto [nit, inserted] = remotes.insert_or_assign(node6, std::move(moved));
-                return &nit->second;
+        std::string error;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            // A renumbered device may already have an open session keyed under
+            // its old node number. Re-key that session instead of opening a
+            // second one on the same service -- the existing session holds the
+            // device's exclusive open, so a second Open() could only fail with
+            // kIOReturnExclusiveAccess anyway (the round-6/round-8 lesson).
+            for (auto it = remotes.begin(); it != remotes.end(); ++it) {
+                if (it->second.service != IO_OBJECT_NULL &&
+                    IOObjectIsEqualTo(it->second.service, found)) {
+                    IOObjectRelease(found);
+                    NodeSession moved = std::move(it->second);
+                    remotes.erase(it);
+                    auto [nit, inserted] = remotes.insert_or_assign(node6, std::move(moved));
+                    return &nit->second;
+                }
+            }
+            NodeSession session;
+            if (session.Open(found, runLoop, error)) {
+                IOObjectRelease(found); // Open() retained its own reference.
+                auto [it, inserted] = remotes.insert_or_assign(node6, std::move(session));
+                return &it->second;
             }
         }
-        NodeSession session;
-        std::string error;
-        if (!session.Open(found, runLoop, error)) {
-            IOObjectRelease(found);
-            return nullptr;
+        // Open failed -- record it outside the lock (NoteUnopenable locks).
+        if (NoteUnopenable(found)) {
+            std::fprintf(stderr,
+                         "[FireWireLibBus] node %u: exclusive open refused (%s);"
+                         " will scan via absolute addressing\n",
+                         node6, error.c_str());
         }
-        IOObjectRelease(found); // Open() retained its own reference.
-        auto [it, inserted] = remotes.insert_or_assign(node6, std::move(session));
-        return &it->second;
+        IOObjectRelease(found);
+        return nullptr;
     }
 
     // ------------------------------------------------------- node discovery
@@ -408,13 +463,36 @@ struct FireWireLibBusImpl::Impl {
         io_service_t service = IO_OBJECT_NULL;
         while ((service = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
             uint8_t node6 = 0;
-            if (ReadNodeNumber(service, node6) && self->OnBoundBus(service)) {
-                std::lock_guard<std::mutex> lock(self->mutex);
-                if (self->remotes.find(node6) == self->remotes.end()) {
+            if (!ReadNodeNumber(service, node6)) {
+                if (self->OnBoundBus(service)) {
+                    // A matched device with no readable node number would
+                    // otherwise vanish without a trace (E2 lesson: silent
+                    // drops in this thunk cost a debugging round).
+                    std::fprintf(stderr,
+                                 "[FireWireLibBus] IOFireWireDevice on bound bus has no"
+                                 " readable \"FireWire Node ID\" -- ignored\n");
+                }
+            } else if (self->OnBoundBus(service)) {
+                bool needSession = false;
+                {
+                    std::lock_guard<std::mutex> lock(self->mutex);
+                    needSession = self->remotes.find(node6) == self->remotes.end();
+                }
+                if (needSession) {
                     NodeSession session;
                     std::string error;
                     if (session.Open(service, self->runLoop, error)) {
+                        std::lock_guard<std::mutex> lock(self->mutex);
                         self->remotes.insert_or_assign(node6, std::move(session));
+                    } else if (self->NoteUnopenable(service)) {
+                        // Typical cause: an in-kernel driver (e.g. the OS's
+                        // own SBP-2 storage stack) holds the device, so our
+                        // exclusive open is refused. Still discoverable and
+                        // scannable -- ops use the absolute fallback.
+                        std::fprintf(stderr,
+                                     "[FireWireLibBus] node %u: exclusive open refused (%s);"
+                                     " will scan via absolute addressing\n",
+                                     node6, error.c_str());
                     }
                 }
             }
@@ -437,6 +515,14 @@ struct FireWireLibBusImpl::Impl {
                 if (it->second.service != IO_OBJECT_NULL &&
                     IOObjectIsEqualTo(it->second.service, service)) {
                     self->remotes.erase(it);
+                    break;
+                }
+            }
+            for (auto it = self->unopenedDevices.begin(); it != self->unopenedDevices.end();
+                 ++it) {
+                if (IOObjectIsEqualTo(*it, service)) {
+                    IOObjectRelease(*it);
+                    self->unopenedDevices.erase(it);
                     break;
                 }
             }
@@ -865,6 +951,10 @@ void FireWireLibBusImpl::Close() {
         }
         impl_->remotes.clear();
         impl_->inflight.clear();
+        for (io_service_t svc : impl_->unopenedDevices) {
+            IOObjectRelease(svc);
+        }
+        impl_->unopenedDevices.clear();
     }
     impl_->local.Close();
     if (impl_->controllerService != IO_OBJECT_NULL) {
@@ -899,6 +989,19 @@ std::vector<uint8_t> FireWireLibBusImpl::DiscoveredRemoteNodes() const {
         }
         nodes.push_back(current);
     }
+    for (io_service_t svc : impl_->unopenedDevices) {
+        // Devices we couldn't open exclusively are still real bound-bus
+        // nodes; ops on them use the absolute fallback. Skip (with a log)
+        // only if the node number can't be read at all.
+        uint8_t current = 0;
+        if (ReadNodeNumber(svc, current)) {
+            nodes.push_back(current);
+        } else {
+            std::fprintf(stderr,
+                         "[FireWireLibBus] unopenable device lost its node number --"
+                         " excluded from discovery\n");
+        }
+    }
     return nodes;
 }
 
@@ -919,8 +1022,26 @@ AsyncHandle FireWireLibBusImpl::ReadBlock(FW::Generation generation, FW::NodeId 
         return handle;
     }
 
+    // Prefer a per-device session (kernel manages target/generation from the
+    // device nub). When the device can't be opened exclusively -- an
+    // in-kernel driver such as the OS's SBP-2 storage stack owns it -- fall
+    // back to an absolute-addressed command on the local session: passing
+    // device=0 to Create*Command makes the userlib set
+    // kFireWireCommandAbsolute (IOFireWireLibCommand.cpp:211), which routes
+    // the kernel through the NULL-device path that honors FWAddress.nodeID
+    // and the explicit generation (IOFWUserCommand.cpp read/write/lock
+    // submit: absFlag -> fUserClient->create*Command). No open of the
+    // target is needed, so a driver-owned device can be scanned without
+    // disturbing it.
     NodeSession* session = impl_->ResolveRemoteSession(nodeId);
-    if (session == nullptr) {
+    IOFireWireLibDeviceRef via = nullptr;
+    io_object_t viaService = IO_OBJECT_NULL; // 0 => absolute addressing
+    if (session != nullptr) {
+        via = session->device;
+        viaService = session->service;
+    } else if (impl_->local.opened) {
+        via = impl_->local.device;
+    } else {
         const AsyncHandle handle = impl_->NextHandle();
         PostDeferredCompletion(impl_->runLoop, std::move(callback), AsyncStatus::kHardwareError);
         return handle;
@@ -945,7 +1066,11 @@ AsyncHandle FireWireLibBusImpl::ReadBlock(FW::Generation generation, FW::NodeId 
     // (README's "Runtime-verified" section, rounds 1-5 and 10). The
     // staleness pre-check above intentionally stays against the local
     // generation: that is the bus the caller's generation token refers to.
-    const UInt32 sessionGeneration = session->BusGeneration(currentGeneration);
+    // Absolute fallback: the local session IS the bound bus post-scoping, so
+    // its live generation (== currentGeneration, verified above) is the right
+    // token for the generation-checked absolute command.
+    const UInt32 sessionGeneration =
+        session != nullptr ? session->BusGeneration(currentGeneration) : currentGeneration;
     // v2, not v3: dropped after the _v3 interface produced a non-deterministic
     // IOKit-internal crash on real hardware (CFRelease called on the raw
     // completionStatus value, not a real object -- see README's
@@ -953,11 +1078,10 @@ AsyncHandle FireWireLibBusImpl::ReadBlock(FW::Generation generation, FW::NodeId 
     // (GetTransferredBytes) per IOFireWireLib.h's own availability table;
     // only SetMaxPacketSpeed (v3-only) is given up.
     IOFireWireLibCommandRef command =
-        (*session->device)
-            ->CreateReadCommand(session->device, session->service, &appleAddr,
-                                ctx->buffer.get(), length, &ReadCallbackThunk,
-                                /*failOnReset=*/true, sessionGeneration, /*inRefCon=*/ctx.get(),
-                                CFUUIDGetUUIDBytes(kIOFireWireReadCommandInterfaceID_v2));
+        (*via)->CreateReadCommand(via, viaService, &appleAddr,
+                                  ctx->buffer.get(), length, &ReadCallbackThunk,
+                                  /*failOnReset=*/true, sessionGeneration, /*inRefCon=*/ctx.get(),
+                                  CFUUIDGetUUIDBytes(kIOFireWireReadCommandInterfaceID_v2));
     if (command == nullptr) {
         PostDeferredCompletion(impl_->runLoop, std::move(ctx->callback), AsyncStatus::kHardwareError);
         return handle;
@@ -995,8 +1119,17 @@ AsyncHandle FireWireLibBusImpl::WriteBlock(FW::Generation generation, FW::NodeId
         return handle;
     }
 
+    // Per-device session preferred, absolute fallback on the local session
+    // otherwise -- see the matching comment in ReadBlock().
     NodeSession* session = impl_->ResolveRemoteSession(nodeId);
-    if (session == nullptr) {
+    IOFireWireLibDeviceRef via = nullptr;
+    io_object_t viaService = IO_OBJECT_NULL; // 0 => absolute addressing
+    if (session != nullptr) {
+        via = session->device;
+        viaService = session->service;
+    } else if (impl_->local.opened) {
+        via = impl_->local.device;
+    } else {
         const AsyncHandle handle = impl_->NextHandle();
         PostDeferredCompletion(impl_->runLoop, std::move(callback), AsyncStatus::kHardwareError);
         return handle;
@@ -1014,15 +1147,15 @@ AsyncHandle FireWireLibBusImpl::WriteBlock(FW::Generation generation, FW::NodeId
     const ::FWAddress appleAddr = ToAppleAddress(address, nodeId);
     // Session's own bus generation, not the local node's -- see the
     // matching round-ten comment in ReadBlock().
-    const UInt32 sessionGeneration = session->BusGeneration(currentGeneration);
+    const UInt32 sessionGeneration =
+        session != nullptr ? session->BusGeneration(currentGeneration) : currentGeneration;
     // v2, not v3 -- see the matching comment in ReadBlock().
     IOFireWireLibCommandRef command =
-        (*session->device)
-            ->CreateWriteCommand(session->device, session->service, &appleAddr,
-                                 ctx->buffer.get(), static_cast<UInt32>(data.size()),
-                                 &WriteCallbackThunk,
-                                 /*failOnReset=*/true, sessionGeneration, /*inRefCon=*/ctx.get(),
-                                 CFUUIDGetUUIDBytes(kIOFireWireWriteCommandInterfaceID_v2));
+        (*via)->CreateWriteCommand(via, viaService, &appleAddr,
+                                   ctx->buffer.get(), static_cast<UInt32>(data.size()),
+                                   &WriteCallbackThunk,
+                                   /*failOnReset=*/true, sessionGeneration, /*inRefCon=*/ctx.get(),
+                                   CFUUIDGetUUIDBytes(kIOFireWireWriteCommandInterfaceID_v2));
     if (command == nullptr) {
         PostDeferredCompletion(impl_->runLoop, std::move(ctx->callback), AsyncStatus::kHardwareError);
         return handle;
@@ -1077,8 +1210,18 @@ AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeI
         return handle;
     }
 
+    // Per-device session preferred, absolute fallback on the local session
+    // otherwise -- see the matching comment in ReadBlock().
     NodeSession* session = impl_->ResolveRemoteSession(nodeId);
-    if (session == nullptr || operand.size() < 8) {
+    IOFireWireLibDeviceRef via = nullptr;
+    io_object_t viaService = IO_OBJECT_NULL; // 0 => absolute addressing
+    if (session != nullptr) {
+        via = session->device;
+        viaService = session->service;
+    } else if (impl_->local.opened) {
+        via = impl_->local.device;
+    }
+    if (via == nullptr || operand.size() < 8) {
         const AsyncHandle handle = impl_->NextHandle();
         PostDeferredCompletion(impl_->runLoop, std::move(callback), AsyncStatus::kHardwareError);
         return handle;
@@ -1108,14 +1251,14 @@ AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeI
     // SetMaxPacketSpeed (v3-only) is given up.
     // Session's own bus generation, not the local node's -- see the
     // matching round-ten comment in ReadBlock().
-    const UInt32 sessionGeneration = session->BusGeneration(currentGeneration);
+    const UInt32 sessionGeneration =
+        session != nullptr ? session->BusGeneration(currentGeneration) : currentGeneration;
     IOFireWireLibCommandRef rawCommand =
-        (*session->device)
-            ->CreateCompareSwapCommand(
-                session->device, session->service, &appleAddr, compareValue, newValue,
-                &LockCallbackThunk,
-                /*failOnReset=*/true, sessionGeneration, /*inRefCon=*/ctx.get(),
-                CFUUIDGetUUIDBytes(kIOFireWireCompareSwapCommandInterfaceID_v2));
+        (*via)->CreateCompareSwapCommand(
+            via, viaService, &appleAddr, compareValue, newValue,
+            &LockCallbackThunk,
+            /*failOnReset=*/true, sessionGeneration, /*inRefCon=*/ctx.get(),
+            CFUUIDGetUUIDBytes(kIOFireWireCompareSwapCommandInterfaceID_v2));
     if (rawCommand == nullptr) {
         PostDeferredCompletion(impl_->runLoop, std::move(ctx->callback), AsyncStatus::kHardwareError);
         return handle;

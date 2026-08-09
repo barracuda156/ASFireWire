@@ -684,3 +684,49 @@ Open()-rewrite regression, Model_Id, endian parity, all PASS. Caveats
 kept honest: single device class tested (Weiss INT_202 only — a
 second-device round appends here if hardware appears); in-session
 renumber/removal paths verified by review only.
+
+2026-08-09, E2 addendum round (10.6 G5, FW HDD enclosure attached, Weiss
+detached): **the round-8 eager-open design flaw (open track #4) bit, and
+is now fixed with an absolute-addressing fallback.** Symptom: the
+enclosure mounts and works via the OS's own SBP-2 stack (Disk Utility
+shows `fw/node@30e002000000cb/sbp-…`), but legacyscan reported `0 remote
+node(s)` — discovery only listed a device after `NodeSession::Open()`
+succeeded, and that *exclusive* open is refused for a device an
+in-kernel driver owns. Worse, `DeviceAddedThunk` dropped the failure
+silently (that silence cost this diagnosis a round — every drop path in
+the thunk now logs). Fix, reference-validated end-to-end before
+implementation:
+
+- Passing `device=0` to the userlib's `Create*Command` sets
+  `kFireWireCommandAbsolute` automatically (`IOFireWireLibCommand.cpp:211`
+  — a designed contract, not an accident: `Device::CreateReadCommand`
+  forwards the raw `io_object_t` unvalidated), and the kernel's
+  `IOFWUserCommand::submit` routes `absFlag` commands through
+  `fUserClient->create*Command(generation, target_address, …)` — the
+  NULL-device path that honors `FWAddress.nodeID` and the explicit
+  generation. No open of the target device is needed.
+- Backend: devices whose exclusive open fails are tracked (`unopenedDevices`,
+  identity-deduped, removal-aware), included in `DiscoveredRemoteNodes()`,
+  and `ReadBlock`/`WriteBlock`/`Lock` fall back to absolute commands on
+  the *local* session when no per-device session exists. Per-device
+  sessions stay the primary path (kernel manages target/generation from
+  the nub). Generation for absolute submits = the local session's live
+  generation — after the controller-scoping fix the local node IS the
+  target bus.
+- **Round-nine's parked question is now load-bearing:** absolute commands
+  are the first path where `FWAddress.nodeID = 0xFFC0|node6`
+  (`LocalBusNodeID`) is actually consumed by the kernel. If absolute
+  reads fail oddly, suspect that encoding first.
+
+Not yet retested. Expected next run (G5 or mini, HDD attached): a
+`[FireWireLibBus] node N: exclusive open refused (...); will scan via
+absolute addressing` line, then a normal scan of the enclosure —
+`kind=Storage audioCandidate=0`, SBP-2 unit dir (`unitSpecId=0x00609e
+unitSwVersion=0x010483`). System Profiler's "Unknown Device" for it is
+likely just a ROM without text leaves (cosmetic). A TB-dock FireWire
+port is a full OHCI controller — scans through it are equally valid;
+note only that with Weiss on the built-in bus and HDD on the dock bus
+they sit on DIFFERENT buses, so one run scans one of them (the
+device-bearing-controller rule picks; with devices on both, it binds the
+first found). For the multi-node-single-bus case, daisy-chain both
+devices on one port.
