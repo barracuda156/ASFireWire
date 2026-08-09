@@ -276,7 +276,16 @@ same as the rest of this session.
      main.cpp's header comment); usage (`legacyscan`, `--settle N`);
      how discovery works (backend's controller-scoped
      DiscoveredRemoteNodes, NOT a registry walk — one paragraph, cite
-     main.cpp's header comment); expected output annotated from a real
+     main.cpp's header comment); driver-owned devices (one paragraph:
+     a device held by an in-kernel driver, e.g. a mounted SBP-2 disk,
+     refuses exclusive open — expect the `exclusive open refused …
+     will scan via absolute addressing` line, which is normal operation
+     not an error; scans read such devices without disturbing them;
+     cite the E2-addendum trail entries); multi-controller behavior
+     (the `N FireWire controllers present` / OUT OF SCOPE lines: one
+     run scans one controller, the first device-bearing one — to scan
+     devices on another bus, run again with only those attached, or
+     chain everything on one port); expected output annotated from a real
      E2 run (Weiss INT_202, either target — copy from the trail, do not
      invent); known noise: `[TempROMScan*]` lines (temporary triage
      logging pending the Saffire question, prints at all levels under
