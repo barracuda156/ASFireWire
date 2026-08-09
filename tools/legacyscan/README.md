@@ -142,14 +142,13 @@ vendor "button" unit).
 
 ## Known noise
 
-- **`[TempROMScanTX]`/`[TempROMScanRX]` lines**, one pair per Config ROM
-  quadlet read. These come from an unconditional diagnostic pair in
-  `ConfigROM/Remote/ROMReader.cpp`, explicitly marked as temporary triage
-  logging pending a separate open question (Saffire device init) and
-  visible here only because the legacy `os_log` shim prints every level to
-  stderr. Harmless; not specific to the legacy port. Deleting or gating those
-  two lines once the Saffire question resolves would make `legacyscan`'s
-  output much quieter, but that's tracked separately, not part of M1.
+- **`[TempROMScanTX]`/`[TempROMScanRX]` lines** (binaries built before
+  2026-08-09 only), one pair per Config ROM quadlet read. These came from a
+  temporary triage pair in `ConfigROM/Remote/ROMReader.cpp`, visible here
+  because the legacy `os_log` shim prints every level to stderr. Deleted
+  once their open question (Saffire device init — no such hardware on hand,
+  so the investigation is moot) was retired; rebuilt binaries no longer
+  print them. Harmless if you still see them from an older build.
 - **`malloc_error_break` noise on 10.6/PPC.** Cosmetic symbol duplication
   between macOS's own system libstdc++ and MacPorts GCC's libstdc++ living
   in the same process — common for C++ ports built this way, and confirmed
