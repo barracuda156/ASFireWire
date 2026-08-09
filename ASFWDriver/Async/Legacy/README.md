@@ -773,3 +773,34 @@ designed (both controllers device-bearing, first-found wins, skip
 disclosed). LaCie output byte-identical to its earlier round on the same
 pre-LUN-fix binary. Note this is NOT the multi-node-single-bus round:
 two buses, one device each.
+
+Same day, THE CLOSING ROUND — two enclosures daisy-chained on one bus
+(10.15 mini, dock controller: WD My Book node 0 + LaCie 4big node 1,
+rebuilt post-LUN-fix binary): **PASS — first-ever multi-remote-node
+scan, and every remaining E2 dimension closed in one run.**
+- `2 remote device(s)` bound, both scanned; the TX/RX interleaving in
+  the log shows the two node FSMs genuinely scanning CONCURRENTLY, with
+  two absolute-command streams in flight simultaneously through the one
+  local session — no cross-talk, all completions routed correctly.
+- Both devices driver-owned → both via the absolute fallback (two
+  refusal lines), on top of the earlier single-device rounds.
+- **LUN masking fix runtime-verified**: SBP-2 units now print `lun=0`,
+  and the WD is a real multi-LUN device — lun=0 disk + lun=1 "SES
+  Device" (SCSI Enclosure Services) — proving the mask preserves real
+  nonzero LUNs, not just zeroing the field.
+- New ROM shapes: WD (OUI 0x0014ee) 116-quadlet ROM with a 100-quadlet
+  directory region read clean (largest yet), two SBP-2 unit dirs with
+  identical spec/version distinguished by LUN + text leaf ("My Book
+  111D" / "SES Device").
+- Out-of-scope warning fired again correctly (Weiss still on the other
+  controller).
+Not exercised anywhere in E2, for the record: a MIXED session+absolute
+scan in a single run (openable audio device + unopenable storage device
+on one bus) — both paths are individually proven; the combination has
+no shared state beyond what these rounds already exercised.
+
+**E2 + addendum: CLOSED.** Runtime matrix across both targets: Weiss
+INT_202 (audio, session path), LaCie 4big Quadra + WD My Book + Oxford
+FirePen (storage, absolute path), multi-node, multi-controller
+scoping/selection/disclosure, replug/renumber-across-runs, endian
+parity, Model_Id + LUN parser fixes verified on the wire.
