@@ -90,7 +90,22 @@ const CFStringRef kNodeIDPropertyName = CFSTR("FireWire Node ID");
     if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
         SInt32 raw = 0;
         if (CFNumberGetValue(static_cast<CFNumberRef>(prop), kCFNumberSInt32Type, &raw)) {
-            outNode6 = static_cast<uint8_t>(static_cast<uint32_t>(raw) & 0x3Fu);
+            const uint8_t node6 = static_cast<uint8_t>(static_cast<uint32_t>(raw) & 0x3Fu);
+            // 63 is the broadcast address -- never a real device. It shows up
+            // here when the device is SUSPENDED/REMOVED: on bus suspend the
+            // kext stamps the node property kFWBadNodeID (0xffff)
+            // (IOFireWireDevice.cpp:679-686, setNodeROM), and 0xffff & 0x3F
+            // == 63. Report "no readable node number" so callers treat the
+            // device as absent instead of targeting a zombie: commands
+            // against a suspended device error-complete in-kernel, and
+            // IOFireWireLib's error dispatch has the known latent
+            // CFRelease-on-status crash (probe round ten; M2-E round three
+            // part 2 hit it via exactly this marker misread as node 63).
+            if (node6 == 63u) {
+                CFRelease(prop);
+                return false;
+            }
+            outNode6 = node6;
             ok = true;
         }
     }
@@ -447,14 +462,33 @@ struct FireWireLibBusImpl::Impl {
                 // current number; on mismatch fall through to the registry
                 // scan, which resolves by fresh numbers and re-keys.
                 uint8_t current = node6;
-                if (it->second.service == IO_OBJECT_NULL ||
-                    !ReadNodeNumber(it->second.service, current) || current == node6) {
+                if (it->second.service == IO_OBJECT_NULL) {
                     return &it->second;
                 }
-                std::fprintf(stderr,
-                             "[FireWireLibBus] stale session key %u (device now node %u);"
-                             " re-resolving\n",
-                             node6, current);
+                if (ReadNodeNumber(it->second.service, current)) {
+                    if (current == node6) {
+                        return &it->second;
+                    }
+                    std::fprintf(stderr,
+                                 "[FireWireLibBus] stale session key %u (device now node %u);"
+                                 " re-resolving\n",
+                                 node6, current);
+                } else {
+                    // Suspended/removed since discovery (kFWBadNodeID marker
+                    // -- see ReadNodeNumber). Do NOT return this session:
+                    // submits against a suspended device error-complete
+                    // in-kernel and can hit IOFireWireLib's latent
+                    // CFRelease-on-status crash. Falling through leaves the
+                    // registry scan empty-handed (the candidate check fails
+                    // the same way), so the caller takes the absolute
+                    // fallback -- an on-wire request that error-completes
+                    // cleanly (E2-exercised path) instead of a doomed
+                    // in-kernel completion.
+                    std::fprintf(stderr,
+                                 "[FireWireLibBus] session for node %u is suspended/removed;"
+                                 " not routing ops through it\n",
+                                 node6);
+                }
             }
         }
 
@@ -1084,11 +1118,27 @@ std::vector<uint8_t> FireWireLibBusImpl::DiscoveredRemoteNodes() const {
         // device under its current number, but a renumber mid-session is
         // worth seeing in an E2 trail.
         uint8_t current = keyedNode;
-        if (session.service != IO_OBJECT_NULL && ReadNodeNumber(session.service, current) &&
-            current != keyedNode) {
-            std::fprintf(stderr,
-                         "[FireWireLibBus] node renumbered since discovery: %u -> %u\n",
-                         keyedNode, current);
+        if (session.service != IO_OBJECT_NULL) {
+            if (!ReadNodeNumber(session.service, current)) {
+                // Suspended/removed (kFWBadNodeID marker) or unreadable: not
+                // a targetable node right now. Excluding it keeps every op
+                // off a session whose submits can only error-complete -- the
+                // path that reached IOFireWireLib's latent CFRelease crash
+                // when a powered-off device was reported as "node 63" (M2-E
+                // round three part 2). The session entry itself stays: if
+                // the device resumes, its property reads valid again and it
+                // reappears in the next discovery pass.
+                std::fprintf(stderr,
+                             "[FireWireLibBus] device (was node %u) is suspended/removed --"
+                             " excluded from discovery\n",
+                             keyedNode);
+                continue;
+            }
+            if (current != keyedNode) {
+                std::fprintf(stderr,
+                             "[FireWireLibBus] node renumbered since discovery: %u -> %u\n",
+                             keyedNode, current);
+            }
         }
         nodes.push_back(current);
     }

@@ -1227,3 +1227,59 @@ Still open: notification stimulus (`--watch 30` + external clock cable
 plug/unplug during the window — 0 notifications on a stimulus-free
 5 s watch is expected and proves nothing either way), and the 10.6/PPC
 byte-identical regression rerun.
+
+### Round three, part 2 (2026-08-10): device power-off segfault — root-caused + fixed
+
+The user powered the Weiss OFF (front switch) as a notification
+stimulus. Wrong stimulus — a powered-off device can't write anything,
+and it takes the node off the bus — but it ran an experiment nothing
+else ever had: **device removal racing a run.** Result, on the next
+`legacydice --watch 30`: `node renumbered since discovery: 1 -> 63`,
+generation 974→976, then **segfault** right after the discovery print.
+
+Root cause chain, every link source-verified:
+1. Power-off → bus reset → the kext KEEPS the `IOFireWireDevice`
+   object and stamps its node property `kFWBadNodeID` (`0xffff`) —
+   `IOFireWireDevice.cpp:679-686` (`setNodeROM`, suspend path).
+2. Our `ReadNodeNumber()` masked `0xffff & 0x3F` → **63** (the
+   broadcast address, never a real device) and reported it as a
+   *renumber*; `DiscoveredRemoteNodes()` then counted the zombie as a
+   live target.
+3. The ROM scanner submitted reads against it through the still-open
+   session; commands against a suspended device error-complete
+   in-kernel without touching the wire.
+4. That error-completion dispatch is the **round-ten latent external
+   userlib bug** (`CFRelease` on raw status) — documented then as
+   "trigger removed, bug still latent." A genuinely removed device is
+   a new trigger that generation hygiene cannot remove: *any* submit
+   against a suspended device error-completes. (Crash report, if
+   still around in `~/Library/Logs/DiagnosticReports/`, should show
+   the round-ten signature — `CFRelease` in the crashed frame.)
+
+Fix (`FireWireLibBusImpl.cpp`, three sites): treat the bad-node marker
+as *device absent* —
+- `ReadNodeNumber()` returns false when the masked number is 63
+  (kFWBadNodeID marker / broadcast — never a device), the single
+  choke-point every caller shares.
+- `DiscoveredRemoteNodes()` EXCLUDES an opened session whose device
+  reads absent (new anomaly log), instead of silently reporting the
+  stale discovery-time number. Session entry stays; if the device
+  resumes, the property reads valid again and it reappears.
+- `ResolveRemoteSession()` refuses to route ops through a session
+  whose device reads absent (new anomaly log) — covers a device dying
+  *between* discovery and an op. The registry-scan fallback can't
+  match the zombie either (same choke-point), so callers take the
+  absolute fallback: an on-wire request that error-completes cleanly
+  (E2-exercised) instead of a doomed in-kernel completion.
+
+NOT closed: the true removal race (device dies with commands already
+in flight) still reaches the external userlib bug — same "Deferred"
+status as before; we removed the *guaranteed* crash (knowingly
+targeting a suspended device), not the racy one.
+
+Retest expectations (rebuilt binary): with the Weiss OFF, `legacydice`
+prints the "suspended/removed -- excluded from discovery" line and
+exits with "no remote nodes found"; with the Weiss ON, output is
+byte-identical to round two. **The notification stimulus for round
+three remains: device ON, `--watch 30`, pull/replug the EXTERNAL CLOCK
+cable (or toggle its clock source) during the watch window.**
