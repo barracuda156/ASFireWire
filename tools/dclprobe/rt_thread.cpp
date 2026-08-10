@@ -18,8 +18,16 @@ namespace dclprobe {
 
 // The opaque storage in the header must be able to hold a real pthread_t.
 // pthread_t is a pointer on Darwin, but assert rather than assume.
+// static_assert is a C++11 keyword; the 10.5.8 system gcc builds this as
+// C++98, where the negative-array-size typedef enforces the same invariant
+// at compile time.
+#if defined(__cplusplus) && __cplusplus >= 201103L
 static_assert(sizeof(pthread_t) <= sizeof(void*) * 2,
               "threadStorage_ too small for pthread_t on this platform");
+#else
+typedef char AsfwThreadStorageFitsPthreadT[
+    (sizeof(pthread_t) <= sizeof(void*) * 2) ? 1 : -1];
+#endif
 
 // ---------------------------------------------------------------- MachTimebase
 
