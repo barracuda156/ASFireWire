@@ -1,5 +1,6 @@
 #pragma once
 #include "../Interfaces/IFireWireBus.hpp"
+#include "../Interfaces/IInboundAddressSpacePort.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -22,7 +23,7 @@ namespace ASFW::Async::Legacy {
  * header stays Apple-type-free (pImpl) so it can at least be *declared*
  * from portable code; the .cpp cannot build outside macOS.
  */
-class FireWireLibBusImpl final : public IFireWireBus {
+class FireWireLibBusImpl final : public IFireWireBus, public IInboundAddressSpacePort {
   public:
     // Forward-declared and defined only in the .cpp (Apple types can't appear
     // in this header). Public rather than private so the .cpp's file-local
@@ -77,6 +78,17 @@ class FireWireLibBusImpl final : public IFireWireBus {
                      FW::LockOp lockOp, std::span<const uint8_t> operand, uint32_t responseLength,
                      FW::FwSpeed speed, InterfaceCompletionCallback callback) override;
     bool Cancel(AsyncHandle handle) override;
+
+    // IInboundAddressSpacePort -- over IOFireWireLib's CreatePseudoAddressSpace
+    // on the LOCAL node session. The kernel picks the base address
+    // (GetFWAddress reads it back); inbound writes are delivered through the
+    // Open() run loop, so Register/Unregister and the handler follow the same
+    // run-loop rules as Open(). See README's "Inbound address space" section
+    // for the wire-ack caveat (writes are pre-acked kFWResponseComplete
+    // before the handler runs) and the Unregister-while-hot caveat.
+    [[nodiscard]] InboundAddressSpace RegisterInboundAddressSpace(
+        uint32_t size, InboundWriteHandler handler) override;
+    void UnregisterInboundAddressSpace(AsyncHandle handle) override;
 
     // IFireWireBusInfo
     FW::FwSpeed GetSpeed(FW::NodeId nodeId) const override;

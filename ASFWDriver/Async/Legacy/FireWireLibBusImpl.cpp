@@ -241,6 +241,71 @@ struct NodeSession {
     }
 };
 
+// ------------------------------------------------------- inbound address space
+
+namespace {
+
+/// One published pseudo address space (IInboundAddressSpacePort). Owned by
+/// Impl's `inboundSpaces` map; its address is the write thunk's refCon, so it
+/// must stay put until the space is torn down (unique_ptr in the map, never
+/// moved out except to destroy).
+struct InboundSpace {
+    IOFireWireLibPseudoAddressSpaceRef ref{nullptr};
+    uint64_t base48{0}; // kernel-chosen base, addressHi:addressLo packed
+    InboundWriteHandler handler;
+};
+
+/// Write handler for every registered pseudo address space. Delivered through
+/// the local session's run-loop dispatcher (the same
+/// AddCallbackDispatcherToRunLoop + TurnOnNotification machinery as command
+/// completions -- but note the address-space interface has its own,
+/// separate TurnOnNotification, IOFireWireLib.h:2014, which Register turns
+/// on). ClientCommandIsComplete is mandatory after every notification:
+/// packets are delivered one at a time, in order, and the queue only
+/// advances on completion (IOFireWireLib.h:2021-2029). For plain writes the
+/// status passed there has no wire effect -- the kernel already acked the
+/// write kFWResponseComplete from doPacket before notifying us
+/// (IOFWUserPseudoAddressSpace.cpp:606), so it only advances the queue.
+extern "C" UInt32 InboundWriteThunk(IOFireWireLibPseudoAddressSpaceRef addressSpace,
+                                    FWClientCommandID commandID, UInt32 packetLen,
+                                    void* packet, UInt16 srcNodeID, UInt32 destAddressHi,
+                                    UInt32 destAddressLo, void* refCon) {
+    auto* space = static_cast<InboundSpace*>(refCon);
+    if (space == nullptr || !space->handler) {
+        // Same defensive stance as LogUnexpectedNullOwner: don't chase a
+        // refCon that doesn't match what was registered. The queue must
+        // still advance or this space wedges permanently.
+        std::fprintf(stderr,
+                     "[FireWireLibBus] InboundWriteThunk: refCon=%p has no handler -- "
+                     "dropping a %u-byte inbound write\n",
+                     refCon, static_cast<unsigned>(packetLen));
+        (*addressSpace)->ClientCommandIsComplete(addressSpace, commandID, kIOReturnSuccess);
+        return 0;
+    }
+
+    // destAddressHi is documented as "high 16 bits of destination address"
+    // (IOFireWireLib.h:624); the userlib passes a value its own source
+    // annotates "addr.nodeID, addr.addressHi"
+    // (IOFireWireLibPseudoAddressSpace.cpp:505-508), so mask to the low 16
+    // bits -- correct under either reading.
+    const uint64_t dest48 =
+        (static_cast<uint64_t>(destAddressHi & 0xFFFFu) << 32) | destAddressLo;
+    InboundWrite write;
+    write.destAddress = FWAddress{FWAddress::AddressParts{
+        static_cast<uint16_t>(destAddressHi & 0xFFFFu), destAddressLo}};
+    write.offset = static_cast<uint32_t>(dest48 - space->base48);
+    write.sourceNode = FW::NodeId{static_cast<uint8_t>(srcNodeID & 0x3Fu)};
+    write.data = std::span<const uint8_t>(static_cast<const uint8_t*>(packet), packetLen);
+    space->handler(write);
+
+    (*addressSpace)->ClientCommandIsComplete(addressSpace, commandID, kIOReturnSuccess);
+    // The userlib discards the writer's return value
+    // (IOFireWireLibPseudoAddressSpace.cpp:500-511).
+    return 0;
+}
+
+} // namespace
+
 // ------------------------------------------------------------------------ Impl
 
 struct FireWireLibBusImpl::Impl {
@@ -281,6 +346,11 @@ struct FireWireLibBusImpl::Impl {
         std::shared_ptr<std::atomic<bool>> cancelFlag;
     };
     std::unordered_map<uint32_t, InFlightEntry> inflight;
+
+    /// Registered inbound (pseudo) address spaces, keyed by the handle
+    /// returned to the caller. unique_ptr: the InboundSpace's address is the
+    /// kernel-facing refCon and must be stable for the space's lifetime.
+    std::unordered_map<uint32_t, std::unique_ptr<InboundSpace>> inboundSpaces;
 
     bool opened{false};
 
@@ -560,6 +630,7 @@ struct PendingLock {
     AsyncHandle handle{};
     IOFireWireLibCompareSwapCommandRef command{nullptr};
     uint32_t responseLength{0};
+    bool is64{false}; // 16-byte operand -> SetValues64 path; read back via Locked64
     InterfaceCompletionCallback callback;
     std::shared_ptr<std::atomic<bool>> cancelFlag;
 };
@@ -724,28 +795,41 @@ extern "C" void LockCallbackThunk(void* refcon, IOReturn completionStatus) {
     }
 
     AsyncStatus status = MapCompletionStatus(completionStatus);
-    std::array<uint8_t, 4> oldValueBE{};
+    std::array<uint8_t, 8> oldValueBE{};
     uint32_t responseBytes = 0;
 
     if (status == AsyncStatus::kSuccess) {
-        UInt32 oldValue = 0;
-        // Locked() returns kIOReturnSuccess as long as this command performed
-        // a 32-bit compare-swap (which it always does here -- SetValues64 is
-        // never called). It reads back regardless of DidLock()/whether the
-        // compare matched; see IOFireWireLib.h:3283-3293.
-        if ((*ctx->command)->Locked(ctx->command, &oldValue) == kIOReturnSuccess) {
-            oldValueBE = {
-                static_cast<uint8_t>(oldValue >> 24),
-                static_cast<uint8_t>(oldValue >> 16),
-                static_cast<uint8_t>(oldValue >> 8),
-                static_cast<uint8_t>(oldValue),
-            };
-            responseBytes = std::min<uint32_t>(4, ctx->responseLength);
-            if (!(*ctx->command)->DidLock(ctx->command)) {
-                status = AsyncStatus::kLockCompareFail;
+        // Locked()/Locked64() each return kIOReturnBadArgument when the last
+        // compare-swap was the OTHER width (IOFireWireLib.h:3287-3302), so
+        // the accessor must match how the command was submitted -- ctx->is64
+        // records that. Both read back regardless of DidLock()/whether the
+        // compare matched.
+        if (ctx->is64) {
+            UInt64 oldValue = 0;
+            if ((*ctx->command)->Locked64(ctx->command, &oldValue) == kIOReturnSuccess) {
+                for (int i = 0; i < 8; ++i) {
+                    oldValueBE[i] = static_cast<uint8_t>(oldValue >> (56 - 8 * i));
+                }
+                responseBytes = std::min<uint32_t>(8, ctx->responseLength);
+                if (!(*ctx->command)->DidLock(ctx->command)) {
+                    status = AsyncStatus::kLockCompareFail;
+                }
+            } else {
+                status = AsyncStatus::kHardwareError;
             }
         } else {
-            status = AsyncStatus::kHardwareError;
+            UInt32 oldValue = 0;
+            if ((*ctx->command)->Locked(ctx->command, &oldValue) == kIOReturnSuccess) {
+                for (int i = 0; i < 4; ++i) {
+                    oldValueBE[i] = static_cast<uint8_t>(oldValue >> (24 - 8 * i));
+                }
+                responseBytes = std::min<uint32_t>(4, ctx->responseLength);
+                if (!(*ctx->command)->DidLock(ctx->command)) {
+                    status = AsyncStatus::kLockCompareFail;
+                }
+            } else {
+                status = AsyncStatus::kHardwareError;
+            }
         }
     }
 
@@ -955,6 +1039,18 @@ void FireWireLibBusImpl::Close() {
             IOObjectRelease(svc);
         }
         impl_->unopenedDevices.clear();
+        // Inbound address spaces hang off the LOCAL device interface -- drop
+        // them before local.Close() below tears that interface down. Same
+        // already-in-flight caveat as the command Cancel() loop above: a
+        // notification already queued on the run loop can still reference
+        // the released space (see README's "Deferred").
+        for (auto& [handle, space] : impl_->inboundSpaces) {
+            if (space != nullptr && space->ref != nullptr) {
+                (*space->ref)->TurnOffNotification(space->ref);
+                (*space->ref)->Release(space->ref);
+            }
+        }
+        impl_->inboundSpaces.clear();
     }
     impl_->local.Close();
     if (impl_->controllerService != IO_OBJECT_NULL) {
@@ -1227,20 +1323,38 @@ AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeI
         return handle;
     }
 
-    const UInt32 compareValue = (static_cast<UInt32>(operand[0]) << 24) |
-                                (static_cast<UInt32>(operand[1]) << 16) |
-                                (static_cast<UInt32>(operand[2]) << 8) |
-                                static_cast<UInt32>(operand[3]);
-    const UInt32 newValue = (static_cast<UInt32>(operand[4]) << 24) |
-                            (static_cast<UInt32>(operand[5]) << 16) |
-                            (static_cast<UInt32>(operand[6]) << 8) |
-                            static_cast<UInt32>(operand[7]);
+    // Operand width selects the CAS width, matching IFireWireBusOps's
+    // documented layout ([compare||new], each half the lock width): 16 bytes
+    // -> 64-bit (ProtocolRegisterIO::CompareSwap64BE, the DICE OWNER-claim
+    // path), 8 bytes -> 32-bit. Before this dispatch existed, a 16-byte
+    // operand silently became a WRONG 32-bit CAS built from its first two
+    // quadlets.
+    const bool is64 = operand.size() >= 16;
+
+    auto readBE32 = [](const uint8_t* p) {
+        return (static_cast<UInt32>(p[0]) << 24) | (static_cast<UInt32>(p[1]) << 16) |
+               (static_cast<UInt32>(p[2]) << 8) | static_cast<UInt32>(p[3]);
+    };
+    UInt64 compareValue64 = 0;
+    UInt64 newValue64 = 0;
+    UInt32 compareValue = 0;
+    UInt32 newValue = 0;
+    if (is64) {
+        compareValue64 = (static_cast<UInt64>(readBE32(operand.data())) << 32) |
+                         readBE32(operand.data() + 4);
+        newValue64 = (static_cast<UInt64>(readBE32(operand.data() + 8)) << 32) |
+                     readBE32(operand.data() + 12);
+    } else {
+        compareValue = readBE32(operand.data());
+        newValue = readBE32(operand.data() + 4);
+    }
 
     const AsyncHandle handle = impl_->NextHandle();
     auto ctx = std::make_unique<PendingLock>();
     ctx->owner = impl_.get();
     ctx->handle = handle;
     ctx->responseLength = responseLength;
+    ctx->is64 = is64;
     ctx->callback = std::move(callback);
     ctx->cancelFlag = std::make_shared<std::atomic<bool>>(false);
 
@@ -1269,9 +1383,21 @@ AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeI
     // IOFireWireCompareSwapCommandInterface_t's vtable too -- C++ won't
     // implicitly convert between the two distinct pointer-to-struct types
     // (unlike C), so those calls go through `rawCommand`, not the
-    // CompareSwap-specific cast below. Only Locked()/DidLock() (genuinely
-    // CompareSwap-specific, not part of the shared macro) need the cast.
+    // CompareSwap-specific cast below. Only SetValues64()/Locked()/Locked64()/
+    // DidLock() (genuinely CompareSwap-specific, not part of the shared
+    // macro) need the cast.
     auto* command = reinterpret_cast<IOFireWireLibCompareSwapCommandRef>(rawCommand);
+
+    if (is64) {
+        // Switches the command object to a 64-bit compare-swap; the 32-bit
+        // creation values above (0, 0) are superseded. SetValues64 lives on
+        // the base CompareSwap interface, "available in v2 and newer"
+        // (IOFireWireLib.h:3268-3276) -- no v3 needed. Header-verified only;
+        // runtime proof is the M2-E round's first check (a header declaring
+        // a method doesn't prove the plugin populates it -- the M1 _v3
+        // lesson).
+        (*command)->SetValues64(command, compareValue64, newValue64);
+    }
 
     ctx->command = command;
     impl_->RegisterInFlight(handle, rawCommand, ctx->cancelFlag);
@@ -1312,6 +1438,106 @@ bool FireWireLibBusImpl::Cancel(AsyncHandle handle) {
         flag->store(true);
     }
     return true;
+}
+
+// ------------------------------------------------- inbound address space port
+
+InboundAddressSpace FireWireLibBusImpl::RegisterInboundAddressSpace(
+    uint32_t size, InboundWriteHandler handler) {
+    if (!impl_->opened || !impl_->local.opened || !handler || size == 0) {
+        std::fprintf(stderr,
+                     "[FireWireLibBus] RegisterInboundAddressSpace: rejected "
+                     "(opened=%d size=%u handler=%d)\n",
+                     impl_->opened ? 1 : 0, size, handler ? 1 : 0);
+        return {};
+    }
+
+    auto space = std::make_unique<InboundSpace>();
+    space->handler = std::move(handler);
+
+    // Queue buffer: the userlib copies each queued packet's payload into this
+    // buffer and hands the handler a pointer into it, so it must be non-zero
+    // or write notifications carry no data
+    // (IOFireWireLibDevice.cpp:1216-1224 allocates it only when > 0,
+    // IOFireWireLibPseudoAddressSpace.cpp:501-505 serves packets out of it).
+    // 1 KiB holds a large burst of the quadlet-sized packets this port's one
+    // consumer (DICE notifications) receives; overflow drops packets with a
+    // kernel-side skipped-packet count, it doesn't corrupt.
+    constexpr UInt32 kInboundQueueBytes = 1024;
+    // No backing store (allowed when no Auto* flag is set,
+    // IOFireWireLibDevice.cpp:1206-1212). kFWAddressSpaceNoReadAccess: this
+    // is a write-only mailbox -- reads are refused by the kernel and lock
+    // transactions are disabled with it, mirroring Linux dice_notification's
+    // quadlet-write-only stance (dice-transaction.c:140-147).
+    IOFireWireLibPseudoAddressSpaceRef ref =
+        (*impl_->local.device)
+            ->CreatePseudoAddressSpace(impl_->local.device, size, space.get(),
+                                       kInboundQueueBytes, /*inBackingStore=*/nullptr,
+                                       kFWAddressSpaceNoReadAccess,
+                                       CFUUIDGetUUIDBytes(kIOFireWirePseudoAddressSpaceInterfaceID));
+    if (ref == nullptr) {
+        std::fprintf(stderr,
+                     "[FireWireLibBus] CreatePseudoAddressSpace(%u bytes) failed\n", size);
+        return {};
+    }
+
+    (*ref)->SetWriteHandler(ref, &InboundWriteThunk);
+
+    // Read the kernel-chosen base BEFORE turning notifications on, so no
+    // delivery can ever observe an unset base48. Safe immediately after
+    // creation: the userlib caches the address at construction time
+    // (GetFWAddrInfo in the PseudoAddressSpace ctor,
+    // IOFireWireLibPseudoAddressSpace.cpp:193-223) and GetFWAddress only
+    // copies that cached value.
+    ::FWAddress kernelAddr{};
+    (*ref)->GetFWAddress(ref, &kernelAddr);
+    space->ref = ref;
+    space->base48 =
+        (static_cast<uint64_t>(kernelAddr.addressHi) << 32) | kernelAddr.addressLo;
+
+    // The address-space interface has its OWN notification gate, separate
+    // from the device interface's (already on since Open()) -- the M1
+    // round-one lesson generalized: NotificationIsOn is scoped per
+    // interface. Without this, inbound writes queue kernel-side and never
+    // reach the handler.
+    if (!(*ref)->TurnOnNotification(ref)) {
+        std::fprintf(stderr,
+                     "[FireWireLibBus] pseudo address space TurnOnNotification failed -- "
+                     "inbound writes would go unnoticed\n");
+        (*ref)->Release(ref);
+        return {};
+    }
+
+    InboundAddressSpace out;
+    out.handle = impl_->NextHandle();
+    out.address = FWAddress{FWAddress::QualifiedAddressParts{
+        kernelAddr.addressHi, kernelAddr.addressLo, kernelAddr.nodeID}};
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->inboundSpaces[out.handle.value] = std::move(space);
+    }
+    return out;
+}
+
+void FireWireLibBusImpl::UnregisterInboundAddressSpace(AsyncHandle handle) {
+    std::unique_ptr<InboundSpace> space;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        auto it = impl_->inboundSpaces.find(handle.value);
+        if (it == impl_->inboundSpaces.end()) {
+            return;
+        }
+        space = std::move(it->second);
+        impl_->inboundSpaces.erase(it);
+    }
+    if (space->ref != nullptr) {
+        // Call on the run-loop thread with the remote writer already quiet
+        // (for DICE: after the OWNER release write) -- a notification already
+        // queued on the run loop when this runs would reference the released
+        // space. Same class of teardown caveat as Close(); see README.
+        (*space->ref)->TurnOffNotification(space->ref);
+        (*space->ref)->Release(space->ref);
+    }
 }
 
 // -------------------------------------------------------------------- info

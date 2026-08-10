@@ -58,7 +58,7 @@ bits cleared.
 |---|---|---|
 | `ReadBlock` | `CreateReadCommand` (iid `kIOFireWireReadCommandInterfaceID_v2`) + `Submit` | Heap buffer sized to `length`, freed on completion. `GetTransferredBytes` handles short reads. **Downgraded from `_v3` to `_v2`** after `_v3` produced a non-deterministic IOKit-internal crash on real hardware — see "Runtime-verified" below. `speed` is currently unused as a result (`SetMaxPacketSpeed` is `_v3`-only). |
 | `WriteBlock` | `CreateWriteCommand` (`..._v2`) + `Submit` | `data` is copied into a heap buffer immediately (contract only requires it survive the call), matching `IOFireWireLib.h`'s own `SetBuffer`-copies-by-default note. Same `_v3`→`_v2` downgrade as `ReadBlock`. |
-| `Lock(kCompareSwap)` | `CreateCompareSwapCommand` (`kIOFireWireCompareSwapCommandInterfaceID_v2`) + `Submit`, then `Locked(cmd, &old)` | `operand` decoded as big-endian `[compare(4)‖new(4)]` per the interface doc; `old` re-encoded big-endian into the response payload regardless of `DidLock()`, matching existing call sites (`Protocols/AVC/PCRSpace.cpp:176-188` infers success by comparing the returned old value itself, not by trusting a status code). `DidLock()==false` still maps to `AsyncStatus::kLockCompareFail` for callers that do check it. `DidLock`/`Locked` are documented as available in `_v2` and newer, so this downgrade cost nothing here. |
+| `Lock(kCompareSwap)` | `CreateCompareSwapCommand` (`kIOFireWireCompareSwapCommandInterfaceID_v2`) + `Submit`, then `Locked(cmd, &old)` — or, for a 16-byte operand, `SetValues64(cmd, cmp64, new64)` before `Submit` and `Locked64(cmd, &old64)` after | `operand` decoded as big-endian `[compare‖new]`, width selected by operand size: 8 bytes → 32-bit CAS, 16 bytes → 64-bit CAS (`ProtocolRegisterIO::CompareSwap64BE`, the DICE OWNER-claim path — before this dispatch a 16-byte operand silently became a wrong 32-bit CAS from its first two quadlets). `old` re-encoded big-endian into the response payload regardless of `DidLock()`, matching existing call sites (`Protocols/AVC/PCRSpace.cpp:176-188` infers success by comparing the returned old value itself, not by trusting a status code). `DidLock()==false` still maps to `AsyncStatus::kLockCompareFail` for callers that do check it. `DidLock`/`Locked`/`SetValues64`/`Locked64` are all documented as available in `_v2` and newer (`IOFireWireLib.h:3255-3302`), so the `_v3`→`_v2` downgrade cost nothing here — but the 64-bit path is header-verified only, runtime proof owed (M2-E first check). |
 | `Lock(anything else)` | **not implemented** | IOFireWireLib's public device interface only exposes `CompareSwap` (extTcode 0x2) — no generic lock for `kMaskSwap`/`kFetchAdd`/etc. Completes with `kHardwareError`. Checked every `Lock()` call site in the tree (`grep -rn "LockOp::"`): all of them — `PCRSpace`, `CMPClient`, `ProtocolRegisterIO`, `IRMClient`, `ROMScanSessionIRM` — pass `kCompareSwap` only, so this is a real API gap, not a functional regression. |
 | `Cancel` | command's own `Cancel(reason)` | Our own callback thunk overrides the eventual completion status to `kAborted` when the entry is marked cancelled, so the contract's "exactly once, with `kAborted`" holds regardless of what `IOFireWireLib` itself reports for a cancelled command. |
 | `GetSpeed` | `GetSpeedToNode` on that node's own session (`IOFireWireLib.h:1649-1660`) | Falls back to `S100` on error, per the interface's documented default. |
@@ -69,6 +69,56 @@ Generation guard: every op reads `GetBusGeneration()` on the LOCAL session up
 front and completes with `kStaleGeneration` (posted via a zero-delay
 `CFRunLoopTimer`, never inline) if it doesn't match the caller's generation —
 same behaviour as the OHCI-backed `FireWireBusImpl`.
+
+## Inbound address space (`IInboundAddressSpacePort`, M2-B)
+
+The backend additionally implements `Async/Interfaces/IInboundAddressSpacePort.hpp`
+— a sibling port to `IFireWireBusOps`, not part of it (the OHCI stack's
+inbound path is `Service/LocalRequestWiring` at fixed dext-chosen addresses;
+only this backend needs a dynamic register-a-space primitive, so it doesn't
+belong on the shared seam). One consumer: DICE notifications for
+`tools/legacydice` (M2).
+
+Mechanism, all against the LOCAL node session (which `Open()` requires to
+be open — `Device::CreateAddressSpace` refuses on a closed device,
+`IOFireWireLibDevice.cpp:1201-1205`):
+
+1. `CreatePseudoAddressSpace(size, refCon=InboundSpace*, queue=1024,
+   backingStore=nullptr, kFWAddressSpaceNoReadAccess,
+   kIOFireWirePseudoAddressSpaceInterfaceID)`. No backing store is legal
+   when no `Auto*` flag is set (`IOFireWireLibDevice.cpp:1206-1212`); the
+   queue buffer must be non-zero or write notifications carry no payload
+   (the handler's packet pointer aims into it,
+   `IOFireWireLibPseudoAddressSpace.cpp:501-505`). `NoReadAccess` makes the
+   space a write-only mailbox and disables lock transactions on it,
+   mirroring Linux `dice_notification`'s quadlet-write-only stance
+   (`dice-transaction.c:140-147`).
+2. `SetWriteHandler`, then **the address space's own `TurnOnNotification`**
+   (`IOFireWireLib.h:2014`) — the M1 round-one lesson generalized:
+   notification gating is per *interface*, and the device interface's
+   `TurnOnNotification` (already on since `Open()`) does not cover address
+   spaces.
+3. `GetFWAddress` reads back the **kernel-chosen** base address — the
+   caller cannot pick it. This is why the DICE OWNER claim on this backend
+   must use the returned address, and why the dext's fixed
+   `NotificationMailbox::kHandlerOffset` / `MatchesDestOffset()` matching
+   can never apply here: the composition root's handler feeds
+   `NotificationMailbox::PublishInboundNotification()` directly instead.
+4. Every write notification must end in `ClientCommandIsComplete` — packets
+   are delivered one at a time, in order, and the queue only advances on
+   completion (`IOFireWireLib.h:2021-2029`); a missed completion wedges the
+   space permanently. The thunk completes unconditionally, including on the
+   defensive null-refCon path.
+
+**Wire-ack caveat (differs from Linux):** the kernel acks an in-bounds
+write `kFWResponseComplete` from `doPacket` *before* the user handler runs
+(`IOFWUserPseudoAddressSpace.cpp:606` — only reads/locks return
+`kFWResponsePending` and wait for the client). The handler therefore cannot
+influence the response code, so `InboundWriteHandler` returns `void`, and a
+junk write our handler rejects still looks successful to the device —
+where Linux would send `RCODE_TYPE_ERROR` for a non-quadlet write to the
+notify address. Imposed by the Apple stack, not fixable at this layer;
+out-of-bounds writes are still refused kernel-side before reaching us.
 
 ## Toolchain constraints (same as `tools/dclprobe`)
 
@@ -133,6 +183,26 @@ real build says otherwise:
    thread.** Assumed safe (each call is a `mach_msg` round trip to the user
    client) with our own `std::mutex` protecting the session/in-flight maps;
    not confirmed against Apple docs or hardware.
+5. **Pseudo address space (M2-B) — source-verified against the vendored
+   userlib + kext, zero runtime rounds yet.** The creation signature, the
+   address space's own notification gate, the mandatory
+   `ClientCommandIsComplete`, the queue-buffer requirement, and the
+   pre-acked-write behavior are all read from
+   `IOFireWireLibPseudoAddressSpace.cpp` / `IOFireWireLibDevice.cpp` /
+   `IOFWUserPseudoAddressSpace.cpp`, not observed on hardware. Two explicit
+   inferences: (a) the write handler's `destAddressHi` is masked to its low
+   16 bits — the header doc says it *is* the high 16 address bits, but the
+   userlib source annotates the value "addr.nodeID, addr.addressHi"
+   (`IOFireWireLibPseudoAddressSpace.cpp:505-508`), and the mask is correct
+   under either reading; (b) the writer's `UInt32` return value is ignored
+   by the userlib (`:500-511`), so the thunk returns 0. First M2-E round
+   must confirm: a device write actually reaches the handler, and the
+   returned `GetFWAddress` base is claimable in the OWNER register.
+6. **64-bit compare-swap (`SetValues64`/`Locked64`) — header-verified only**
+   (base `_v2` interface, `IOFireWireLib.h:3268-3302`); the runtime plugin
+   populating those slots is exactly the class of thing the `_v3` lesson
+   says not to trust from a header. The DICE OWNER claim is the natural
+   first runtime check (M2-E).
 
 ## Deferred
 
@@ -146,6 +216,14 @@ real build says otherwise:
   discovery over `IFireWireBus` reads Config ROM, it doesn't need to
   rediscover *that a node exists*), but `IFireWireBus` has no such
   notification method today and this pass doesn't add one.
+- **`UnregisterInboundAddressSpace()` while the writer is hot.** Unregister
+  extracts the space under the mutex, then `TurnOffNotification` + `Release`
+  — but a write notification already queued on the run loop when that runs
+  still references the released space (same shape as the command-completion
+  race below). Call it on the run-loop thread with the remote writer already
+  quiet — for DICE, after the OWNER-release write has completed — which is
+  the only teardown order the protocol needs anyway. Not hardened beyond
+  that.
 - **`Close()` teardown ordering.** `Close()` requests cancellation of every
   in-flight command before tearing down sessions, but `Cancel()` only *asks* —
   a completion already in flight when `Close()` runs can still land after

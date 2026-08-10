@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 namespace ASFW::Audio::DICE::NotificationMailbox {
@@ -62,6 +63,25 @@ inline void ClearObserver(void* context) noexcept {
     const uint32_t bits = DecodeWireQuadlet(data);
     Publish(bits);
     return bits;
+}
+
+/// Inbound-write entry point for backends where the local notification
+/// address is allocated by the backend instead of fixed at kHandlerOffset.
+/// On the legacy IOFireWireLib port, CreatePseudoAddressSpace picks the
+/// address, so MatchesDestOffset() can never match -- the composition root
+/// claims the DICE OWNER register with the *returned* address and its
+/// inbound-write handler feeds payloads here (see Async/Legacy/README.md).
+/// Accepts exactly one quadlet per write, mirroring Linux dice_notification
+/// (quadlet writes only; anything else is rejected -- dice-transaction.c:
+/// 140-147). Returns false without latching anything when the payload is
+/// not a lone quadlet, so the caller can log the anomaly.
+[[nodiscard]] inline bool PublishInboundNotification(const uint8_t* data,
+                                                     size_t length) noexcept {
+    if (data == nullptr || length != 4) {
+        return false;
+    }
+    (void)PublishWireQuadlet(data);
+    return true;
 }
 
 /// Snapshot currently latched bits without clearing them.

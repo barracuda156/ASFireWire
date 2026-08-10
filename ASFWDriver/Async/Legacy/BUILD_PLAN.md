@@ -547,7 +547,8 @@ AudioDriverKit (hard stop if so — find the type-only cut, per the M1
   DICE control needs (`ITimerScheduler`? plain CFRunLoop? — B3 lands
   only if actually consumed).
 
-**Phase M2-B [FABLE] — backend surface: inbound address space.** Extend
+**Phase M2-B [FABLE] — backend surface: inbound address space.** **DONE
+2026-08-10 — see "M2-B output" below.** Extend
 the `IFireWireBus` seam (or add a sibling port — decide in M2-A) with a
 minimal register-local-address-space primitive; implement it in
 `FireWireLibBusImpl` over `CreatePseudoAddressSpace` (verify the exact
@@ -635,6 +636,63 @@ stays deferred again.**
   path must claim OWNER with the *returned* address and publish to the
   mailbox from its own handler, bypassing `MatchesDestOffset`. Decide
   the exact shape in M2-B, not ad hoc in the tool.
+
+## M2-B output — inbound address space + 64-bit CAS (2026-08-10)
+
+**Sibling port, not a seam extension:**
+`Async/Interfaces/IInboundAddressSpacePort.hpp` —
+`RegisterInboundAddressSpace(size, handler) → {handle, kernel-chosen
+FWAddress}` / `UnregisterInboundAddressSpace(handle)`. Not added to
+`IFireWireBusOps` because the OHCI stack's inbound path
+(`Service/LocalRequestWiring`, fixed dext-chosen addresses over the AR
+pipeline) has no use for a dynamic primitive — putting it on the shared
+seam would grow every impl and mock for one consumer. `FireWireLibBusImpl`
+implements it additionally; the tool takes it as a separate dependency
+(M1 precedent: compose directly). Failure signal = invalid returned
+handle (no `std::expected` — none of the proven legacy set uses it yet;
+matches the backend's existing bool/handle conventions).
+
+**Implementation facts** (details + citations in `README.md`'s "Inbound
+address space" section): local-session `CreatePseudoAddressSpace(size,
+refCon, queue=1024, backing=nullptr, kFWAddressSpaceNoReadAccess, base
+iid)`; `SetWriteHandler` + the address space's **own**
+`TurnOnNotification` (per-interface gating, the M1 lesson generalized);
+`GetFWAddress` reads back the kernel-chosen base;
+`ClientCommandIsComplete` unconditionally after every notification (queue
+wedges otherwise). **Wire-ack caveat:** the kernel pre-acks in-bounds
+writes `kFWResponseComplete` before the handler runs
+(`IOFWUserPseudoAddressSpace.cpp:606`), so the handler returns `void` and
+cannot send Linux's `RCODE_TYPE_ERROR` for junk writes — an accepted,
+stack-imposed deviation.
+
+**Mailbox wiring shape (decided here, not ad hoc in the tool):**
+`DICENotificationMailbox::PublishInboundNotification(data, length)` —
+quadlet-only (mirrors `dice_notification`, `dice-transaction.c:140-147`),
+returns false without latching on anything else. The tool's composition:
+`RegisterInboundAddressSpace(4, handler)` where the handler calls
+`PublishInboundNotification(w.data.data(), w.data.size())` and logs on
+false; consumers keep observing via `SetObserver` exactly as on the dext.
+`MatchesDestOffset()` is bypassed by design — the address is
+kernel-chosen, and the OWNER claim must use the *returned* address:
+`CAS64(GLOBAL_OWNER: OWNER_NO_OWNER → ((0xFFC0|localNode6) << 48) |
+base48)` per Linux `register_notification_address()`
+(`dice-transaction.c:162-213`, incl. the already-registered idempotence
+checks and EAGAIN retry).
+
+**64-bit CAS implemented** (the OWNER claim rides
+`ProtocolRegisterIO::CompareSwap64BE` → 16-byte operand →
+`IFireWireBusOps::Lock`): `Lock()` now dispatches on operand size — 16
+bytes → `SetValues64` before `Submit` + `Locked64` in the thunk; 8 bytes →
+the existing 32-bit path. Previously a 16-byte operand silently became a
+wrong 32-bit CAS from its first two quadlets. Header-verified only
+(`IOFireWireLib.h:3268-3302`, base `_v2` interface); runtime proof owed —
+**the OWNER claim is the M2-E round-one check** (the `_v3` lesson).
+
+**Deferred:** unregister-while-hot hardening (README "Deferred" — call
+Unregister on the run-loop thread after the OWNER release write; the
+protocol needs that order anyway). No sources.mk change (all additions
+header-only or in already-listed files); `project.yml` globs `ASFWDriver/`
+so the new header rides along.
 
 ## Ground Rules for Sonnet sessions
 
