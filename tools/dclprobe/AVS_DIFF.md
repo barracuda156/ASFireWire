@@ -239,3 +239,55 @@ handler, first direct visibility) and `--no-open` (S6). Next run: 5)
 `--remote-port`, 6) `--no-open`, 7) all five ladder flags together (the
 literal-replica convergence). If that is dead too, the rig/OS is implicated →
 IsocHammer on the G5, or the same convergence run on 10.6/PPC.
+
+## Run results — 2026-08-10, round two: S5/S6/convergence DEAD on BOTH targets
+
+`--remote-port`, `--no-open`, and the five-flag literal replica are all dead
+on 10.15/x86_64 AND 10.6/PPC — same signature (zero stamps/callbacks/overrun
+fires/force stops, generation stable, sweep 3/3 accepted with flags in). The
+S5 datum is precise: all five remote-port handlers fired exactly once in the
+right order (GetSupported → AllocatePort → Start → Stop → Release) and the
+kernel allocated **channel 0** — the userlib channel machinery is proven
+end-to-end. The session-less path also works (every call succeeds without
+Open()). **The entire ladder S1–S6 is exonerated: a byte-faithful replica of
+the known-good client does not transmit on either machine, while every
+observable software layer behaves correctly.**
+
+Client-side static analysis is exhausted. Kernel-side, the open half is
+gateless: `IOFWUserLocalIsochPort::start()` → `super::start()` →
+`fProgram->start()` straight into closed AppleFWOHCI
+(IOFWUserIsochPort.cpp:877-891, IOFWLocalIsochPort.cpp:84-93). The
+thread-structure difference (AVS builds everything on a dedicated
+`CFRunLoopRun()` thread, `FireWireUniversalIsoch.cpp:299-347`) cannot gate a
+synchronous start call and timestamps are direct kernel writes to shared
+memory — no run loop involved.
+
+### Next: Apple-binary oracle protocol (G5, prebuilt PPC/i386 apps)
+
+`references/FireWireSDK26/Applications/` ships the decisive instruments, and
+**IsocHammer is built on the very same AVCVideoServices UniversalTransmitter
+NuDCL path this ladder replicated** (its Readme says so), with a
+"Callbacks per second" indicator that directly shows whether its DCL program
+executes. IsocViewer is a universal isoch receiver scanning all 64 channels —
+a wire-truth oracle independent of dclprobe's own liveness signals. Both are
+self-contained bundles (AVCVideoServices.framework embedded). Protocol:
+
+1. **IsocHammer alone** on the G5, start one stream. Callbacks/sec moving =
+   Apple's own client transmits on this rig → a real difference from dclprobe
+   still exists and is findable against a live local oracle. Flat zero =
+   Apple's own client is ALSO dead → the OS/rig story is confirmed on Apple's
+   own code.
+2. **IsocHammer + IsocViewer together** (same machine): does the viewer see
+   the hammer's channels? This validates the viewer AND answers whether a
+   node receives its own transmitted isoch (self-listen) on this OHCI.
+3. **IsocViewer + dclprobe** (`--remote-port` prints the channel; it is 0):
+   if the viewer sees channel 0 traffic while dclprobe's own signals are
+   dark, the ring RUNS and the park was an observation artifact all along.
+4. If self-listen turned out impossible in (2): cable the mini to the G5,
+   transmit from 10.15 dclprobe, watch on the G5 viewer — cross-node wire
+   truth for the 10.15 side too.
+
+FireBug 2.3 rides along as a bus monitor if the above needs a second angle.
+Fallback beyond that: build `UniversalTransmitTest` from the SDK sources on
+target with the MacPorts toolchain and bisect Apple's source toward dclprobe
+(the reverse bisect — only meaningful if IsocHammer transmits).
