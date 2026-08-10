@@ -360,3 +360,29 @@ Next instruments:
    deeper/common is implicated. dclprobe/avs_utt build there with
    `CXXSTD=gnu++98` and the system toolchain (dclprobe deliberately avoids
    C++11-only constructs; report compile errors as a normal D-loop round).
+
+### Oracle result (2026-08-11, G5, OFFICIAL 10.5.8): IsocHammer WORKS
+
+Callbacks flow in IsocHammer on genuine Leopard 10.5.8 on the same G5
+hardware. Precisely scoped: this proves the hardware + era-correct official
+OS run Apple's NuDCL transmit path; it says nothing yet about dclprobe, and
+it does not yet separate "hacked 10.6 breaks DMA" from "hacked 10.6 breaks
+only completion/monitoring delivery" (the user's standing caution). What it
+creates is a proven-working environment with a validatable receiver.
+
+Next experiments, in value order (10.5.8 booted):
+1. IsocViewer + IsocHammer on 10.5.8 (no compiler needed) — validates the
+   viewer and answers same-node self-listen on this OHCI.
+2. dclprobe ON 10.5.8 — the most important dclprobe run of the whole
+   investigation: our program in a proven environment. Toolchain note: the
+   earlier `CXXSTD=gnu++98` suggestion was wrong — dclprobe uses <cstdint>
+   and std::snprintf, which are C++11-isms; prefer MacPorts gcc if present
+   (same invocation as the hacked build); if only Xcode 3.x system gcc
+   exists, a small C++98/tr1 compat patch to dclprobe is needed first.
+3. Cable mini -> G5: mini `dclprobe --remote-port` transmitting, validated
+   IsocViewer on 10.5.8 receiving — wire truth for the genuine-10.15 side
+   (complements avs_utt).
+4. Back on hacked 10.6 later: hammer + the now-validated viewer. Viewer
+   seeing traffic there proves TX DMA runs and only completions die
+   (asymmetric: a silent viewer on 10.6 stays ambiguous, since a global
+   completion break would blind RX too).
