@@ -11,7 +11,13 @@
 #ifndef ASFW_DCLPROBE_WIRE_MATH_HPP
 #define ASFW_DCLPROBE_WIRE_MATH_HPP
 
+// C++98 fallback: the official-10.5.8 system toolchain (Xcode 3.x gcc) has no
+// <cstdint>; <stdint.h> provides the same types there.
+#if defined(__cplusplus) && __cplusplus >= 201103L
 #include <cstdint>
+#else
+#include <stdint.h>
+#endif
 
 namespace dclprobe {
 

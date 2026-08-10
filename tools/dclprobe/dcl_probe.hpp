@@ -22,7 +22,13 @@
 #include "wire_math.hpp"
 
 #include <cstddef>
+// C++98 fallback: the official-10.5.8 system toolchain (Xcode 3.x gcc) has no
+// <cstdint>; <stdint.h> provides the same types there.
+#if defined(__cplusplus) && __cplusplus >= 201103L
 #include <cstdint>
+#else
+#include <stdint.h>
+#endif
 #include <string>
 
 // UInt32, not uint32_t, for every word IOFireWireLib writes into our buffer.

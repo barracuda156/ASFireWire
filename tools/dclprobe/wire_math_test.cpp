@@ -50,14 +50,14 @@ void CheckAverageRate(uint32_t rate, uint32_t expectedPeriod) {
     const Cadence cadence = ComputeCadence(config);
 
     char label[128];
-    std::snprintf(label, sizeof(label), "%lu Hz: cadence is expressible",
+    snprintf(label, sizeof(label), "%lu Hz: cadence is expressible",
                   static_cast<unsigned long>(rate));
     Check(cadence.valid, label);
     if (!cadence.valid) {
         return;
     }
 
-    std::snprintf(label, sizeof(label), "%lu Hz: period packets",
+    snprintf(label, sizeof(label), "%lu Hz: period packets",
                   static_cast<unsigned long>(rate));
     CheckEq(cadence.periodPackets, expectedPeriod, label);
 
@@ -69,12 +69,12 @@ void CheckAverageRate(uint32_t rate, uint32_t expectedPeriod) {
     }
     const uint32_t frames = dataPackets * EffectiveFramesPerDataPacket(config);
 
-    std::snprintf(label, sizeof(label), "%lu Hz: data packets per period",
+    snprintf(label, sizeof(label), "%lu Hz: data packets per period",
                   static_cast<unsigned long>(rate));
     CheckEq(dataPackets, cadence.dataPacketsPerPeriod, label);
 
     // frames / periodPackets == rate / 8000, cross-multiplied to stay integral.
-    std::snprintf(label, sizeof(label), "%lu Hz: exact average frame rate",
+    snprintf(label, sizeof(label), "%lu Hz: exact average frame rate",
                   static_cast<unsigned long>(rate));
     Check(static_cast<uint64_t>(frames) * kCyclesPerSecond ==
               static_cast<uint64_t>(rate) * cadence.periodPackets,

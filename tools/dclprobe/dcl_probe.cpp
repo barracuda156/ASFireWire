@@ -271,22 +271,33 @@ bool DclProbe::OpenBus(std::string& error, bool skipOpen) {
         &impl_->plugin, &score);
     if (kr != KERN_SUCCESS || impl_->plugin == 0) {
         char buf[128];
-        std::snprintf(buf, sizeof(buf),
+        snprintf(buf, sizeof(buf),
                       "IOCreatePlugInInterfaceForService failed (0x%08x)", kr);
         error = buf;
         return false;
     }
 
-    // v6 is the earliest interface exposing CreateNuDCLPool and is present on
-    // both targets. Asking for the lowest sufficient version keeps this source
-    // compiling against the 10.6 SDK, which predates v8/v9.
-    const HRESULT hr =
-        (*impl_->plugin)
-            ->QueryInterface(impl_->plugin,
-                             CFUUIDGetUUIDBytes(kIOFireWireDeviceInterfaceID_v6),
-                             reinterpret_cast<LPVOID*>(&impl_->device));
+    // v6 is the earliest interface UUID exposing CreateNuDCLPool in modern
+    // SDK headers. The userlib hands back the SAME interface object for every
+    // UUID it accepts (IOFireWireLibDevice.cpp:174), so on an SDK/userlib old
+    // enough to predate the v6 constant (official 10.5.8) the ancient nub
+    // UUID -- the one Apple's own AVS clients use -- binds the identical
+    // vtable. Try v6 when the header has it, fall back to the nub UUID.
+    HRESULT hr = E_NOINTERFACE;
+#ifdef kIOFireWireDeviceInterfaceID_v6
+    hr = (*impl_->plugin)
+             ->QueryInterface(impl_->plugin,
+                              CFUUIDGetUUIDBytes(kIOFireWireDeviceInterfaceID_v6),
+                              reinterpret_cast<LPVOID*>(&impl_->device));
+#endif
     if (hr != S_OK || impl_->device == 0) {
-        error = "QueryInterface(kIOFireWireDeviceInterfaceID_v6) failed";
+        hr = (*impl_->plugin)
+                 ->QueryInterface(impl_->plugin,
+                                  CFUUIDGetUUIDBytes(kIOFireWireNubInterfaceID),
+                                  reinterpret_cast<LPVOID*>(&impl_->device));
+    }
+    if (hr != S_OK || impl_->device == 0) {
+        error = "QueryInterface failed for both the v6 device and nub UUIDs";
         return false;
     }
 
@@ -298,7 +309,7 @@ bool DclProbe::OpenBus(std::string& error, bool skipOpen) {
         const IOReturn ret = (*impl_->device)->Open(impl_->device);
         if (ret != kIOReturnSuccess) {
             char buf[128];
-            std::snprintf(buf, sizeof(buf), "device Open() failed (0x%08x)", ret);
+            snprintf(buf, sizeof(buf), "device Open() failed (0x%08x)", ret);
             error = buf;
             return false;
         }
@@ -323,7 +334,7 @@ bool DclProbe::OpenBus(std::string& error, bool skipOpen) {
     (*impl_->device)->AddIsochCallbackDispatcherToRunLoop(impl_->device, CFRunLoopGetCurrent());
 
     char summary[256];
-    std::snprintf(summary, sizeof(summary),
+    snprintf(summary, sizeof(summary),
                   "generation=%lu localNodeID=0x%04x cycleTime=0x%08lx",
                   static_cast<unsigned long>(generation),
                   static_cast<unsigned>(nodeID),
@@ -385,7 +396,7 @@ bool DclProbe::BuildRing(const IsochConfig& config, std::string& error) {
     }
     if ((ring % cadence_.periodPackets) != 0) {
         char buf[192];
-        std::snprintf(buf, sizeof(buf),
+        snprintf(buf, sizeof(buf),
                       "ring size %lu is not a multiple of the cadence period %lu; "
                       "a baked ring would drift",
                       static_cast<unsigned long>(ring),
@@ -396,7 +407,7 @@ bool DclProbe::BuildRing(const IsochConfig& config, std::string& error) {
     if (config.avsShape) {
         if ((ring % impl_->segmentCycles) != 0) {
             char buf[192];
-            std::snprintf(buf, sizeof(buf),
+            snprintf(buf, sizeof(buf),
                           "ring size %lu is not a whole number of %lu-cycle "
                           "segments (--group); the AVS virtual ring needs equal "
                           "segments",
@@ -745,7 +756,7 @@ bool DclProbe::StartTransmit(std::string& error) {
                                 reinterpret_cast<IOFireWireLibIsochPortRef>(impl_->remote));
         if (ret != kIOReturnSuccess) {
             char buf[128];
-            std::snprintf(buf, sizeof(buf), "AddListener failed (0x%08x)", ret);
+            snprintf(buf, sizeof(buf), "AddListener failed (0x%08x)", ret);
             error = buf;
             return false;
         }
@@ -758,7 +769,7 @@ bool DclProbe::StartTransmit(std::string& error) {
                           reinterpret_cast<IOFireWireLibIsochPortRef>(impl_->port));
     if (ret != kIOReturnSuccess) {
         char buf[128];
-        std::snprintf(buf, sizeof(buf), "SetTalker failed (0x%08x)", ret);
+        snprintf(buf, sizeof(buf), "SetTalker failed (0x%08x)", ret);
         error = buf;
         return false;
     }
@@ -774,7 +785,7 @@ bool DclProbe::StartTransmit(std::string& error) {
     ret = (*impl_->channel)->AllocateChannel(impl_->channel);
     if (ret != kIOReturnSuccess) {
         char buf[176];
-        std::snprintf(buf, sizeof(buf),
+        snprintf(buf, sizeof(buf),
                       "AllocateChannel failed (0x%08x) -- no IRM on the bus, or "
                       "no free isoch channel",
                       ret);
@@ -786,7 +797,7 @@ bool DclProbe::StartTransmit(std::string& error) {
     ret = (*impl_->channel)->Start(impl_->channel);
     if (ret != kIOReturnSuccess) {
         char buf[128];
-        std::snprintf(buf, sizeof(buf), "channel Start failed (0x%08x)", ret);
+        snprintf(buf, sizeof(buf), "channel Start failed (0x%08x)", ret);
         error = buf;
         return false;
     }
@@ -1104,7 +1115,7 @@ bool DclProbe::MeasureNotifyCost(uint32_t iterations, double& outMeanNs,
             (*impl_->port)->Notify(impl_->port, kFWNuDCLModifyNotification, list, 1);
         if (ret != kIOReturnSuccess) {
             char buf[128];
-            std::snprintf(buf, sizeof(buf), "Notify failed (0x%08x)", ret);
+            snprintf(buf, sizeof(buf), "Notify failed (0x%08x)", ret);
             error = buf;
             return false;
         }
