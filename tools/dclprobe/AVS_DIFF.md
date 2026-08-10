@@ -436,3 +436,45 @@ do), or the state lives elsewhere. The experiments below discriminate.
    (fresh → hammer; fresh → dclprobe) and genuine 10.15 (fresh → dclprobe /
    avs_utt) — their entire result matrices need re-running under state
    control.
+
+### REVERSAL (2026-08-11, 10.5.8, fresh-state discipline): DCLPROBE IS THE WEDGER
+
+Controlled sequence: fresh (Weiss power-toggle) -> dclprobe --remote-port ->
+DEAD even fresh. Fresh again -> IsocHammer -> works; stop/start hammer ->
+STILL works (hammer runs are repeatable and clean). Then dclprobe once ->
+dead -> and from that point every subsequent hammer run parks (0 callbacks)
+until the next Weiss power-toggle. **dclprobe both fails intrinsically and
+poisons the stack for every later isoch client.** The earlier
+"hammer works once then parks" reading is superseded: the interleaved/prior
+dclprobe runs were the latch source, not hammer teardown.
+
+Matrix reinterpretation: the hacked-10.6 "hammer parks too" datum is now
+suspect in the OTHER direction -- the full dclprobe ladder had run on that
+boot before the hammer ever launched, so the hammer likely ran on a
+dclprobe-wedged bus. The hacked build may be innocent. All 10.15 results
+carry the same contamination (every dclprobe run wedges the next). dclprobe
+has plausibly NEVER ONCE run against a clean bus anywhere until today.
+
+Prime suspects, revived with a working oracle: the 10.5.8 runs used only
+--remote-port -- DEFAULT shape otherwise: immediate start (0/0/0) and the
+compile-time-closed ring exported to the DCL compiler. The full-replica
+combo has never run on 10.5.8. A pre-closed ring is an infinite-loop DCL
+program with no terminating tail; a teardown of a never-terminating context
+wedging the isoch scheduler for the whole controller is exactly the
+poison-until-reset shape observed (hypothesis, to be bisected).
+
+### Bisect protocol (10.5.8; EVERY rung starts with a Weiss power-toggle +
+### ~5 s wait; IsocHammer runs AFTER each rung as the wedge detector;
+### IsocViewer stays closed)
+
+A. Full replica: `./dclprobe --start-on-second --avs-shape --dcl-flags
+   --remote-port --no-open --seconds 15`, then hammer.
+   Transmits + hammer clean -> culprit is one of the removed defaults ->
+   rounds B-E. Parks -> build avs_utt on 10.5.8 (same tarball, era
+   toolchain) and diff mechanically against a source-built working client.
+B. Drop --start-on-second (immediate start, AVS shape otherwise) -> hammer.
+C. Drop --avs-shape (closed ring back) -> hammer.
+D. Drop --dcl-flags -> hammer.
+E. Drop --no-open -> hammer.
+Each rung yields two bits: (transmits?, wedges-hammer?). The wedge bit may
+identify the poisoner even where the transmit bit is ambiguous.
