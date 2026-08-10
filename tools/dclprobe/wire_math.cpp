@@ -34,7 +34,10 @@ IsochConfig::IsochConfig()
       callbackEveryDcl(false),
       selfUpdateList(false),
       noUserHeader(false),
-      minimalProgram(false) {}
+      minimalProgram(false),
+      startOnSecond(false),
+      avsShape(false),
+      dclFlags(false) {}
 
 uint32_t DefaultFramesPerDataPacket(uint32_t sampleRateHz) {
     // amdtp_syt_intervals[], Linux amdtp-stream.c:138-147.
@@ -168,22 +171,33 @@ uint32_t EncodeHeaderWord(uint32_t value, bool bigEndian) {
 }
 
 void BuildHeaderMask(const IsochConfig& config, uint32_t outMask[2]) {
-    uint32_t mask0 = kHdrTagMask | kHdrTcodeMask | kHdrSyMask;
+    // SY + TAG only, matching the known-good client
+    // (UniversalTransmitter.cpp:811-813: mask = 0x0000C00F / 0x00000000, "All
+    // bits in this header quad are auto-set!"). The engine owns tcode, channel,
+    // speed and data_length. Claiming tcode + data_length as well (the previous
+    // default) is now the ownFullHeader deviation only.
+    uint32_t mask0 = kHdrTagMask | kHdrSyMask;
+    uint32_t mask1 = 0;
     if (config.ownFullHeader) {
-        mask0 |= kHdrSpdMask | kHdrChannelMask;
+        mask0 |= kHdrSpdMask | kHdrChannelMask | kHdrTcodeMask;
+        mask1 = 0xFFFF0000u; // data_length
     }
     outMask[0] = mask0;
-    outMask[1] = 0xFFFF0000u; // data_length
+    outMask[1] = mask1;
 }
 
 void BuildHeaderWords(const IsochConfig& config, uint32_t payloadBytes,
                       uint32_t outWords[2]) {
-    uint32_t word0 = (kTagCipStandard << 14) | (kTcodeIsochData << 4);
+    // AVS writes header[0] = (tag << 14) | sy and never touches header[1]
+    // (UniversalTransmitter.cpp:811). sy is 0 here.
+    uint32_t word0 = kTagCipStandard << 14;
+    uint32_t word1 = 0;
     if (config.ownFullHeader) {
-        word0 |= (kSpdS400 << 16);
+        word0 |= (kSpdS400 << 16) | (kTcodeIsochData << 4);
+        word1 = (payloadBytes & 0xFFFFu) << 16;
     }
     outWords[0] = word0;
-    outWords[1] = (payloadBytes & 0xFFFFu) << 16;
+    outWords[1] = word1;
 }
 
 } // namespace dclprobe

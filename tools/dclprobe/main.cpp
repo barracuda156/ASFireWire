@@ -38,6 +38,8 @@ struct Options {
 /// pre-sized: the tick allocates nothing and takes no locks.
 struct ProbeState {
     DclProbe* probe;
+    bool rtRefills; ///< false in AVS-shape mode: the segment callback owns
+                    ///< refill there, and the tick must not race it.
     std::vector<uint32_t> lastStamp;
     std::vector<unsigned char> seen;
 
@@ -54,6 +56,7 @@ struct ProbeState {
 
     ProbeState()
         : probe(0),
+          rtRefills(true),
           // newPerTick is sampled per tick (~1.3 kHz); the lap deltas are
           // sampled per packet (8 kHz), so they need proportionally more room.
           newPerTick(200000),
@@ -98,7 +101,9 @@ bool ProbeTick(void* context, uint64_t /*nowAbs*/, uint64_t /*deadlineAbs*/) {
         ++newThisTick;
 
         // Refill the slot the hardware has just finished with.
-        probe->FillSlotPayload(i, st->sequence++);
+        if (st->rtRefills) {
+            probe->FillSlotPayload(i, st->sequence++);
+        }
     }
 
     st->totalNewPackets += newThisTick;
@@ -125,8 +130,9 @@ void PrintUsage(const char* argv0) {
         "                     cadence period (default: derived, >= 64)\n"
         "  --group N          service/callback granularity (default 6)\n"
         "  --period-us N      RT thread period (default: group * 125)\n"
-        "  --own-header       supply speed and channel in the user header\n"
-        "                     instead of letting the system fill them\n"
+        "  --own-header       claim speed, channel, tcode and data_length in\n"
+        "                     the user header instead of leaving them to the\n"
+        "                     DCL engine (the default claims SY+TAG only)\n"
         "  --be-headers       write user headers big-endian (PPC question)\n"
         "  --no-callbacks     detach NuDCL callbacks (they are on by default\n"
         "                     and are the liveness signal independent of the\n"
@@ -149,6 +155,23 @@ void PrintUsage(const char* argv0) {
         "                     starting, so the open-triggered reset is past\n"
         "                     (default 2)\n"
         "  --sched-only       measure RT scheduling only; touch no FireWire\n"
+        "\n"
+        "AVS experiment ladder (tools/dclprobe/AVS_DIFF.md; independently\n"
+        "toggleable, freely composable; run in order, stop at first success):\n"
+        "  --start-on-second  S1: arm the talker on the next 1-second boundary\n"
+        "                     (kFWDCLCycleEvent / 0 / 0x01FFF000) instead of\n"
+        "                     starting immediately -- the known-good client\n"
+        "                     never starts immediately\n"
+        "  --avs-shape        S2: replicate the known-good program topology --\n"
+        "                     open unbranched chain at port creation, overrun\n"
+        "                     tail DCL, branches set + full-program notify\n"
+        "                     sweep before start, per-segment refill/re-aim at\n"
+        "                     runtime (segment = --group cycles). Steady state\n"
+        "                     is no longer Notify-free in this mode.\n"
+        "  --dcl-flags        S3: kNuDCLDynamic | kNuDCLUpdateBeforeCallback\n"
+        "                     on every DCL, as the known-good client sets\n"
+        "  (S4, always on: the default user-header mask is now SY+TAG only,\n"
+        "   matching the known-good client; --own-header claims the rest)\n"
         "  --help\n",
         argv0);
 }
@@ -211,6 +234,12 @@ bool ParseArgs(int argc, char** argv, Options& opts, bool& wantHelp) {
             opts.isoch.callbackEveryDcl = true;
         } else if (arg == "--dump") {
             opts.isoch.dumpProgram = true;
+        } else if (arg == "--start-on-second") {
+            opts.isoch.startOnSecond = true;
+        } else if (arg == "--avs-shape") {
+            opts.isoch.avsShape = true;
+        } else if (arg == "--dcl-flags") {
+            opts.isoch.dclFlags = true;
         } else if (arg == "--settle" && hasNext) {
             if (!ParseUInt(argv[++i], opts.settleSeconds)) return false;
         } else {
@@ -365,7 +394,30 @@ int main(int argc, char** argv) {
     std::printf("  ring: %lu DCLs = %.2f ms of runway  (branch: %s)\n",
                 static_cast<unsigned long>(probe.RingPackets()),
                 static_cast<double>(probe.RingPackets()) * 0.125,
-                opts.isoch.branchEveryDcl ? "every DCL" : "last -> first only");
+                opts.isoch.avsShape
+                    ? "AVS virtual ring"
+                    : (opts.isoch.branchEveryDcl ? "every DCL"
+                                                 : "last -> first only"));
+    std::printf("  start condition: %s\n",
+                opts.isoch.startOnSecond
+                    ? "cycle match, next 1-second boundary "
+                      "(kFWDCLCycleEvent / 0 / 0x01FFF000)  [S1]"
+                    : "immediate (0 / 0 / 0)");
+    if (opts.isoch.dclFlags) {
+        std::printf("  DCL flags: kNuDCLDynamic | kNuDCLUpdateBeforeCallback "
+                    "on every DCL  [S3]\n");
+    }
+    if (opts.isoch.avsShape) {
+        const uint32_t segs = probe.RingPackets() / opts.isoch.groupPackets;
+        std::printf("  AVS shape [S2]: %lu segments x %lu cycles, open tail + "
+                    "overrun DCL,\n"
+                    "  pre-start notify sweep, per-segment runtime re-aim. "
+                    "Timestamps land on\n"
+                    "  segment-end DCLs only, and the steady state is NOT "
+                    "Notify-free.\n",
+                    static_cast<unsigned long>(segs),
+                    static_cast<unsigned long>(opts.isoch.groupPackets));
+    }
     if (opts.isoch.minimalProgram) {
         std::printf("  MINIMAL program: no user header, no timestamp/status, "
                     "callbacks only.\n"
@@ -379,6 +431,22 @@ int main(int argc, char** argv) {
     if (!probe.StartTransmit(error)) {
         std::fprintf(stderr, "StartTransmit failed: %s\n", error.c_str());
         return 1;
+    }
+    if (opts.isoch.avsShape) {
+        std::printf("  pre-start notify sweep: %lu batches, %lu failed",
+                    static_cast<unsigned long>(probe.SweepBatches()),
+                    static_cast<unsigned long>(probe.SweepFailures()));
+        if (probe.SweepFailures() != 0) {
+            std::printf(" (first error 0x%08lx)",
+                        static_cast<unsigned long>(probe.FirstSweepError()));
+        }
+        std::printf("\n");
+        if (probe.SweepFailures() != 0) {
+            std::printf("  (the known-good client also only logs sweep "
+                        "failures; whether the branches\n"
+                        "  still reached the kernel is part of what this run "
+                        "measures)\n");
+        }
     }
     std::printf("  transmitting.\n");
 
@@ -397,6 +465,7 @@ int main(int argc, char** argv) {
 
     ProbeState state;
     state.probe = &probe;
+    state.rtRefills = !opts.isoch.avsShape;
     state.lastStamp.assign(probe.RingPackets(), 0u);
     state.seen.assign(probe.RingPackets(), 0u);
 
@@ -426,16 +495,24 @@ int main(int argc, char** argv) {
 
     const uint64_t expectedPackets =
         static_cast<uint64_t>(opts.seconds) * 8000ULL;
+    // In AVS-shape mode only segment-end DCLs carry a timestamp pointer, so
+    // the observable stamp rate is 8000 / segmentCycles per second, not 8000.
+    const uint64_t expectedStamps =
+        opts.isoch.avsShape ? expectedPackets / opts.isoch.groupPackets
+                            : expectedPackets;
 
     std::printf("\n-- packets --\n");
-    std::printf("  observed:              %llu\n",
-                static_cast<unsigned long long>(state.totalNewPackets));
-    std::printf("  expected (8000/s):     %llu\n",
-                static_cast<unsigned long long>(expectedPackets));
-    if (expectedPackets != 0) {
+    std::printf("  observed:              %llu%s\n",
+                static_cast<unsigned long long>(state.totalNewPackets),
+                opts.isoch.avsShape ? "  (segment-end stamps only)" : "");
+    std::printf("  expected:              %llu%s\n",
+                static_cast<unsigned long long>(expectedStamps),
+                opts.isoch.avsShape ? "  (8000/s / segment cycles)"
+                                    : "  (8000/s)");
+    if (expectedStamps != 0) {
         std::printf("  ratio:                 %.4f\n",
                     static_cast<double>(state.totalNewPackets) /
-                        static_cast<double>(expectedPackets));
+                        static_cast<double>(expectedStamps));
     }
     std::printf("  max new per tick:      %lu (ring holds %lu)\n",
                 static_cast<unsigned long>(state.maxNewPerTick),
@@ -452,9 +529,17 @@ int main(int argc, char** argv) {
     ReportSeries("OHCI cycleCount lap", state.ohciCycleDelta, "cycles");
     ReportSeries("CYCLE_TIMER cycle lap", state.fullCycleDelta, "cycles");
     std::printf("  raw samples:");
-    for (uint32_t i = 0; i < 4 && i < probe.RingPackets(); ++i) {
-        std::printf(" [%lu]=0x%08lx", static_cast<unsigned long>(i),
-                    static_cast<unsigned long>(probe.TimestampAt(i)));
+    for (uint32_t i = 0; i < 4; ++i) {
+        // In AVS-shape mode only segment-end slots carry a timestamp pointer;
+        // sample those instead of the (always-zero) first slots.
+        const uint32_t slot = opts.isoch.avsShape
+                                  ? (i + 1) * opts.isoch.groupPackets - 1
+                                  : i;
+        if (slot >= probe.RingPackets()) {
+            break;
+        }
+        std::printf(" [%lu]=0x%08lx", static_cast<unsigned long>(slot),
+                    static_cast<unsigned long>(probe.TimestampAt(slot)));
     }
     std::printf("\n");
 
@@ -482,15 +567,39 @@ int main(int argc, char** argv) {
         std::printf("  last stop condition:   0x%08lx\n",
                     static_cast<unsigned long>(probe.LastStopCondition()));
     }
+    if (opts.isoch.avsShape) {
+        std::printf("  overrun DCL fired:     %lu%s\n",
+                    static_cast<unsigned long>(probe.OverrunCount()),
+                    probe.OverrunCount() != 0
+                        ? "  <-- program EXECUTED; refill/re-aim lost the race"
+                        : "");
+        std::printf("  runtime notify errors: %lu%s",
+                    static_cast<unsigned long>(probe.NotifyErrors()),
+                    probe.NotifyErrors() != 0 ? "  (last " : "\n");
+        if (probe.NotifyErrors() != 0) {
+            std::printf("0x%08lx)\n",
+                        static_cast<unsigned long>(probe.LastNotifyError()));
+        }
+    }
 
     std::printf("\n-- what to conclude --\n");
-    if (state.totalNewPackets == 0 && callbacks == 0) {
+    if (state.totalNewPackets == 0 && callbacks == 0 &&
+        probe.OverrunCount() != 0) {
+        std::printf("  Timestamps and callbacks dark, but the OVERRUN DCL "
+                    "fired: the program\n"
+                    "  EXECUTED and ran off its tail. The start path works; "
+                    "the segment\n"
+                    "  callback/notify machinery did not. Look at the runtime "
+                    "notify errors.\n");
+    } else if (state.totalNewPackets == 0 && callbacks == 0) {
         std::printf("  No timestamps and no callbacks.\n");
-        std::printf("  NOTE: these are not fully independent -- both are\n"
-                    "  kernel-side refreshes of a DCL. If no DCL carries an\n"
-                    "  update list, both can stay dark while the ring is in\n"
-                    "  fact transmitting. Re-run with --update-list\n"
-                    "  --callback-every --dump before concluding it is dead.\n");
+        if (!opts.isoch.avsShape) {
+            std::printf("  NOTE: these are not fully independent -- both are\n"
+                        "  kernel-side refreshes of a DCL. If no DCL carries an\n"
+                        "  update list, both can stay dark while the ring is in\n"
+                        "  fact transmitting. Re-run with --update-list\n"
+                        "  --callback-every --dump before concluding it is dead.\n");
+        }
         if (probe.ForceStopCount() != 0) {
             std::printf("  A force stop was delivered -- that is the cause.\n"
                         "  Retry with a larger --settle so the open-triggered\n"
@@ -512,6 +621,19 @@ int main(int argc, char** argv) {
                     "  a static NuDCL likely needs an update list or the\n"
                     "  dynamic flag before the kernel writes its timestamp.\n",
                     static_cast<unsigned long>(callbacks));
+    } else if (opts.isoch.avsShape) {
+        std::printf("  THE RING RAN under the AVS shape. This mode proves the\n"
+                    "  program executes, not the Notify-free steady state --\n"
+                    "  peel differences back toward the plain probe to find\n"
+                    "  the one that matters (see AVS_DIFF.md's ladder).\n");
+        std::printf("  * a stamp ratio near 1.0 means every segment-end fired\n"
+                    "    on cadence for the whole run.\n");
+        std::printf("  * overrun DCL fired %lu times; nonzero means the refill\n"
+                    "    engine lost the race at some point.\n",
+                    static_cast<unsigned long>(probe.OverrunCount()));
+        std::printf("  * whichever lap-delta row clusters tightly on %lu\n"
+                    "    identifies the timestamp encoding.\n",
+                    static_cast<unsigned long>(probe.RingPackets()));
     } else {
         std::printf("  * Notify() was never called on the hot path. A packet\n"
                     "    ratio near 1.0 means a cadence-baked ring transmits\n"

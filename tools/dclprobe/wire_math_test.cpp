@@ -155,24 +155,28 @@ int main() {
         const IsochConfig config = MakeConfig(48000, 2);
         uint32_t mask[2];
         BuildHeaderMask(config, mask);
-        // By default the system fills speed and channel; we supply tag, tcode,
-        // sy and the data length.
-        CheckEq(mask[0], 0x0000C0FFul, "default mask leaves spd+channel to system");
-        CheckEq(mask[1], 0xFFFF0000ul, "length mask");
+        // Default matches the known-good AVS client: SY + TAG only, everything
+        // else -- tcode, channel, speed, data_length -- left to the DCL engine
+        // (UniversalTransmitter.cpp:811-813).
+        CheckEq(mask[0], 0x0000C00Ful, "default mask is SY+TAG only (AVS)");
+        CheckEq(mask[1], 0x00000000ul, "default leaves data_length to engine");
 
         IsochConfig owned = config;
         owned.ownFullHeader = true;
         BuildHeaderMask(owned, mask);
-        CheckEq(mask[0], 0x0007FFFFul, "own-header mask claims spd+channel too");
+        CheckEq(mask[0], 0x0007FFFFul, "own-header mask claims spd+chan+tcode");
+        CheckEq(mask[1], 0xFFFF0000ul, "own-header mask claims data_length");
 
         uint32_t words[2];
         BuildHeaderWords(config, 72, words);
-        // tag=1 at [15:14], tcode=0xA at [7:4].
-        CheckEq(words[0], 0x000040A0ul, "header word 0 (tag+tcode)");
-        CheckEq(words[1], 0x00480000ul, "header word 1 (data_length=72)");
+        // tag=1 at [15:14]; sy=0; nothing else is ours to write.
+        CheckEq(words[0], 0x00004000ul, "header word 0 (tag only)");
+        CheckEq(words[1], 0x00000000ul, "header word 1 untouched by default");
 
         BuildHeaderWords(owned, 72, words);
-        CheckEq(words[0], 0x000240A0ul, "own-header word 0 adds S400 speed");
+        // tcode=0xA at [7:4], S400 speed at [18:16], data_length at [31:16].
+        CheckEq(words[0], 0x000240A0ul, "own-header word 0 adds speed+tcode");
+        CheckEq(words[1], 0x00480000ul, "own-header word 1 (data_length=72)");
     }
 
     std::printf("\nendian helpers:\n");

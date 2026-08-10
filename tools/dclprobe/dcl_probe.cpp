@@ -22,6 +22,16 @@ std::size_t RoundUp(std::size_t value, std::size_t alignment) {
     return ((value + alignment - 1) / alignment) * alignment;
 }
 
+// "The maximum number of DCLs that can be passed in a Notify call" -- Apple's
+// known-good NuDCL client, UniversalTransmitter.cpp:81. The kernel enforces 64
+// (IOFWUserIsochPort.cpp:1175); AVS stays at 30 and so does the replica.
+const uint32_t kMaxNuDCLsPerNotify = 30;
+
+// 13 one-bits covering the full cycleCount field [24:12]: start on any
+// 1-second boundary. AVSShared.h:101 (kFWAUniversalTransmitterNumStartupCycle-
+// MatchBits = 13) built exactly this way in UniversalTransmitter.cpp:129-137.
+const UInt32 kStartOnSecondMask = 0x01FFF000;
+
 } // namespace
 
 // ---------------------------------------------------------------------- Impl
@@ -39,8 +49,19 @@ struct DclProbe::Impl {
 
     UInt32* headers; // ringPackets * 2 quadlets
     UInt32* mask;    // 2 quadlets, shared by every DCL
+    unsigned char* overrunScratch; // 8-byte dummy range for the overrun DCL
     std::vector<NuDCLRef> dcls;
     std::vector<uint32_t> payloadBytes;
+
+    // AVS-shape (S2) state. currentSegment and fillSequence are touched only
+    // on the run-loop thread (segment callbacks are serialised there).
+    NuDCLRef overrunDcl;
+    uint32_t segmentCycles;
+    uint32_t currentSegment;
+    uint32_t fillSequence;
+    uint32_t sweepBatches;
+    uint32_t sweepFailures;
+    uint32_t firstSweepError;
 
     IsochConfig config;
     uint32_t framesPerPacket;
@@ -59,6 +80,14 @@ struct DclProbe::Impl {
           bufferBytes(0),
           headers(0),
           mask(0),
+          overrunScratch(0),
+          overrunDcl(0),
+          segmentCycles(0),
+          currentSegment(0),
+          fillSequence(0),
+          sweepBatches(0),
+          sweepFailures(0),
+          firstSweepError(0),
           framesPerPacket(0),
           deviceOpen(false),
           channelAllocated(false),
@@ -75,6 +104,21 @@ extern "C" void DclProbeCallbackThunk(void* refcon, NuDCLRef /*dcl*/) {
     DclProbe* self = static_cast<DclProbe*>(refcon);
     if (self != 0) {
         self->callbackCount_ = self->callbackCount_ + 1;
+        // In AVS-shape mode the callback is not just a liveness signal: it is
+        // the refill + virtual-ring re-aim engine. No-op in other modes.
+        self->HandleSegmentBoundary();
+    }
+}
+
+// Fires when the DMA engine runs off the program's tail into the overrun DCL.
+// In the parked-ring bisect even one of these is a decisive datum: the program
+// EXECUTED. (AVS reacts with a full stop/re-prepare/restart cycle,
+// UniversalTransmitter.cpp:904-948; the probe only counts it and lets the ring
+// die -- by that point the experiment has already answered.)
+extern "C" void DclProbeOverrunThunk(void* refcon, NuDCLRef /*dcl*/) {
+    DclProbe* self = static_cast<DclProbe*>(refcon);
+    if (self != 0) {
+        self->overrunCount_ = self->overrunCount_ + 1;
     }
 }
 
@@ -110,7 +154,10 @@ DclProbe::DclProbe()
       startGeneration_(0),
       callbackCount_(0),
       forceStopCount_(0),
-      lastStopCondition_(0) {
+      lastStopCondition_(0),
+      overrunCount_(0),
+      notifyErrors_(0),
+      lastNotifyError_(0) {
     cadence_.valid = false;
     cadence_.periodPackets = 0;
     cadence_.dataPacketsPerPeriod = 0;
@@ -222,13 +269,40 @@ bool DclProbe::BuildRing(const IsochConfig& config, std::string& error) {
         return false;
     }
 
+    if (config.avsShape) {
+        // The AVS shape is a specific whole: segment-end callbacks ARE the
+        // refill/re-aim engine and the only DCLs decorated. Sub-flags that
+        // contradict that would produce a shape nobody has ever validated --
+        // exactly the misleading-replica hazard the bisect must avoid.
+        if (config.minimalProgram || config.branchEveryDcl ||
+            config.callbackEveryDcl || !config.enableCallbacks) {
+            error = "--avs-shape conflicts with --minimal/--branch-all/"
+                    "--callback-every/--no-callbacks: the AVS replica dictates "
+                    "program topology and callback placement itself";
+            return false;
+        }
+        if (config.groupPackets == 0) {
+            error = "--avs-shape needs a nonzero --group (cycles per segment)";
+            return false;
+        }
+        impl_->segmentCycles = config.groupPackets;
+    }
+
     // A pre-baked ring is only seamless if its length is a whole number of
-    // cadence periods -- that is the entire point of baking the headers.
+    // cadence periods -- that is the entire point of baking the headers. In
+    // AVS-shape mode it must also split into whole segments.
     uint32_t ring = config.ringPackets;
     if (ring == 0) {
         ring = cadence_.periodPackets;
-        while (ring < 64) {
+        while (ring < 64 ||
+               (config.avsShape && (ring % impl_->segmentCycles) != 0)) {
             ring += cadence_.periodPackets;
+            if (ring > 64000) { // 8 s of cycles; way past any sane geometry
+                error = "could not derive a ring that is a whole number of "
+                        "both cadence periods and segments; pick --ring/--group "
+                        "explicitly";
+                return false;
+            }
         }
     }
     if ((ring % cadence_.periodPackets) != 0) {
@@ -240,6 +314,25 @@ bool DclProbe::BuildRing(const IsochConfig& config, std::string& error) {
                       static_cast<unsigned long>(cadence_.periodPackets));
         error = buf;
         return false;
+    }
+    if (config.avsShape) {
+        if ((ring % impl_->segmentCycles) != 0) {
+            char buf[192];
+            std::snprintf(buf, sizeof(buf),
+                          "ring size %lu is not a whole number of %lu-cycle "
+                          "segments (--group); the AVS virtual ring needs equal "
+                          "segments",
+                          static_cast<unsigned long>(ring),
+                          static_cast<unsigned long>(impl_->segmentCycles));
+            error = buf;
+            return false;
+        }
+        if (ring / impl_->segmentCycles < 2) {
+            error = "--avs-shape needs at least 2 segments (the re-aim scheme "
+                    "keeps one overrun tail per lap); increase --ring or "
+                    "decrease --group";
+            return false;
+        }
     }
     ringPackets_ = ring;
 
@@ -254,10 +347,15 @@ bool DclProbe::BuildRing(const IsochConfig& config, std::string& error) {
     const std::size_t maskBytes = RoundUp(2 * sizeof(UInt32), 16);
     const std::size_t stampBytes = RoundUp(ring * sizeof(UInt32), 16);
     const std::size_t statusBytes = RoundUp(ring * sizeof(UInt32), 16);
+    // Dummy 8-byte send range for the AVS-shape overrun DCL (AVS points its
+    // overrun DCL at 8 bytes of the client buffer, UniversalTransmitter.cpp:
+    // 372-373,419-422). Allocated unconditionally -- it is 16 bytes.
+    const std::size_t overrunBytes = RoundUp(8, 16);
     const std::size_t payloadTotal = RoundUp(ring * payloadStride_, 4096);
 
-    impl_->bufferBytes = RoundUp(
-        headerBytes + maskBytes + stampBytes + statusBytes + payloadTotal, 4096);
+    impl_->bufferBytes = RoundUp(headerBytes + maskBytes + stampBytes +
+                                     statusBytes + overrunBytes + payloadTotal,
+                                 4096);
 
     void* raw = 0;
     if (posix_memalign(&raw, 4096, impl_->bufferBytes) != 0 || raw == 0) {
@@ -276,6 +374,8 @@ bool DclProbe::BuildRing(const IsochConfig& config, std::string& error) {
     offset += stampBytes;
     statuses_ = reinterpret_cast<volatile UInt32*>(impl_->buffer + offset);
     offset += statusBytes;
+    impl_->overrunScratch = impl_->buffer + offset;
+    offset += overrunBytes;
     payloadBase_ = impl_->buffer + offset;
 
     uint32_t maskWords[2];
@@ -283,9 +383,13 @@ bool DclProbe::BuildRing(const IsochConfig& config, std::string& error) {
     impl_->mask[0] = EncodeHeaderWord(maskWords[0], config.bigEndianHeaders);
     impl_->mask[1] = EncodeHeaderWord(maskWords[1], config.bigEndianHeaders);
 
+    // The capacity lands in CFArrayCreateMutable, where a nonzero value is a
+    // HARD limit (exceeding it is undefined behaviour per CF). AVS passes 0 =
+    // unlimited (CreateNuDCLPool(nub, 0, ...)); AVS-shape mode allocates
+    // ring + 1 DCLs (the overrun tail), so it must do the same.
     impl_->pool =
         (*impl_->device)
-            ->CreateNuDCLPool(impl_->device, ring,
+            ->CreateNuDCLPool(impl_->device, config.avsShape ? 0 : ring,
                               CFUUIDGetUUIDBytes(kIOFireWireNuDCLPoolInterfaceID));
     if (impl_->pool == 0) {
         error = "CreateNuDCLPool failed";
@@ -317,39 +421,89 @@ bool DclProbe::BuildRing(const IsochConfig& config, std::string& error) {
         impl_->headers[i * 2 + 0] = EncodeHeaderWord(words[0], config.bigEndianHeaders);
         impl_->headers[i * 2 + 1] = EncodeHeaderWord(words[1], config.bigEndianHeaders);
 
+        // S3 (--dcl-flags): AVS sets these two flags on every DCL it ever
+        // allocates, packet and overrun alike (UniversalTransmitter.cpp:387,
+        // :433). Orthogonal to the shape so the bisect can attribute.
+        if (config.dclFlags) {
+            (*impl_->pool)->SetDCLFlags(dcl, kNuDCLDynamic | kNuDCLUpdateBeforeCallback);
+        }
+
         // The user header is the one non-obvious thing this program does that
         // a textbook one would not. Being able to drop it bisects "the header
         // mechanism is wrong" from "the program never runs at all".
         if (!config.noUserHeader && !config.minimalProgram) {
             (*impl_->pool)->SetDCLUserHeaderPtr(dcl, &impl_->headers[i * 2], impl_->mask);
         }
-        if (!config.minimalProgram) {
-            (*impl_->pool)->SetDCLTimeStampPtr(dcl, const_cast<UInt32*>(&timestamps_[i]));
-            (*impl_->pool)->SetDCLStatusPtr(dcl, const_cast<UInt32*>(&statuses_[i]));
-        }
 
-        const bool wantCallback =
-            config.enableCallbacks &&
-            (config.callbackEveryDcl ||
-             (config.groupPackets != 0 && ((i + 1) % config.groupPackets) == 0));
-        if (wantCallback) {
+        if (config.avsShape) {
+            // Replicate the known-good decoration exactly: refcon on every
+            // DCL; timestamp, update list {itself} and the callback ONLY on
+            // segment-end DCLs; no status pointer anywhere (AVS TX never calls
+            // SetDCLStatusPtr). UniversalTransmitter.cpp:390-410.
             (*impl_->pool)->SetDCLRefcon(dcl, this);
-            (*impl_->pool)->SetDCLCallback(dcl, &DclProbeCallbackThunk);
-        }
+            const bool segmentEnd = ((i + 1) % impl_->segmentCycles) == 0;
+            if (segmentEnd) {
+                (*impl_->pool)->SetDCLTimeStampPtr(
+                    dcl, const_cast<UInt32*>(&timestamps_[i]));
+                CFMutableSetRef set = CFSetCreateMutable(kCFAllocatorDefault, 1, 0);
+                if (set != 0) {
+                    CFSetAddValue(set, dcl);
+                    // Consumes the reference (IOFireWireLibIsoch.h:954).
+                    (*impl_->pool)->SetDCLUpdateList(dcl, set);
+                }
+                (*impl_->pool)->SetDCLCallback(dcl, &DclProbeCallbackThunk);
+            }
+        } else {
+            if (!config.minimalProgram) {
+                (*impl_->pool)->SetDCLTimeStampPtr(dcl, const_cast<UInt32*>(&timestamps_[i]));
+                (*impl_->pool)->SetDCLStatusPtr(dcl, const_cast<UInt32*>(&statuses_[i]));
+            }
 
-        // An update list tells the kernel which DCLs to refresh when this one
-        // runs. No DCL here has ever had one, and both of the probe's liveness
-        // signals (timestamp writes and callbacks) are kernel-side refreshes --
-        // so they could both be dark for the same reason while the ring is
-        // transmitting perfectly well. {itself} is the minimal "refresh me".
-        if (config.selfUpdateList && !config.minimalProgram) {
-            CFMutableSetRef set = CFSetCreateMutable(kCFAllocatorDefault, 1, 0);
-            if (set != 0) {
-                CFSetAddValue(set, dcl);
-                // Consumes the reference (IOFireWireLibIsoch.h:954).
-                (*impl_->pool)->SetDCLUpdateList(dcl, set);
+            const bool wantCallback =
+                config.enableCallbacks &&
+                (config.callbackEveryDcl ||
+                 (config.groupPackets != 0 && ((i + 1) % config.groupPackets) == 0));
+            if (wantCallback) {
+                (*impl_->pool)->SetDCLRefcon(dcl, this);
+                (*impl_->pool)->SetDCLCallback(dcl, &DclProbeCallbackThunk);
+            }
+
+            // An update list tells the kernel which DCLs to refresh when this one
+            // runs. No DCL here has ever had one, and both of the probe's liveness
+            // signals (timestamp writes and callbacks) are kernel-side refreshes --
+            // so they could both be dark for the same reason while the ring is
+            // transmitting perfectly well. {itself} is the minimal "refresh me".
+            if (config.selfUpdateList && !config.minimalProgram) {
+                CFMutableSetRef set = CFSetCreateMutable(kCFAllocatorDefault, 1, 0);
+                if (set != 0) {
+                    CFSetAddValue(set, dcl);
+                    // Consumes the reference (IOFireWireLibIsoch.h:954).
+                    (*impl_->pool)->SetDCLUpdateList(dcl, set);
+                }
             }
         }
+    }
+
+    // S2: the overrun DCL -- the program's terminating tail. A callback, no
+    // successor, a throwaway 8-byte send range, and (like every AVS DCL) the
+    // dynamic flags. No user header: AVS does not set one on its overrun DCL
+    // (UniversalTransmitter.cpp:418-439).
+    if (config.avsShape) {
+        IOVirtualRange range;
+        range.address = reinterpret_cast<IOVirtualAddress>(impl_->overrunScratch);
+        range.length = 8;
+        NuDCLSendPacketRef overrun =
+            (*impl_->pool)->AllocateSendPacket(impl_->pool, 0, 1, &range);
+        if (overrun == 0) {
+            error = "AllocateSendPacket for the overrun DCL failed";
+            return false;
+        }
+        impl_->overrunDcl = overrun;
+        if (config.dclFlags) {
+            (*impl_->pool)->SetDCLFlags(overrun, kNuDCLDynamic | kNuDCLUpdateBeforeCallback);
+        }
+        (*impl_->pool)->SetDCLRefcon(overrun, this);
+        (*impl_->pool)->SetDCLCallback(overrun, &DclProbeOverrunThunk);
     }
 
     // Branch only where control flow LEAVES program order.
@@ -359,7 +513,15 @@ bool DclProbe::BuildRing(const IsochConfig& config, std::string& error) {
     // deviation, so the ring needs exactly one: the last DCL back to the first.
     // Setting a redundant branch on every DCL (the previous behaviour) makes
     // every entry a jump target and is not how the API is meant to be driven.
-    if (config.branchEveryDcl) {
+    //
+    // AVS-shape mode sets NO branches here on purpose: the program handed to
+    // CreateLocalIsochPort must be the open, unbranched chain AVS exports --
+    // that exported shape is precisely suspect S2. Branches arrive in
+    // StartTransmit, the way prepareForTransmit does it
+    // (UniversalTransmitter.cpp:668-670).
+    if (config.avsShape) {
+        // no branches yet
+    } else if (config.branchEveryDcl) {
         for (uint32_t i = 0; i < ring; ++i) {
             (*impl_->pool)->SetDCLBranch(impl_->dcls[i], impl_->dcls[(i + 1) % ring]);
         }
@@ -370,6 +532,7 @@ bool DclProbe::BuildRing(const IsochConfig& config, std::string& error) {
     for (uint32_t i = 0; i < ring; ++i) {
         FillSlotPayload(i, i);
     }
+    impl_->fillSequence = ring; // segment refills continue the sequence
 
     IOVirtualRange bufferRange;
     bufferRange.address = reinterpret_cast<IOVirtualAddress>(impl_->buffer);
@@ -381,15 +544,21 @@ bool DclProbe::BuildRing(const IsochConfig& config, std::string& error) {
         return false;
     }
 
-    // startEvent/startState/startMask all zero: begin on the next available
-    // cycle rather than on a cycle match. Cycle-matched start is a separate
-    // question and is deliberately not mixed into this measurement.
+    // Default startEvent/startState/startMask all zero: begin on the next
+    // available cycle rather than on a cycle match. S1 (--start-on-second)
+    // replicates the known-good client instead, which NEVER starts immediately:
+    // kFWDCLCycleEvent / 0 / 0x01FFF000 arms the talker on the next 1-second
+    // boundary (UniversalTransmitter.cpp:446-457; "13 bits means start on any
+    // 1-second boundary", UniversalTransmitTest.cpp:156). The immediate-start
+    // talker path is the corner no Apple client exercises.
+    const UInt32 startEvent = config.startOnSecond ? kFWDCLCycleEvent : 0;
+    const UInt32 startMask = config.startOnSecond ? kStartOnSecondMask : 0;
     impl_->port =
         (*impl_->device)
             ->CreateLocalIsochPort(impl_->device,
                                    true /* talking */,
                                    program,
-                                   0, 0, 0,
+                                   startEvent, 0, startMask,
                                    0, 0,
                                    &bufferRange, 1,
                                    CFUUIDGetUUIDBytes(kIOFireWireLocalIsochPortInterfaceID));
@@ -405,6 +574,46 @@ bool DclProbe::StartTransmit(std::string& error) {
     if (impl_->port == 0) {
         error = "StartTransmit called before BuildRing";
         return false;
+    }
+
+    // S2 prepare step, replicating prepareForTransmit exactly
+    // (UniversalTransmitter.cpp:645-708): aim each segment end at the next
+    // segment, the last at the overrun DCL, then push the WHOLE program to the
+    // kernel with Modify notifications in batches of <=30 -- the exported
+    // program was unbranched, so this is what closes the chain. AVS treats a
+    // failing Notify here as log-and-continue; the probe records instead of
+    // aborting, and the report prints the outcome.
+    if (impl_->config.avsShape) {
+        const uint32_t segCycles = impl_->segmentCycles;
+        const uint32_t nSeg = ringPackets_ / segCycles;
+        for (uint32_t s = 0; s < nSeg; ++s) {
+            NuDCLRef segEnd = impl_->dcls[(s + 1) * segCycles - 1];
+            NuDCLRef target = (s + 1 == nSeg) ? impl_->overrunDcl
+                                              : impl_->dcls[(s + 1) * segCycles];
+            (*impl_->pool)->SetDCLBranch(segEnd, target);
+        }
+        impl_->currentSegment = 0;
+
+        uint32_t done = 0;
+        while (done < ringPackets_) {
+            uint32_t batch = ringPackets_ - done;
+            if (batch > kMaxNuDCLsPerNotify) {
+                batch = kMaxNuDCLsPerNotify;
+            }
+            const IOReturn ret = (*impl_->port)
+                                     ->Notify(impl_->port,
+                                              kFWNuDCLModifyNotification,
+                                              reinterpret_cast<void**>(&impl_->dcls[done]),
+                                              batch);
+            ++impl_->sweepBatches;
+            if (ret != kIOReturnSuccess) {
+                ++impl_->sweepFailures;
+                if (impl_->firstSweepError == 0) {
+                    impl_->firstSweepError = static_cast<uint32_t>(ret);
+                }
+            }
+            done += batch;
+        }
     }
 
     const uint32_t maxPacketBytes = static_cast<uint32_t>(payloadStride_);
@@ -562,6 +771,81 @@ uint32_t DclProbe::CurrentGeneration() const {
     UInt32 generation = 0;
     (*impl_->device)->GetBusGeneration(impl_->device, &generation);
     return static_cast<uint32_t>(generation);
+}
+
+uint32_t DclProbe::SweepBatches() const {
+    return impl_ != 0 ? impl_->sweepBatches : 0;
+}
+
+uint32_t DclProbe::SweepFailures() const {
+    return impl_ != 0 ? impl_->sweepFailures : 0;
+}
+
+uint32_t DclProbe::FirstSweepError() const {
+    return impl_ != 0 ? impl_->firstSweepError : 0;
+}
+
+// AVS-shape segment engine, run on the run-loop thread when a segment-end DCL
+// fires. Byte-for-byte the known-good client's callback choreography
+// (UniversalTransmitter.cpp:1047-1102):
+//   1. refill the just-transmitted segment,
+//   2. aim its end DCL at the overrun DCL -- it becomes the new tail; the
+//      branch change rides in the segment's full Modify notification because
+//      the end DCL is part of that batch,
+//   3. Modify-notify the whole segment (<=30 DCLs per call),
+//   4. re-aim the PREVIOUS tail (last lap's overrun-pointing end) into this
+//      segment's start with a jump-only ModifyJump notification of 1 DCL.
+// Exactly one overrun tail stays alive at all times, one segment behind the
+// hardware. Callbacks are assumed in segment order, as AVS assumes.
+void DclProbe::HandleSegmentBoundary() {
+    if (impl_ == 0 || impl_->pool == 0 || impl_->port == 0 ||
+        !impl_->config.avsShape || impl_->overrunDcl == 0) {
+        return;
+    }
+    const uint32_t segCycles = impl_->segmentCycles;
+    const uint32_t nSeg = ringPackets_ / segCycles;
+    const uint32_t seg = impl_->currentSegment;
+    const uint32_t segStart = seg * segCycles;
+
+    for (uint32_t c = 0; c < segCycles; ++c) {
+        FillSlotPayload(segStart + c, impl_->fillSequence++);
+    }
+
+    (*impl_->pool)->SetDCLBranch(impl_->dcls[segStart + segCycles - 1],
+                                 impl_->overrunDcl);
+
+    uint32_t done = 0;
+    while (done < segCycles) {
+        uint32_t batch = segCycles - done;
+        if (batch > kMaxNuDCLsPerNotify) {
+            batch = kMaxNuDCLsPerNotify;
+        }
+        const IOReturn ret =
+            (*impl_->port)
+                ->Notify(impl_->port, kFWNuDCLModifyNotification,
+                         reinterpret_cast<void**>(&impl_->dcls[segStart + done]),
+                         batch);
+        if (ret != kIOReturnSuccess) {
+            notifyErrors_ = notifyErrors_ + 1;
+            lastNotifyError_ = static_cast<uint32_t>(ret);
+        }
+        done += batch;
+    }
+
+    const uint32_t prevSeg = (seg + nSeg - 1) % nSeg;
+    NuDCLRef prevEnd = impl_->dcls[(prevSeg + 1) * segCycles - 1];
+    (*impl_->pool)->SetDCLBranch(prevEnd, impl_->dcls[segStart]);
+    void* jumpList[1];
+    jumpList[0] = prevEnd;
+    const IOReturn jumpRet =
+        (*impl_->port)
+            ->Notify(impl_->port, kFWNuDCLModifyJumpNotification, jumpList, 1);
+    if (jumpRet != kIOReturnSuccess) {
+        notifyErrors_ = notifyErrors_ + 1;
+        lastNotifyError_ = static_cast<uint32_t>(jumpRet);
+    }
+
+    impl_->currentSegment = (seg + 1 == nSeg) ? 0 : seg + 1;
 }
 
 // -------------------------------------------------------------- RT-safe path

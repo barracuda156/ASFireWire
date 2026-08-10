@@ -101,6 +101,30 @@ class DclProbe {
     uint32_t ForceStopCount() const { return forceStopCount_; }
     uint32_t LastStopCondition() const { return lastStopCondition_; }
 
+    // ---- AVS-shape mode (S2) ----
+
+    /// Times the overrun DCL's callback fired. Any nonzero value proves the
+    /// program EXECUTED (the DMA engine reached the program's tail) -- in a
+    /// parked-ring bisect that alone is a decisive datum.
+    uint32_t OverrunCount() const { return overrunCount_; }
+
+    /// Runtime Notify() failures from the segment re-aim path (run-loop
+    /// thread), and the last failing IOReturn.
+    uint32_t NotifyErrors() const { return notifyErrors_; }
+    uint32_t LastNotifyError() const { return lastNotifyError_; }
+
+    /// Pre-start Modify-notify sweep results (StartTransmit, AVS shape only).
+    /// AVS treats sweep failures as log-and-continue, so the probe does too and
+    /// reports them here instead of aborting.
+    uint32_t SweepBatches() const;
+    uint32_t SweepFailures() const;
+    uint32_t FirstSweepError() const;
+
+    /// Segment bookkeeping for the AVS-shape virtual ring. Called on the run
+    /// loop thread by the DCL callback thunk; public for the same reason the
+    /// counters are.
+    void HandleSegmentBoundary();
+
   private:
     struct Impl;
     Impl* impl_;
@@ -122,6 +146,11 @@ class DclProbe {
     // Written by the channel force-stop handler (single writer).
     volatile uint32_t forceStopCount_;
     volatile uint32_t lastStopCondition_;
+    // Written by the overrun DCL callback thunk (single writer).
+    volatile uint32_t overrunCount_;
+    // Written by HandleSegmentBoundary on the run-loop thread (single writer).
+    volatile uint32_t notifyErrors_;
+    volatile uint32_t lastNotifyError_;
 
   private:
     DclProbe(const DclProbe&);

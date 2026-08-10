@@ -87,6 +87,46 @@ Start with `--sched-only`. It touches no FireWire resources, so it runs on any
 Mac — including one with no FireWire controller — and answers the question that
 can sink the whole approach on its own.
 
+### The AVS experiment ladder (parked-ring bisect)
+
+The plain probe's ring is accepted end-to-end but never executes, on both
+targets (`AVS_DIFF.md` has the full analysis). The ladder flags each replicate
+one difference against Apple's known-good NuDCL transmitter
+(`UniversalTransmitter.cpp`, FireWire SDK 26). Run in order, stop at the first
+run that transmits:
+
+```sh
+./dclprobe --start-on-second             # S1: cycle-match start (prime suspect)
+./dclprobe --avs-shape                   # S2: open-tail program + overrun DCL
+                                         #     + notify sweep + runtime re-aim
+./dclprobe --dcl-flags                   # S3: kNuDCLDynamic|kNuDCLUpdateBeforeCallback
+./dclprobe --start-on-second --avs-shape --dcl-flags   # converge on a replica
+```
+
+The flags are orthogonal and freely composable — that is what makes the bisect
+attributable. S4 (user-header mask shrunk to SY+TAG only, matching AVS) is not
+a flag: it is the new default; `--own-header` claims speed, channel, tcode and
+data_length instead, as the explicit deviation.
+
+Notes for reading an `--avs-shape` run:
+
+- The steady state is **not** Notify-free in this mode: each segment-end
+  callback refills its segment and re-aims the virtual ring with
+  `kFWNuDCLModifyNotification` / `kFWNuDCLModifyJumpNotification`, exactly as
+  AVS does. It answers "does the AVS topology run", not "does the baked ring
+  idle cheaply" — if it runs, peel back toward the plain probe.
+- Timestamps land on segment-end DCLs only, so the expected stamp rate is
+  `8000 / group` per second; the report adjusts its expectation.
+- Segment size is `--group` cycles (default 6 ≈ 750 µs). AVS itself uses
+  3 × 1000-cycle segments; `--group 1000 --ring 3000` replicates that geometry
+  literally if the finer default behaves differently.
+- The **overrun DCL firing even once proves the program executed** — in this
+  bisect that is a headline result, not an error.
+- A pre-start notify sweep failure is reported but not fatal (AVS also only
+  logs it); an earlier probe observed `0xe00002e2` (`kIOReturnNotPermitted`)
+  for a Notify on a non-running program, and whether the branches still reach
+  the kernel is precisely part of what the run measures.
+
 ## Reading the output
 
 ### Scheduling
@@ -173,31 +213,33 @@ they generalise to the wider port:
   type.** `wire_math.*` deliberately keeps `uint32_t` and stays free of both
   `MacTypes.h` and this whole problem.
 
-Specific things that remain inference rather than fact, in rough order of how
-likely they are to bite:
+The original inference list (v0.1.x) is now almost entirely resolved by the
+AVS diff (`AVS_DIFF.md`, sources in `references/FireWireSDK26/`) — kept here in
+answered form because each answer generalises to the wider port:
 
-1. **Whether `data_length` in the user header is honoured or recomputed from
-   the DCL ranges.** The probe supplies it (mask `0xFFFF0000` on the second
-   quadlet) and also sets ranges to match, so both paths agree. If the system
-   insists on deriving it, the mask needs to drop that field.
-2. **Header byte order.** Written in host order by default. On x86 that already
-   matches OHCI's little-endian layout. On PPC it is genuinely unknown — the
-   kext has a `kBigEndianUpdates` flag (`IOFWDCL.h:110`) implying the path was
-   exercised there, but the userspace convention is not documented. Run both
-   ways with `--be-headers` and compare.
-3. **`kIOFireWireDeviceInterfaceID_v6` availability on the 10.6 SDK.** Now
-   known good: both targets compiled against it.
-4. **`SetDCLFlags` is not called.** The kext defines `kDynamic`
-   (`IOFWDCL.h:105-111`) and comments that it corresponds to a userspace
-   `kNuDCLDynamic`, but that enumerator is not present in the available
-   headers, so the probe does not reference a name it cannot verify. If
-   in-flight updates misbehave, this is the first thing to add.
-5. **`IOFWDCLNotificationType` enumerators.** `kFWNuDCLModifyNotification` is
-   used, taken from call sites in the kext sources rather than from a public
-   enum definition, which is not in this drop.
-6. **Cycle-matched start is not exercised.** `startEvent/startState/startMask`
-   are all zero. That is a separate question and is deliberately kept out of
-   this measurement.
+1. **`data_length`: answered by policy — don't claim it.** The known-good
+   client masks the second header quadlet to zero entirely; the engine owns
+   data_length (and tcode, channel, speed). The probe's default mask is now
+   SY+TAG only; `--own-header` restores the old claim-everything behaviour.
+2. **Header byte order: answered — host order.** AVS stores plain host-order
+   `UInt32` values on both PPC and i386; the header words are numeric values,
+   not wire bytes. `--be-headers` survives as an experiment flag only.
+3. **`kIOFireWireDeviceInterfaceID_v6` availability on the 10.6 SDK.** Known
+   good: both targets compiled against it.
+4. **`SetDCLFlags`: answered — the enumerators are real and the known-good
+   client sets `kNuDCLDynamic | kNuDCLUpdateBeforeCallback` on every DCL**
+   (`IOFireWireFamilyCommon.h:1073-1074`; AVS compiles against stock SDKs).
+   `--dcl-flags` replicates it.
+5. **`IOFWDCLNotificationType` enumerators: confirmed in use** — plus
+   `kFWNuDCLModifyJumpNotification` specifically for branch-only changes, and
+   a ≤30-DCL-per-Notify convention (`UniversalTransmitter.cpp:81`; the kernel
+   caps at 64, `IOFWUserIsochPort.cpp:1175`).
+6. **Cycle-matched start: now exercised via `--start-on-second`** — and
+   AVS *never* starts immediately, which promoted this from "kept out of the
+   measurement" to prime suspect S1.
+
+Still genuinely open: which ladder rung un-parks the ring (a hardware
+question), and the timestamp encoding (unchanged since v0.1).
 
 `AppleFWOHCI.kext` is closed source and absent from Apple's OSS drops, so the
 DCL-to-descriptor compiler, interrupt coalescing, and exactly when timestamps

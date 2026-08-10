@@ -55,6 +55,18 @@ struct IsochConfig {
                                   ///< callbacks only. Bisects "structural"
                                   ///< against "per-DCL feature".
 
+    // AVS_DIFF.md experiment ladder (diff against Apple's known-good
+    // UniversalTransmitter, references/FireWireSDK26). Each is independently
+    // toggleable so the live bisect can attribute success to one difference.
+    bool startOnSecond;           ///< S1: arm the talker with a cycle-match
+                                  ///< start on the next 1-second boundary
+                                  ///< instead of starting immediately.
+    bool avsShape;                ///< S2: open-tail program topology + overrun
+                                  ///< DCL + pre-start notify sweep + runtime
+                                  ///< segment re-aim (virtual ring).
+    bool dclFlags;                ///< S3: kNuDCLDynamic |
+                                  ///< kNuDCLUpdateBeforeCallback on every DCL.
+
     IsochConfig();
 };
 
@@ -129,6 +141,12 @@ uint32_t EncodeHeaderWord(uint32_t value, bool bigEndian);
 
 /// Mask marking the header bits the client supplies; the FireWire system
 /// software fills the rest (IOFireWireLibIsoch.h:923-937).
+///
+/// Default matches Apple's known-good NuDCL transmitter: SY and TAG only
+/// (0x0000C00F / 0x0), leaving tcode, channel, speed AND data_length to the
+/// DCL engine (UniversalTransmitter.cpp:810-813 -- "Leave the rest to the DCL
+/// engine to control!"). `ownFullHeader` claims everything the probe can
+/// express instead, as the explicit deviation experiment.
 void BuildHeaderMask(const IsochConfig& config, uint32_t outMask[2]);
 
 /// The two-quadlet user header for a slot, before endian encoding.

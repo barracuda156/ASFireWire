@@ -176,6 +176,17 @@ if S1–S3 all fail.
 
 ## Experiment ladder for the next hardware session
 
+**Implementation status (2026-08-10): steps 1–4 are CODED.** S1 =
+`--start-on-second`, S2 = `--avs-shape` (open build + overrun DCL + pre-start
+sweep + runtime per-segment re-aim, segment = `--group` cycles), S3 =
+`--dcl-flags`, S4 = the new default mask (SY+TAG only; `--own-header` is the
+old behaviour). Flags are orthogonal and composable; `--start-on-second
+--avs-shape --dcl-flags` is the convergence run. The `kFWDCLCycleEvent` /
+`kNuDCLDynamic` / `kNuDCLUpdateBeforeCallback` enumerator question is closed
+from `IOFireWireFamilyCommon.h:744-746,1073-1074` (installed SDK header; AVS
+compiles against stock SDKs). Step 5 (remote listener port, session-less local
+node) remains uncoded — only reached if 1–4 all fail.
+
 Each step is a small dclprobe flag; run in order, stop at first success:
 
 1. `--start-on-second` — S1: `kFWDCLCycleEvent / 0 / 0x01FFF000` (verify the
