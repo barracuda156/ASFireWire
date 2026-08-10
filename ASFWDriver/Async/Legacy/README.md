@@ -1409,3 +1409,32 @@ big-endian), exit release restores; run 2 pre-claim owner reads
 `kOwnerNoOwner` again — proving release + the readback fix in one
 line. 10.15 is unaffected (the BE branch compiles out; rerun once for
 form).
+
+### Round four retest (2026-08-10, G5): PASS on all counts — M2-E CLOSED on both targets
+
+**Run 1 (plain)**: pre-claim owner read the leaked `0xffc0000100000000`
+correctly, `reasserting a stale claim` → claim succeeded with
+`(was 0xffc0000100000000)` — **the BE readback fix proven with a
+nonzero value** (the old bug would have printed the halves-swapped
+`0x00000000ffc00001`). Exit release ran.
+
+**Run 2 (`--toggle-rate`)**: pre-claim owner `0xffff000000000000` —
+run 1's release **un-wedged the device exactly as designed** (and
+proved the nonzero-expected CAS polarity on big-endian). Fresh claim
+green with a correctly-decoded `kOwnerNoOwner` readback. Then:
+`ClockAccepted` ×2, both `CLOCK_SELECT` writes verified by read-back
+(`0x0000010c` / `0x0000020c`), rate restored, `toggle-rate: PASS`.
+
+**The full M2-E matrix now holds on 10.6/PPC big-endian as well as
+10.15 x86_64**: 64-bit CAS in all three compare polarities (claim from
+NO_OWNER, reassert from a nonzero stale claim, release from our own
+value), `Locked64` readback decode (trivial and nonzero values),
+device-initiated notifications end-to-end through the inbound address
+space, the mutating op with read-back verification, and the
+stale-claim self-heal. Byte-identical decoded output across
+endiannesses throughout.
+
+Remaining before M2-F: one 10.15 form rerun of the `5d8e954` build
+(the BE branch compiles out and the reassert path is dormant on a
+clean device — expect byte-identical output to round three; purely a
+no-regression check).
