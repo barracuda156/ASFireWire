@@ -578,3 +578,42 @@ Next rung (fresh boot): full replica + `--speed 2`. If it transmits, the
 whole saga reduces to "never ask AppleFWOHCI for S800 userspace isoch" --
 an ASFW design note, not a blocker. If it parks at a confirmed S400, S7
 (--pump-before-start) is next, then the avs_utt morph.
+
+### ROOT CAUSE FOUND (2026-08-11, 10.5.8): S8 -- THE RING RUNS AT S400
+
+Full replica + `--speed 2`: **EXECUTED.** `allocated channel: 0 at speed
+S400`; 19,378 callbacks / 20,000 expected (deficit ~620 = the average 0.47 s
+cycle-match wait for a 1-second boundary -- i.e. effectively full rate);
+timestamps advancing; overrun DCL 0; runtime notify errors 0 (the
+per-segment re-aim engine ran ~19k boundaries flawlessly at 750 us
+segments); generation stable.
+
+**The killer of the entire multi-month park was the transmit speed.**
+dclprobe passed kFWSpeedMaximum as the channel preference; the userlib
+negotiates that to the talker's hardware maximum -- S800 on FW800
+controllers (G5 Shasta; FW800-era minis) -- and AppleFWOHCI's userspace
+S800 IT path silently neither arms nor tears down cleanly (the teardown
+poisons all subsequent isoch clients until reboot). No Apple NuDCL client
+ever transmits above S400, which is why every known-good reference worked
+while a byte-faithful replica parked: the replica inherited dclprobe's
+speed request, the one axis the AVS diff never ranked because it lives in
+CreateIsochChannel, not in the program.
+
+For ASFW this is the best possible shape of answer: FireWire audio is an
+S400 world (the Weiss INT202 is linkSpd=2), so "never request above S400
+through this API" is a design note, not a limitation.
+
+Remaining to close the chapter:
+1. Wedge bit for the S400 run: hammer immediately after (expected healthy
+   -- the poison should have been the S800 teardown).
+2. THE design-deciding run: default shape + `--speed 2` (+ --remote-port
+   for the speed print) -- immediate start, compile-time-closed ring, no
+   flags, zero Notify steady state. If the ORIGINAL cadence-baked design
+   runs at S400, the whole ladder was chasing a speed bug and the
+   buffer-writes-only hot path is viable as designed.
+3. If default shape parks at S400: rerun rungs B-E at --speed 2 to find
+   which shape element also matters.
+4. Later, measurement refinements on a healthy ring: the timestamp
+   lap-delta anomaly (4096-exact vs expected 72), stamp-vs-callback
+   cadence, longer runs, 44.1 kHz family, S800 root-cause postmortem
+   (kernel-side; optional).
