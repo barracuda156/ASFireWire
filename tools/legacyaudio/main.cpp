@@ -350,9 +350,18 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
     }
 
     char capsBuf[128];
-    std::printf("  %s pre-claim: rate=%u Hz select=0x%08x caps=0x%08x ext=%s\n",
-                label.c_str(), global.sampleRate, global.clockSelect, global.clockCaps,
+    std::printf("  %s pre-claim: owner=0x%016llx rate=%u Hz select=0x%08x caps=0x%08x ext=%s\n",
+                label.c_str(), static_cast<unsigned long long>(global.owner),
+                global.sampleRate, global.clockSelect, global.clockCaps,
                 DICE::FormatExtStatus(global.extStatus, capsBuf, sizeof(capsBuf)));
+    if (global.owner != DICE::kOwnerNoOwner) {
+        // The M2-E round-one lesson: a pre-claimed OWNER on a legacy Mac is
+        // almost always the vendor kext (WeissFirewireAudio,
+        // tc.tctechnologies.driver.WeissFirewire), which re-loads on boot and
+        // makes the CAS below fail lock_compare_fail. Say so up front.
+        std::printf("  NOTE: OWNER is already claimed. If the claim below fails, unload the\n"
+                    "  vendor driver first: sudo kextunload -b tc.tctechnologies.driver.WeissFirewire\n");
+    }
 
     ownerAddress = DICE::MakeDICEAddress(sections.global.offset + DICE::GlobalOffset::kOwnerHi);
     clockSelectAddr =
