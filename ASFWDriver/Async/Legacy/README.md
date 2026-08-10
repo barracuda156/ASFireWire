@@ -198,24 +198,30 @@ real build says otherwise:
    by the userlib (`:500-511`), so the thunk returns 0. First M2-E round
    must confirm: a device write actually reaches the handler, and the
    returned `GetFWAddress` base is claimable in the OWNER register.
-6. **64-bit compare-swap (`SetValues64`/`Locked64`) — runtime-tested
-   2026-08-10, and the `_v3` lesson's warning was justified: the
-   create-then-`SetValues64` approach does NOT reliably produce a real
-   64-bit compare on the wire.** See "Runtime-verified" below (M2-E round
-   one) for the full trail. Short version: `Lock()` creates the command
-   32-bit (`CreateCompareSwapCommand(..., 0, 0, ...)`) then calls
-   `SetValues64()` hoping it "switches" the command to 64-bit — but a CAS
-   against a register read moments earlier as the exact expected value
-   still reported `kLockCompareFail`. Working theory (NOT YET FIXED OR
-   VERIFIED — next session): `SetValues64` only updates values on a
-   command already created 64-bit; it does not convert a 32-bit-created
-   command. `IOFireWireLib.h:1562-1581` (v4 device interface, `CreateCompareSwapCommand64`)
-   creates the command already populated with real 64-bit values and is
-   the more likely-correct API — untested. `Locked64`/`DidLock`
-   themselves are validated as working correctly at the *reporting* level
-   (they correctly flagged the mismatch rather than silently
-   succeeding) — the suspected defect is upstream, in which values reach
-   the wire, not in the readback/detection path.
+6. **64-bit compare-swap: the M2-E round-one failure is ROOT-CAUSED
+   (source-verified 2026-08-10, follow-up session) — it was a byte-order
+   bug in our own `Lock()`, not a width bug in Apple's `SetValues64`.**
+   Round one's working theory ("`SetValues64` can't widen a
+   32-bit-created command") is DISPROVED by the userlib 4.8.3 source:
+   `CompareSwapCmd::SetValues(UInt64,..)` sets
+   `newBufferSize = sizeof(UInt64)` and stores both values, and the
+   first `Submit` still carries `kFireWireCommandStale_Buffer` from
+   construction, so the kernel sizes the lock from the updated buffer
+   (`IOFWUserCommand.cpp:829-830`) — the one-shot
+   create-then-`SetValues64` pattern was always width-correct. The real
+   contract, verified at every layer: **Apple's compare-swap plumbing
+   traffics in raw wire-order byte images, not host-order numbers** —
+   see "M2-E round two prep" below for the full citation chain. Our
+   `Lock()` decoded the big-endian operand into host-order integers
+   (`readBE32` assembly), which on little-endian x86_64 put a
+   byte-reversed compare on the wire — failing against any real register
+   value, including one just read back as byte-identical to the
+   expected value. Exactly what round one observed. On big-endian PPC
+   image == number, so the bug was invisible there. Fixed (memcpy raw
+   images through, both directions); round-one's proposed
+   `CreateCompareSwapCommand64` switch was REJECTED — that factory has
+   its own truncation bug (see round two prep). Runtime retest = M2-E
+   round two's first check.
 
 ## Deferred
 
@@ -1064,3 +1070,99 @@ instead of the create-32-bit-then-`SetValues64` sequence. The device is
 currently in exactly the right state to retest immediately (kext
 unloaded, `GLOBAL_OWNER` confirmed free) — check it hasn't reclaimed
 itself via IOKit reprobe before assuming the state still holds.
+
+---
+
+## M2-E round two prep: `Lock()` CAS root cause corrected + fixed (2026-08-10, source-verified)
+
+**Round one's theory is disproved and its proposed fix would have
+failed differently. The real bug was byte order, in our code, on both
+the submit and readback sides. Fixed; runtime retest is round two's
+first check.**
+
+**Theory disproved.** Userlib 4.8.3 source
+(`references/IOFireWireFamily/IOFireWireLib.CFPlugInProj/`, CR line
+endings — `tr '\r' '\n'` before grepping):
+`CompareSwapCmd::SetValues(UInt64, UInt64)` sets
+`mParams->newBufferSize = sizeof(UInt64)`, stores both values, and
+marks the command stale — it fully re-parameterizes a 32-bit-created
+command. The first `Submit` additionally still carries
+`kFireWireCommandStale_Buffer` from the base-command constructor, so
+the kernel re-sizes from the updated buffer
+(`IOFWUserCommand.cpp:829-830` — `fSize = params->newBufferSize`). The
+one-shot create → `SetValues64` → `Submit` pattern was always
+width-correct: a 16-byte lock payload (2-quadlet compare + 2-quadlet
+new) went on the wire. Round one's failure needed a different
+explanation.
+
+**Real contract (every layer source-verified): Apple's compare-swap
+plumbing traffics in RAW WIRE-ORDER BYTE IMAGES boxed in integers, not
+host-order numbers.**
+- Userlib stores the `UInt32`/`UInt64` arguments **verbatim as memory**
+  into the submit buffer (`IOFireWireLibCommand.cpp`, `CompareSwapCmd`
+  ctor + both `SetValues` overloads).
+- The kernel user client passes that buffer's quadlets straight through:
+  `(UInt32*)(params+1)` / `(UInt32*)(params+1) + 2`, size in quadlets
+  (`IOFWUserCommand.cpp:848-884`).
+- `IOFWCompareAndSwapCommand::setInputVals()` copies them verbatim
+  (`IOFWCompareAndSwapCommand.cpp:336-347`), and the payload memory goes
+  on the wire untouched; `gotPacket()` stores the response payload
+  verbatim (`:460`).
+- **The convention proof:** Apple's own in-kernel IRM pre-swaps every
+  operand `OSSwapHostToBigInt32` before handing it to that same command
+  class (`IOFireWireIRM.cpp:212/219/239`) and swaps `BigToHost` on
+  readback (`:237`). The buffer bytes ARE the wire bytes.
+- The userlib completion path is verbatim too: the value-swapping branch
+  in `CommandCompletionHandler` is `IF_ROSETTA()`-guarded; the native
+  path stores the kernel's raw quadlets untouched, and
+  `Locked64` reads them back as a `UInt64` **memory image**
+  (`*(UInt64*)mSubmitResult.lockInfo.value`).
+
+**Our bug (both directions).** `Lock()` decoded the operand span —
+which `ProtocolRegisterIO::CompareSwap64BE` correctly fills with
+big-endian wire bytes — into **host-order integers** via `readBE32`
+assembly before handing them to `CreateCompareSwapCommand` /
+`SetValues64`. Stored verbatim, on little-endian x86_64 those
+host-order integers are the byte-reversed image of the intended wire
+value: the on-wire compare operand for `kOwnerNoOwner`
+(`ffff000000000000`) went out as `00000000 0000ffff` → mismatch against
+the true register content → `kLockCompareFail`, no matter how correct
+the expected value was. On big-endian PPC image == number, so the 10.6
+target never could have exposed it. The readback had the mirror bug:
+`LockCallbackThunk` re-encoded `Locked64`/`Locked`'s raw-image result
+host→BE, byte-reversing the old-value payload handed up on LE. The
+**32-bit path had both bugs too** — never caught because the only
+32-bit lock ever run (probe round twelve) targeted the read-only ROM
+header and died at `kFWResponseAddressError` before any value compare.
+
+**Fix applied (`FireWireLibBusImpl.cpp`):** raw images pass through
+untouched in both directions — `memcpy` operand bytes into the value
+boxes (64-bit and 32-bit arms), `memcpy` the `Locked64`/`Locked`
+results back out. No API change, no new interfaces; comments in
+`Lock()`/`LockCallbackThunk` now document the raw-image contract with
+the citation chain above.
+
+**Round one's proposed fix (switch to `CreateCompareSwapCommand64`) is
+REJECTED — it would have failed differently.** The 4.8.3 userlib's
+64-bit create path truncates both values through `(UInt32)` casts
+(`CompareSwapCmd` ctor, `quads != 1` branch:
+`((UInt64*)(mParams+1))[0] = (UInt32)cmpVal`) — a real Apple bug that
+zeroes the upper operand halves. The `kOwnerNoOwner` compare would have
+gone out as all-zero and still failed. The existing v2 create +
+`SetValues64` sequence (which avoids the buggy ctor path for values) is
+kept deliberately.
+
+**Not compile-verified here** (no macOS SDK in this sandbox — the
+standing M1/M2 limit); traced by hand against the userlib/kernel source
+and every header signature. **Round two bar:**
+1. Rebuild `legacydice` on the 10.15 mini (tarball workflow), verify
+   the Weiss is still free (`kextstat | grep -i weiss` — the vendor
+   kext may have reloaded on reboot/reprobe; unload again if so).
+2. OWNER claim should now succeed: `DidLock` true, old value readback
+   `0xffff000000000000` decoded correctly (the readback fix is
+   observable in the same run).
+3. Release-then-reclaim (already in the tool's flow) exercises CAS with
+   a nonzero expected value — the strongest single check of both fixes.
+4. 10.6/PPC rerun stays worthwhile as the regression guard: PPC was
+   correct before the fix and must remain byte-identical after it
+   (memcpy == the old readBE path there).

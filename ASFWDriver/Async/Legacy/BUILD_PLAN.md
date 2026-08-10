@@ -588,13 +588,25 @@ section):**
 - With the register confirmed free, the 64-bit `CompareSwap64BE` OWNER
   claim still failed (`kLockCompareFail`) against an expected value
   verified byte-identical to what was just read — rules out device
-  contention, stale route/generation, and address mismatch. Working
-  theory: `FireWireLibBusImpl::Lock()`'s `is64` path creates the command
-  32-bit (`CreateCompareSwapCommand(...,0,0,...)`) then calls
-  `SetValues64()` hoping to widen it — `IOFireWireLib.h`'s dedicated v4
-  `CreateCompareSwapCommand64` factory (creates the command already
-  64-bit) was likely the correct API all along. **Fix proposed, deliberately
-  NOT applied — next session, by user request.**
+  contention, stale route/generation, and address mismatch. Round one's
+  working theory blamed the create-32-bit-then-`SetValues64` sequence
+  and proposed switching to the v4 `CreateCompareSwapCommand64` factory.
+- **ROOT-CAUSED AND FIXED (2026-08-10, follow-up session, source-
+  verified — README.md "M2-E round two prep" has the full citation
+  chain): the round-one theory was WRONG on both counts.** `SetValues64`
+  does fully re-parameterize a 32-bit-created command (userlib 4.8.3
+  source), and `CreateCompareSwapCommand64` has its own value-truncating
+  `(UInt32)` casts — the proposed switch would have failed differently.
+  The real bug: Apple's CAS plumbing passes raw wire-order byte images
+  end-to-end (proof: the in-kernel IRM pre-swaps operands to BE,
+  `IOFireWireIRM.cpp:212/219/239`), but our `Lock()` decoded the BE
+  operand into host-order integers — byte-reversed compare on the wire
+  on little-endian x86_64, invisible on PPC. Readback had the mirror
+  bug. Both fixed (memcpy raw images through); the 32-bit path had the
+  same latent bugs and is fixed identically. **Round two bar: OWNER
+  claim succeeds (`DidLock` true, old value decodes as
+  `kOwnerNoOwner`), release-then-reclaim round-trips, 10.6/PPC rerun
+  stays byte-identical (regression guard — PPC was correct before).**
 
 **Phase M2-F — docs + closure,** same F1/F2 split.
 

@@ -807,9 +807,17 @@ extern "C" void LockCallbackThunk(void* refcon, IOReturn completionStatus) {
         if (ctx->is64) {
             UInt64 oldValue = 0;
             if ((*ctx->command)->Locked64(ctx->command, &oldValue) == kIOReturnSuccess) {
-                for (int i = 0; i < 8; ++i) {
-                    oldValueBE[i] = static_cast<uint8_t>(oldValue >> (56 - 8 * i));
-                }
+                // Raw wire image back out, mirroring the submit side (see
+                // Lock()'s operand comment): the kernel copies the lock
+                // response payload verbatim (IOFWCompareAndSwapCommand.cpp
+                // gotPacket, :460), the native (non-Rosetta) completion
+                // path stores those quadlets untouched
+                // (IOFireWireLibCommand.cpp CommandCompletionHandler), and
+                // Locked64 reads them as a UInt64 memory image -- so
+                // oldValue's BYTES are already the big-endian wire bytes.
+                // memcpy them out; a host->BE re-encode would byte-reverse
+                // the response on little-endian hosts.
+                std::memcpy(oldValueBE.data(), &oldValue, 8);
                 responseBytes = std::min<uint32_t>(8, ctx->responseLength);
                 if (!(*ctx->command)->DidLock(ctx->command)) {
                     status = AsyncStatus::kLockCompareFail;
@@ -820,9 +828,8 @@ extern "C" void LockCallbackThunk(void* refcon, IOReturn completionStatus) {
         } else {
             UInt32 oldValue = 0;
             if ((*ctx->command)->Locked(ctx->command, &oldValue) == kIOReturnSuccess) {
-                for (int i = 0; i < 4; ++i) {
-                    oldValueBE[i] = static_cast<uint8_t>(oldValue >> (24 - 8 * i));
-                }
+                // Raw wire image, same as the 64-bit arm above.
+                std::memcpy(oldValueBE.data(), &oldValue, 4);
                 responseBytes = std::min<uint32_t>(4, ctx->responseLength);
                 if (!(*ctx->command)->DidLock(ctx->command)) {
                     status = AsyncStatus::kLockCompareFail;
@@ -1331,22 +1338,34 @@ AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeI
     // quadlets.
     const bool is64 = operand.size() >= 16;
 
-    auto readBE32 = [](const uint8_t* p) {
-        return (static_cast<UInt32>(p[0]) << 24) | (static_cast<UInt32>(p[1]) << 16) |
-               (static_cast<UInt32>(p[2]) << 8) | static_cast<UInt32>(p[3]);
-    };
+    // Apple's compare-swap plumbing traffics in RAW WIRE-ORDER IMAGES, not
+    // host-order numbers: the userlib stores these integer arguments
+    // verbatim into the submit buffer (IOFireWireLibCommand.cpp,
+    // CompareSwapCmd ctor / SetValues / SetValues64), the kernel user
+    // client hands that buffer's quadlets straight to
+    // IOFWCompareAndSwapCommand (IOFWUserCommand.cpp:848-884, "cmpVal past
+    // end of param struct"), setInputVals() copies them verbatim
+    // (IOFWCompareAndSwapCommand.cpp:336-347), and the payload goes on the
+    // wire untouched. Proof of the convention: Apple's own in-kernel IRM
+    // pre-swaps every operand to big-endian before handing it to that same
+    // command class (IOFireWireIRM.cpp:212/219/239) and swaps back on
+    // readback (:237). Our operand span already holds big-endian wire
+    // bytes, so the integer boxes are filled with a straight memcpy --
+    // NEVER a numeric big-endian decode. M2-E round one failed exactly
+    // here: readBE32-assembled host-order values put a byte-reversed
+    // compare on the wire on little-endian x86_64, so the CAS failed
+    // against a just-verified-correct expected value (kLockCompareFail);
+    // on big-endian PPC image == number and the bug was invisible.
     UInt64 compareValue64 = 0;
     UInt64 newValue64 = 0;
     UInt32 compareValue = 0;
     UInt32 newValue = 0;
     if (is64) {
-        compareValue64 = (static_cast<UInt64>(readBE32(operand.data())) << 32) |
-                         readBE32(operand.data() + 4);
-        newValue64 = (static_cast<UInt64>(readBE32(operand.data() + 8)) << 32) |
-                     readBE32(operand.data() + 12);
+        std::memcpy(&compareValue64, operand.data(), 8);
+        std::memcpy(&newValue64, operand.data() + 8, 8);
     } else {
-        compareValue = readBE32(operand.data());
-        newValue = readBE32(operand.data() + 4);
+        std::memcpy(&compareValue, operand.data(), 4);
+        std::memcpy(&newValue, operand.data() + 4, 4);
     }
 
     const AsyncHandle handle = impl_->NextHandle();
@@ -1389,13 +1408,20 @@ AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeI
     auto* command = reinterpret_cast<IOFireWireLibCompareSwapCommandRef>(rawCommand);
 
     if (is64) {
-        // Switches the command object to a 64-bit compare-swap; the 32-bit
-        // creation values above (0, 0) are superseded. SetValues64 lives on
-        // the base CompareSwap interface, "available in v2 and newer"
-        // (IOFireWireLib.h:3268-3276) -- no v3 needed. Header-verified only;
-        // runtime proof is the M2-E round's first check (a header declaring
-        // a method doesn't prove the plugin populates it -- the M1 _v3
-        // lesson).
+        // Widens the command to a 64-bit compare-swap: SetValues64 stores
+        // both values AND sets newBufferSize = sizeof(UInt64)
+        // (IOFireWireLibCommand.cpp, CompareSwapCmd::SetValues(UInt64,..)),
+        // and the first Submit still carries kFireWireCommandStale_Buffer
+        // from construction, so the kernel sizes the lock from the updated
+        // buffer (IOFWUserCommand.cpp:829-830). M2-E round one's suspicion
+        // that SetValues64 can't widen a 32-bit-created command is
+        // DISPROVED by that source; the real defect was byte order (see
+        // the submit-side comment above). The v4 CreateCompareSwapCommand64
+        // factory is deliberately NOT used: its 64-bit create path
+        // truncates both values through (UInt32) casts
+        // (IOFireWireLibCommand.cpp, CompareSwapCmd ctor, quads != 1
+        // branch: "((UInt64*)(mParams+1))[0] = (UInt32)cmpVal") -- a real
+        // userlib 4.8.3 bug that would zero the upper operand halves.
         (*command)->SetValues64(command, compareValue64, newValue64);
     }
 
