@@ -178,6 +178,10 @@ void PrintUsage(const char* argv0) {
         "                     kernel actually allocated\n"
         "  --no-open          S6: session-less local node -- skip Open(), as\n"
         "                     the known-good client always is\n"
+        "  --pump-before-start  S7: service the run loop for 2 s between ring\n"
+        "                     build and start -- AVS's run loop is serviced\n"
+        "                     continuously by a dedicated thread across that\n"
+        "                     span; dclprobe's is otherwise not\n"
         "  --help\n",
         argv0);
 }
@@ -250,6 +254,8 @@ bool ParseArgs(int argc, char** argv, Options& opts, bool& wantHelp) {
             opts.isoch.remotePort = true;
         } else if (arg == "--no-open") {
             opts.isoch.noOpen = true;
+        } else if (arg == "--pump-before-start") {
+            opts.isoch.pumpBeforeStart = true;
         } else if (arg == "--settle" && hasNext) {
             if (!ParseUInt(argv[++i], opts.settleSeconds)) return false;
         } else {
@@ -441,6 +447,17 @@ int main(int argc, char** argv) {
     }
     if (opts.isoch.dumpProgram) {
         probe.DumpProgram();
+    }
+
+    // S7: AVS never has a moment where isoch objects exist and the run loop
+    // is not being serviced (a dedicated thread runs CFRunLoopRun throughout,
+    // FireWireUniversalIsoch.cpp:299-347). dclprobe's single-threaded flow
+    // leaves the loop unserviced from ring build through Start; if any part
+    // of port/program setup completes via the loop, Start would race it.
+    if (opts.isoch.pumpBeforeStart) {
+        std::printf("  pumping the run loop 2 s before start  [S7]\n");
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, false);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, false);
     }
 
     if (!probe.StartTransmit(error)) {

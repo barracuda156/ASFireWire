@@ -76,6 +76,12 @@ struct IsochConfig {
                                   ///< as listener (any-channel, all handlers).
     bool noOpen;                  ///< S6: session-less local node -- skip
                                   ///< Open(), as the known-good client does.
+    bool pumpBeforeStart;         ///< S7: service the run loop between ring
+                                  ///< build and start. AVS's dispatchers live
+                                  ///< on a dedicated thread whose run loop
+                                  ///< runs CONTINUOUSLY while isoch objects
+                                  ///< are created/started; dclprobe's is
+                                  ///< otherwise unserviced across that span.
 
     IsochConfig();
 };

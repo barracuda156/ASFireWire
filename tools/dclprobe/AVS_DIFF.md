@@ -517,3 +517,27 @@ Known structural diffs NOT covered by the six flags, in morph order:
 per-DCL interleaved header+mask array vs dclprobe's single shared mask
 pointer; vm_allocate vs valloc/posix_memalign; dedicated CFRunLoopRun
 thread vs main-thread pumped run loop; nub UUID always vs v6-first.
+
+### CONTROLLED VERDICT (2026-08-11, clean boot, Weiss disconnected)
+
+The triplet ran clean for the first time: hammer healthy (~8000 cb/s) ->
+full-replica dclprobe DEAD (gen stable at 4, sweep 3/3, ch 0, handlers
+fired) -> subsequent hammer runs wedged (immediate drop to zero). **All six
+diffed axes are matched and dclprobe still fails and still poisons: the
+killer is a difference the original diff did not rank.** Flag bisection
+over; two known-unranked differences are next, then the avs_utt morph:
+
+- **Rung F (zero code) -- geometry:** avs-shape ran as 12 segments x 6
+  cycles (72 DCLs); real AVS is 3 x 1000 (3000 DCLs). Segment/program size
+  was never controlled. `--group 1000 --ring 3000` replicates AVS geometry
+  literally.
+- **Rung G (`--pump-before-start`, S7, coded 2026-08-11):** AVS has no
+  moment where isoch objects exist without a serviced run loop (dedicated
+  CFRunLoopRun thread); dclprobe's loop is unserviced from ring build
+  through Start. The flag services it for 2 s in between.
+- Then: avs_utt built on the G5, morphed toward dclprobe (shared mask ptr,
+  valloc vs vm_allocate, UUID, single-thread flow).
+
+Reset discovery still owed: whether a CABLE plug/unplug (true attach/detach,
+unlike a power toggle on a bus-powered PHY) clears the wedge -- if yes,
+per-rung resets are cheap; if no, each rung needs a shutdown-boot.
