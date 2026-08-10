@@ -844,14 +844,30 @@ extern "C" void LockCallbackThunk(void* refcon, IOReturn completionStatus) {
                 // Raw wire image back out, mirroring the submit side (see
                 // Lock()'s operand comment): the kernel copies the lock
                 // response payload verbatim (IOFWCompareAndSwapCommand.cpp
-                // gotPacket, :460), the native (non-Rosetta) completion
-                // path stores those quadlets untouched
-                // (IOFireWireLibCommand.cpp CommandCompletionHandler), and
-                // Locked64 reads them as a UInt64 memory image -- so
-                // oldValue's BYTES are already the big-endian wire bytes.
-                // memcpy them out; a host->BE re-encode would byte-reverse
-                // the response on little-endian hosts.
+                // gotPacket, :460), so the two response quadlets reach the
+                // userlib in wire order. What Locked64 then hands us is
+                // VERSION-dependent -- the modern userlib (4.8.3, the 10.15
+                // target) casts the quadlet pair as a memory image
+                // (`*(UInt64*)lockInfo.value`), while the PPC-era userlib
+                // composes a NUMBER from them (`(value[1]<<32)|value[0]`).
+                // The two agree on little-endian hosts (the image cast IS
+                // that numeric composition there) and diverge only on
+                // big-endian -- where only the PPC-era userlib ever shipped.
+                // So: memcpy gives the wire bytes on every little-endian
+                // host regardless of userlib vintage, and on big-endian the
+                // memcpy'd number has its 32-bit halves swapped relative to
+                // the wire -- swap them back. Both behaviors are
+                // runtime-verified: 10.15 M2-E round two (memcpy exact), and
+                // the G5 M2-E PPC round, where the un-swapped readback
+                // decoded kOwnerNoOwner as 0x00000000ffff0000 and made the
+                // tool refuse (and leak) a claim that had actually succeeded
+                // on the wire.
                 std::memcpy(oldValueBE.data(), &oldValue, 8);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+                for (int i = 0; i < 4; ++i) {
+                    std::swap(oldValueBE[i], oldValueBE[i + 4]);
+                }
+#endif
                 responseBytes = std::min<uint32_t>(8, ctx->responseLength);
                 if (!(*ctx->command)->DidLock(ctx->command)) {
                     status = AsyncStatus::kLockCompareFail;

@@ -1350,3 +1350,62 @@ polarities (r3p1), suspended-device robustness (r3p2 fix), inbound
 notifications + mutating op (r3p3). Remaining in M2-E: the 10.6/PPC
 regression rerun only (byte-identical bar for the non-mutating path;
 `--toggle-rate` expected to pass there too). Then M2-F docs closure.
+
+---
+
+## M2-E round four (2026-08-10, 10.6/PPC G5): big-endian `Locked64` readback bug + claim leak — root-caused, FIXED
+
+Three G5 runs, decoded:
+
+**Run 1**: pre-claim owner read `0xffff000000000000` correctly (read
+path ✓ on PPC), then `OWNER already claimed by 0x00000000ffff0000 --
+not ours, refusing`. That branch only runs when the CAS reported
+`DidLock` TRUE — **the claim had actually succeeded on the wire** and
+the *readback* decoded wrong: `0x00000000ffff0000` is `kOwnerNoOwner`
+with its 32-bit halves swapped. The tool, misreading the old value,
+refused ownership it held and **skipped the exit release — leaking the
+claim**.
+
+**Runs 2/3** confirm both halves of that diagnosis: pre-claim owner
+now reads `0xffc0000100000000` — our claim value from run 1,
+**byte-perfect**, which simultaneously proves (a) the leak and (b) that
+the PPC submit side wrote exactly the right 64-bit value (the CAS
+byte-order fix is correct on big-endian too). The claim CAS then
+correctly fails `lock_compare_fail` (register ≠ NO_OWNER), but the
+tool had no recovery path, so the device stayed wedged.
+
+**Root cause of the halves-swap — userlib VERSION divergence, visible
+only on big-endian.** The kernel delivers the two response quadlets in
+wire order on every version. The modern userlib (4.8.3, the 10.15
+target) composes `Locked64`'s result as a memory image
+(`*(UInt64*)lockInfo.value`); the PPC-era userlib composes a *number*
+(`(value[1]<<32)|value[0]`). On little-endian the two formulas produce
+the same bit pattern (the image cast IS that numeric composition
+there), so 10.15 was correct with a plain memcpy; on big-endian —
+where only the PPC-era userlib ever shipped — the memcpy'd number has
+its halves swapped relative to the wire. Verified arithmetically
+against the observed value: `(0x00000000<<32)|0xffff0000` stored
+big-endian → `00 00 00 00 ff ff 00 00` → decodes as
+`0x00000000ffff0000`. Exact match.
+
+Fixes:
+1. `FireWireLibBusImpl.cpp` LockCallbackThunk, 64-bit arm: after the
+   memcpy, swap the two 4-byte halves under
+   `__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__` — correct for every real
+   deployment (LE any-vintage: memcpy alone; BE: only the PPC-era
+   userlib exists). 32-bit arm untouched (single quadlet, no halves).
+2. `legacydice`: Linux's already-registered tolerance
+   (`register_notification_address`, dice-transaction.c:191-196) — if
+   the pre-claim owner already equals the value we'd write (same
+   node + address: it routes to us), reassert by CAS'ing from that
+   value instead of `kOwnerNoOwner`. The exit release then restores
+   `kOwnerNoOwner`, **un-wedging a leaked device without a power
+   cycle** — including the Weiss in its current state.
+
+G5 retest expectations (rebuilt binary, no power cycle needed): run 1
+prints `pre-claim owner already routes to us -- reasserting a stale
+claim`, claims, `--toggle-rate` should PASS (notification path on
+big-endian), exit release restores; run 2 pre-claim owner reads
+`kOwnerNoOwner` again — proving release + the readback fix in one
+line. 10.15 is unaffected (the BE branch compiles out; rerun once for
+form).

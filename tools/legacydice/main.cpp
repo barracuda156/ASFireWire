@@ -289,10 +289,24 @@ void RunDiceControl(FireWireLibBusImpl& bus, Discovery::DeviceRegistry& registry
     const ASFW::Async::FWAddress ownerAddress =
         DICE::MakeDICEAddress(sections.global.offset + DICE::GlobalOffset::kOwnerHi);
 
+    // Linux tolerance (register_notification_address, dice-transaction.c:
+    // 191-196, "The address seems to be already registered"): a pre-claim
+    // owner equal to the value we are about to write means the register
+    // already routes notifications to this node+address -- e.g. a prior run
+    // that claimed successfully but exited without its release (the G5
+    // Locked64 readback bug caused exactly that leak). Reassert by CAS'ing
+    // from that value instead of kOwnerNoOwner; the exit release then
+    // restores kOwnerNoOwner and un-wedges the device without a power cycle.
+    const uint64_t expectedOwner =
+        (global.owner == ownerValue) ? ownerValue : DICE::kOwnerNoOwner;
+    if (expectedOwner == ownerValue) {
+        std::printf("  pre-claim owner already routes to us -- reasserting a stale claim\n");
+    }
+
     done = false;
     ASFW::Async::AsyncStatus casStatus{};
     uint64_t previousOwner = 0;
-    (void)io.CompareSwap64BE(ownerAddress, DICE::kOwnerNoOwner, ownerValue,
+    (void)io.CompareSwap64BE(ownerAddress, expectedOwner, ownerValue,
                              [&](ASFW::Async::AsyncStatus status, uint64_t previous) {
                                  casStatus = status;
                                  previousOwner = previous;
