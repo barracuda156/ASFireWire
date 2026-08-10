@@ -150,11 +150,15 @@ class DclProbe {
     /// Channel number the AllocatePort handler saw; 0xFFFFFFFF until called.
     /// The first direct visibility into which channel the kernel picked.
     uint32_t RemoteChannel() const;
+    /// Speed the AllocatePort handler saw (IOFWSpeed: 0..3 = S100..S800);
+    /// 0xFFFFFFFF until called. Direct visibility into the negotiated
+    /// transmit speed -- the S8 hypothesis instrument.
+    uint32_t RemoteSpeed() const;
 
     /// Bookkeeping targets for the remote-port thunks (main-thread
     /// synchronous calls, not the run loop); public like the other counters.
     void NoteRemoteGetSupported();
-    void NoteRemoteAllocate(uint32_t channel);
+    void NoteRemoteAllocate(uint32_t channel, uint32_t speed);
     void NoteRemoteRelease();
     void NoteRemoteStart();
     void NoteRemoteStop();

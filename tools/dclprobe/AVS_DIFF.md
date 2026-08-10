@@ -553,3 +553,28 @@ GOOD, hacked 10.6 GOOD, genuine 10.15 untested with an Apple client
 everywhere -- the sole remaining suspect is whatever unranked difference
 rungs F/G and the avs_utt morph will isolate. Both PPC benches are now valid
 for the bisect (10.5.8/system gcc or hacked 10.6/MacPorts gcc).
+
+### Rung F result + the S8 hypothesis (2026-08-11)
+
+Rung F (exact AVS geometry, 3x1000, sweep 100/100 accepted): DEAD, and the
+wedge again survived a device attach (Weiss plug-in did not restore the
+hammer; reboot required). Geometry is exonerated.
+
+**S8 -- transmit speed, the unranked difference with the highest surviving
+prior:** dclprobe hardcoded kFWSpeedMaximum as the channel preference, which
+negotiates to the TALKER's hardware maximum. The G5's Shasta is FW800 -> 
+every dclprobe run there transmitted at S800. The working hammer runs at
+S400 (visible in its UI); AVS defaults to S100. FW800-capable controllers
+on the mini mean the S800 corner was likely exercised on every rig, every
+run, since day one -- and no Apple NuDCL client ever transmits above S400.
+A barely-tested S800 IT path that neither arms nor tears down cleanly would
+explain both the universal park and the poison. Coded: `--speed N` (0..3 =
+S100..S800) pins the channel preference, and the AllocatePort handler's
+speed is now captured and printed in every report ("allocated channel: N at
+speed Sxxx") -- so the next run confirms the negotiated speed retroactively
+for the whole record, whatever its outcome.
+
+Next rung (fresh boot): full replica + `--speed 2`. If it transmits, the
+whole saga reduces to "never ask AppleFWOHCI for S800 userspace isoch" --
+an ASFW design note, not a blocker. If it parks at a confirmed S400, S7
+(--pump-before-start) is next, then the avs_utt morph.

@@ -182,6 +182,10 @@ void PrintUsage(const char* argv0) {
         "                     build and start -- AVS's run loop is serviced\n"
         "                     continuously by a dedicated thread across that\n"
         "                     span; dclprobe's is otherwise not\n"
+        "  --speed N          S8: pin the channel speed, 0..3 = S100..S800.\n"
+        "                     Default negotiates the talker's hardware max --\n"
+        "                     S800 on FW800 controllers, a speed no known-good\n"
+        "                     NuDCL client transmits at (hammer: S400)\n"
         "  --help\n",
         argv0);
 }
@@ -256,6 +260,9 @@ bool ParseArgs(int argc, char** argv, Options& opts, bool& wantHelp) {
             opts.isoch.noOpen = true;
         } else if (arg == "--pump-before-start") {
             opts.isoch.pumpBeforeStart = true;
+        } else if (arg == "--speed" && hasNext) {
+            if (!ParseUInt(argv[++i], opts.isoch.speedCode)) return false;
+            if (opts.isoch.speedCode > 3) return false;
         } else if (arg == "--settle" && hasNext) {
             if (!ParseUInt(argv[++i], opts.settleSeconds)) return false;
         } else {
@@ -608,8 +615,11 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long>(probe.RemoteStopCalls()),
                     static_cast<unsigned long>(probe.RemoteReleaseCalls()));
         if (probe.RemoteChannel() != 0xFFFFFFFFu) {
-            std::printf("  allocated channel:     %lu\n",
-                        static_cast<unsigned long>(probe.RemoteChannel()));
+            const char* speedNames[4] = {"S100", "S200", "S400", "S800"};
+            const uint32_t spd = probe.RemoteSpeed();
+            std::printf("  allocated channel:     %lu at speed %s\n",
+                        static_cast<unsigned long>(probe.RemoteChannel()),
+                        spd < 4 ? speedNames[spd] : "?");
         }
     }
     if (opts.isoch.avsShape) {

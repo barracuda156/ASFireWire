@@ -82,6 +82,13 @@ struct IsochConfig {
                                   ///< runs CONTINUOUSLY while isoch objects
                                   ///< are created/started; dclprobe's is
                                   ///< otherwise unserviced across that span.
+    uint32_t speedCode;           ///< S8: channel preferred speed, 0..3 =
+                                  ///< S100..S800. Default 0xFFFFFFFF =
+                                  ///< kFWSpeedMaximum, which negotiates to the
+                                  ///< TALKER's hardware max -- S800 on FW800
+                                  ///< controllers, a corner no Apple NuDCL
+                                  ///< client ever transmits at (hammer: S400,
+                                  ///< AVS default: S100).
 
     IsochConfig();
 };

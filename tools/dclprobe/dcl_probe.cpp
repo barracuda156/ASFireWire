@@ -73,6 +73,7 @@ struct DclProbe::Impl {
     uint32_t remoteStartCalls;
     uint32_t remoteStopCalls;
     uint32_t remoteChannel;
+    uint32_t remoteSpeed;
 
     IsochConfig config;
     uint32_t framesPerPacket;
@@ -106,6 +107,7 @@ struct DclProbe::Impl {
           remoteStartCalls(0),
           remoteStopCalls(0),
           remoteChannel(0xFFFFFFFFu),
+          remoteSpeed(0xFFFFFFFFu),
           framesPerPacket(0),
           deviceOpen(false),
           channelAllocated(false),
@@ -183,10 +185,11 @@ extern "C" IOReturn DclProbeRemoteGetSupportedThunk(
 }
 
 extern "C" IOReturn DclProbeRemoteAllocateThunk(
-    IOFireWireLibIsochPortRef interface, IOFWSpeed /*maxSpeed*/, UInt32 channel) {
+    IOFireWireLibIsochPortRef interface, IOFWSpeed maxSpeed, UInt32 channel) {
     DclProbe* self = static_cast<DclProbe*>((*interface)->GetRefCon(interface));
     if (self != 0) {
-        self->NoteRemoteAllocate(static_cast<uint32_t>(channel));
+        self->NoteRemoteAllocate(static_cast<uint32_t>(channel),
+                                 static_cast<uint32_t>(maxSpeed));
     }
     return kIOReturnSuccess;
 }
@@ -752,12 +755,25 @@ bool DclProbe::StartTransmit(std::string& error) {
         (*impl_->remote)->SetStopHandler(impl_->remote, &DclProbeRemoteStopThunk);
     }
 
+    // S8: preferred channel speed. Default kFWSpeedMaximum lets the userlib
+    // negotiate up to the TALKER's hardware maximum -- S800 on FW800
+    // controllers (G5 Shasta, FW800 minis), a speed no known-good NuDCL
+    // client ever transmits at (IsocHammer: S400, AVS default: S100).
+    // --speed pins it: 0..3 = kFWSpeed100MBit..kFWSpeed800MBit.
+    IOFWSpeed prefSpeed = kFWSpeedMaximum;
+    switch (impl_->config.speedCode) {
+        case 0: prefSpeed = kFWSpeed100MBit; break;
+        case 1: prefSpeed = kFWSpeed200MBit; break;
+        case 2: prefSpeed = kFWSpeed400MBit; break;
+        case 3: prefSpeed = kFWSpeed800MBit; break;
+        default: break; // 0xFFFFFFFF = maximum
+    }
     impl_->channel =
         (*impl_->device)
             ->CreateIsochChannel(impl_->device,
                                  true /* doIrm */,
                                  maxPacketBytes,
-                                 kFWSpeedMaximum,
+                                 prefSpeed,
                                  CFUUIDGetUUIDBytes(kIOFireWireIsochChannelInterfaceID));
     if (impl_->channel == 0) {
         error = "CreateIsochChannel failed";
@@ -961,16 +977,21 @@ uint32_t DclProbe::RemoteChannel() const {
     return impl_ != 0 ? impl_->remoteChannel : 0xFFFFFFFFu;
 }
 
+uint32_t DclProbe::RemoteSpeed() const {
+    return impl_ != 0 ? impl_->remoteSpeed : 0xFFFFFFFFu;
+}
+
 void DclProbe::NoteRemoteGetSupported() {
     if (impl_ != 0) {
         ++impl_->remoteGetSupportedCalls;
     }
 }
 
-void DclProbe::NoteRemoteAllocate(uint32_t channel) {
+void DclProbe::NoteRemoteAllocate(uint32_t channel, uint32_t speed) {
     if (impl_ != 0) {
         ++impl_->remoteAllocateCalls;
         impl_->remoteChannel = channel;
+        impl_->remoteSpeed = speed;
     }
 }
 
