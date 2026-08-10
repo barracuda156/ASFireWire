@@ -1438,3 +1438,12 @@ Remaining before M2-F: one 10.15 form rerun of the `5d8e954` build
 (the BE branch compiles out and the reassert path is dormant on a
 clean device — expect byte-identical output to round three; purely a
 no-regression check).
+
+**Deferred by user decision (2026-08-10): the 10.15 form rerun of the
+`5d8e954` build.** The record on both targets is clear, the risk is
+minimal (the BE branch compiles out on x86_64; the reassert path is
+dormant on a clean device), and re-plugging the Weiss between machines
+is troublesome — it will be needed on the PPC side again after the
+isoch work anyway. TODO: fold the rerun into whichever future 10.15
+session next has the Weiss attached (a plain run + one `--toggle-rate`
+run, expecting byte-identical output to round three).
