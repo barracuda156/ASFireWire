@@ -45,11 +45,13 @@ LEGACY_LIB     = $(LEGACY_LIB_DIR)/libasfwlegacy.a
 # Required by the sources regardless of what the packager passes in.
 # ASFW_LEGACY_HOST swaps <DriverKit/...> for the vendored mock tree (or, for
 # IOReturn/IOTypes, plain IOKit) across the ASFWDriver headers this pulls in
-# -- see BUILD_PLAN.md Phase B. -I tests/mocks / -I ASFWDriver/Testing match
+# -- see BUILD_PLAN.md Phase B. -I legacy/mockroot (DriverKit-only mock
+# view; never -I tests/mocks, whose sibling shims shadow real SDK
+# headers on target) / -I ASFWDriver/Testing match
 # legacy/Makefile's own include path exactly, for the same reasons (see that
 # Makefile's comment on the LEGACY_CXXFLAGS line).
 DICE_CXXFLAGS = -std=$(CXXSTD) -Wall -Wextra -DASFW_LEGACY_HOST \
-                -I$(ASFW_ROOT)/tests/mocks -I$(ASFW_ROOT) \
+                -I$(ASFW_ROOT)/legacy/mockroot -I$(ASFW_ROOT) \
                 -I$(ASFW_ROOT)/ASFWDriver/Testing
 # CoreFoundation for the CFPlugIn interfaces, IOKit for IOFireWireLib itself.
 DICE_LDLIBS = -framework CoreFoundation -framework IOKit

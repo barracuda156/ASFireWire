@@ -42,7 +42,10 @@ include sources.mk
 # Required by the sources regardless of what the packager passes in.
 # ASFW_LEGACY_HOST swaps <DriverKit/...> for the vendored mock tree (or, for
 # IOReturn/IOTypes, plain IOKit) across the ASFWDriver headers this pulls in
-# -- see BUILD_PLAN.md Phase B. -I tests/mocks resolves the mock tree; -I
+# -- see BUILD_PLAN.md Phase B. -I legacy/mockroot resolves <DriverKit/...>
+# to the vendored mock tree WITHOUT exposing tests/mocks' sibling shims
+# (libkern/, mach/, os/), which would shadow the real macOS SDK headers
+# on target (see Async/Legacy/README.md's mock-shadowing note); -I
 # $(ASFW_ROOT) is the repo root. The sources themselves use only "../"-
 # relative quote-includes (verified by a full closure walk from the
 # sources.mk roots -- zero unresolved quote-includes), but B1's mode
@@ -54,7 +57,7 @@ include sources.mk
 # with no relative path, same as the CMake host-test build's
 # ${ASFW_DRIVER_DIR}/Testing include dir -- without it those includes fail.
 LEGACY_CXXFLAGS = -std=$(CXXSTD) -Wall -Wextra -DASFW_LEGACY_HOST \
-                  -I$(ASFW_ROOT)/tests/mocks -I$(ASFW_ROOT) \
+                  -I$(ASFW_ROOT)/legacy/mockroot -I$(ASFW_ROOT) \
                   -I$(ASFW_ROOT)/ASFWDriver/Testing
 
 # LDFLAGS has no effect on this target (ar does not link) -- kept as a `?=`

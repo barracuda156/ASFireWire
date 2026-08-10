@@ -48,7 +48,7 @@ DCLPROBE_DIR   = ../dclprobe
 # reasoning as tools/legacydice/Makefile's DICE_CXXFLAGS (ASFW_LEGACY_HOST +
 # the mocks include path, see BUILD_PLAN.md Phase B).
 AUDIO_CXXFLAGS = -std=$(CXXSTD) -Wall -Wextra -DASFW_LEGACY_HOST \
-                 -I$(ASFW_ROOT)/tests/mocks -I$(ASFW_ROOT) \
+                 -I$(ASFW_ROOT)/legacy/mockroot -I$(ASFW_ROOT) \
                  -I$(ASFW_ROOT)/ASFWDriver/Testing
 # CoreFoundation for the CFPlugIn interfaces, IOKit for IOFireWireLib itself.
 AUDIO_LDLIBS = -framework CoreFoundation -framework IOKit

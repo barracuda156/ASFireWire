@@ -388,15 +388,20 @@ real platform headers, `os_log` to a stderr shim (10.6 predates
 `<os/log.h>`, which appeared in 10.12). Full per-primitive table and the
 reasoning behind each mapping is `BUILD_PLAN.md`'s Phase B ("B1 output").
 
-**Tarball packaging rule.** When shipping a source tarball for one of the
-legacy targets, include only `tests/mocks/DriverKit/` from the mock tree —
-**not** the whole `tests/mocks/`. The other mock subdirs (`libkern/`,
-`mach/`, `os/`) are Linux-host shims built to shadow the real macOS SDK on
-this repo's CI/CMake host; on an actual macOS target with `-Itests/mocks`
-on the path they instead shadow the *real* SDK headers those subdirs
-duplicate (first hit: `<libkern/OSByteOrder.h>` resolving to a shim lacking
+**Mock shadowing (was: tarball packaging rule).** `tests/mocks/` contains,
+besides the `DriverKit/` mock the legacy build needs, Linux-host shims
+(`libkern/`, `mach/`, `os/`) built to shadow the real macOS SDK on this
+repo's CI/CMake host. On an actual macOS target with `-Itests/mocks` on the
+path they instead shadow the *real* SDK headers those subdirs duplicate
+(first hit: `<libkern/OSByteOrder.h>` resolving to a shim lacking
 `OSHostByteOrder`, breaking `CFByteOrder.h`). Found packaging the first E2
-source tarball for the 10.15 run.
+source tarball for the 10.15 run; originally handled by a packaging rule
+("ship only `tests/mocks/DriverKit/`"), which the M2.5 D-loop promptly
+tripped over with a full-repo archive. **Fixed structurally since then:**
+every legacy Makefile now uses `-I legacy/mockroot`, a directory whose only
+entry is a `DriverKit` symlink into `tests/mocks/DriverKit` — the sibling
+shims are never on a legacy include path, and full-repo `git archive`
+tarballs are safe to ship as-is.
 
 ## Runtime-verified
 
