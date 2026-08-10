@@ -1210,3 +1210,20 @@ the address-space → mailbox path has still never fired.
    waits on, `dice-stream.c:92`) — proves the notification path
    end-to-end.
 3. 10.6/PPC rerun as the byte-identical regression guard.
+
+### Round three, part 1 (2026-08-10, same rig, same binary): exit release VERIFIED
+
+Plain rerun of `legacydice` (still `1856850`, generation stayed 974 —
+no bus reset between runs). Pre-claim `Owner:` read `0xffff000000000000`
+(`kOwnerNoOwner`) — **run two's exit release worked.** That release is
+itself a CAS whose *expected* value is the nonzero claimed owner
+(`0xffc0000100000000` → `kOwnerNoOwner`), so the 64-bit CAS is now
+proven on the wire in both compare polarities: NO_OWNER-expected
+(claim, twice) and nonzero-expected (release). The fresh claim then
+succeeded again — full claim → release → reclaim cycle green. Nothing
+about the 64-bit lock path remains unverified on 10.15.
+
+Still open: notification stimulus (`--watch 30` + external clock cable
+plug/unplug during the window — 0 notifications on a stimulus-free
+5 s watch is expected and proves nothing either way), and the 10.6/PPC
+byte-identical regression rerun.
