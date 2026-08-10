@@ -478,3 +478,15 @@ D. Drop --dcl-flags -> hammer.
 E. Drop --no-open -> hammer.
 Each rung yields two bits: (transmits?, wedges-hammer?). The wedge bit may
 identify the poisoner even where the transmit bit is ambiguous.
+
+### Self-listen answered (fw_callbacks.png): NO — viewer void for same-node use
+
+IsocHammer at 7,999.94 callbacks/s (cycle-locked, ch 0, S400) while
+IsocViewer on the SAME controller ("Apple Shasta") scans all 64 channels and
+finds None: this OHCI does not deliver its own transmitted isoch packets to
+its IR side. Every same-node viewer silence in the record is void as
+evidence. Corollary worth more than the viewer: ~8000/s callbacks prove the
+kernel completion path (the one that also writes DCL timestamps) works
+perfectly on 10.5.8 when a program truly executes — so dclprobe's own
+timestamps/callbacks are valid oracles for the bisect, and the viewer is
+dropped from the protocol entirely.
