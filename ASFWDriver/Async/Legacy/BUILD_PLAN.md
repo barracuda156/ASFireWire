@@ -868,6 +868,132 @@ an S400 world (the Weiss INT_202 is `linkSpd=2`).
 attached (device-side receive validation), and integrating the design into
 ASFW's legacy AMDTP/audio TX path — the next roadmap step per
 `[[legacy-macos-port]]`, ahead of moving the Weiss back to PPC and then M3.
+**That step is now planned as M2.5 — see "M2.5 plan" below.**
+
+## M2.5 plan — legacy audio TX (`tools/legacyaudio`, drafted 2026-08-10)
+
+**Milestone:** stream host-generated stereo 24-bit audio (test tone) to the
+Weiss INT202's RX stream 0 over a NuDCL ring at S400, audible on its
+AES/SPDIF output, on both legacy targets. This is simultaneously the
+"Weiss end-to-end listen test" still owed from the dclprobe chapter — the
+first time the validated TX design faces a real receiver. Control side
+reuses M2's proven DICE session; transport side reuses the dclprobe design
+package verbatim. NOT in scope: capture (device TX), MIDI payload,
+rates above 48 kHz (DICE dual-wire quirk territory, Linux
+`dice-stream.c:163-171`), CoreAudio/HAL integration, bus-reset stream
+recovery (the tool reports and tears down cleanly; recovery is
+driver-tier work for later).
+
+**Ground facts (verified this session, don't re-derive):**
+- INT202 = DICE model 0x000006, RX stream 0 carries 2 PCM channels at
+  every rate mode (`dice-weiss.c:26-29,69`); MIDI port count read from
+  `RX_NUMBER_MIDI` at runtime (expected 0).
+- Linux stream-start recipe (`dice-stream.c`): select clock rate via
+  `GLOBAL_CLOCK_SELECT` + wait `NOTIFY_CLOCK_ACCEPTED` (proven by
+  `--toggle-rate`) → read RX register params (`RX_NUMBER`/`RX_SIZE`) →
+  allocate isoch channel+bandwidth → write `RX_ISOCHRONOUS = channel` →
+  `GLOBAL_ENABLE = 1` → start packets. Stop: `RX_ISOCHRONOUS = -1`,
+  clear ENABLE (`stop_streams`/`finish_session`). Linux never touches the
+  clock SOURCE bits, only the rate (`select_clock`, `:60-99`).
+- The CIP header is part of the isoch *payload* (our buffer), so DBC/SYT
+  updates are plain buffer writes — the zero-Notify hot path holds at
+  every rate without any header-periodicity constraint on ring length.
+- SYT generation and the blocking data/empty pattern come from ONE
+  machine: `calculate_syt_offset` (`amdtp-stream.c:410-446`; a cycle
+  whose returned offset is `>= TICKS_PER_CYCLE` is an empty packet —
+  `pool_blocking_data_blocks`). Per-data-packet delta is exactly
+  `24576000 * SYT_INTERVAL / rate` ticks (4096 @48k, ~4458.04 @44.1k via
+  the 147-phase machine). Transfer delay: `TRANSFER_DELAY_TICKS 0x2e00`
+  minus one cycle, plus one SYT_INTERVAL worth of ticks in blocking mode
+  (`amdtp-stream.c:29,288-292`). Blocking empty packets carry
+  `FDF=0xFF, SYT=0xFFFF` and the DBC of the *next* data packet.
+- All IEC61883/AM824 primitives needed are pure and legacy-clean:
+  `CipHeaderBuilder` (`Audio/Wire/IEC61883/CipHeader.cpp`), `DbcCounter`,
+  `SytFormatter`, header-only `AM824Encoder` (its `<DriverKit/IOLib.h>`
+  include resolves via the B1 mocks seam). The dext's
+  `AmdtpTxPacketizer` is NOT reused — it is coupled to the dext's
+  timeline/direct-binding runtime; both packetizers compose the same
+  IEC61883 primitives, which stay single-sourced.
+
+**Frozen design decisions:**
+1. **New tool `tools/legacyaudio`**, not an extension of `legacydice`
+   (M2 stays closed). Discovery + owner claim + notification space +
+   clock-select machinery copied from `legacydice`'s proven composition.
+2. **Transport component `ASFWDriver/Isoch/Legacy/NuDclTxRing.{hpp,cpp}`**
+   (mirrors the `Async/Legacy/` backend precedent), payload-opaque per
+   the layer-boundary rule: it carries per-slot byte lengths, buffers,
+   timestamps and lifecycle, and knows nothing of CIP/audio. Built from
+   the proven dclprobe recipe: closed ring (single branch last→first),
+   `kNuDCLDynamic|kNuDCLUpdateBeforeCallback` + update-list {self} +
+   timestamp ptr on EVERY DCL (stamps are the hot path's progress
+   oracle), group-boundary callbacks for liveness only, remote listener
+   port (AVS shape, channel/speed capture), immediate start, force-stop
+   handler + generation surface. **S400 pinned at `CreateIsochChannel` —
+   never `kFWSpeedMaximum`** (the S8 postmortem). Shares the backend's
+   device interface via a new narrow
+   `FireWireLibBusImpl::DeviceInterface()` getter — guarantees the ring
+   rides the same controller that discovered the device (the mini's
+   two-controller lesson), and adds the isoch callback dispatcher to the
+   same run loop.
+3. **dext build protection:** `project.yml` ASFWDriver target gets an
+   `"**/Legacy/**"` source exclude — closes the outstanding
+   dext-regression concern for `Async/Legacy/` and covers
+   `Isoch/Legacy/` from day one. (Legacy dirs contain only
+   IOFireWireLib-backend code by construction.)
+4. **Encoder is tool-local** (`tools/legacyaudio/amdtp_tx_encoder.*`),
+   composing the shared IEC61883/AM824 primitives: the Linux SYT machine
+   ported faithfully (cited), DBC via `DbcCounter`, CIP words via
+   `CipHeaderBuilder`, samples via `AM824Encoder`, sine source. The SAME
+   SYT-machine instance run at build time yields the per-slot data/empty
+   pattern (hence per-slot payload sizes handed to the ring) and at run
+   time yields the headers — one source of truth, no drift. Ring length
+   is validated as a whole number of cadence periods by running the
+   machine one ring lap and asserting state closure (abort if not).
+5. **Start order (deliberate deviation from Linux, recorded):** ring
+   starts BEFORE the device is enabled. Prefill carries real data with
+   `SYT=NO_INFO`; after the first stamps land (≤1 ring lap), the filler
+   locks the slot→cycle mapping and writes real SYT; only then
+   `RX_ISOCHRONOUS` + `GLOBAL_ENABLE` are written. The device joins a
+   fully-formed stream and never sees the unsynced prefill (Linux
+   enables first and relies on receiver tolerance — we get the cleaner
+   order for free in a single process).
+6. **Clock source policy:** default leaves the source bits alone
+   (Linux-faithful; INT202 idles on Internal). `--source arx1` selects
+   ARX1 (sync-to-stream) for the run when
+   `CLOCK_CAP_SOURCE_ARX1` (0x01000000) is capped, restoring the
+   original select on exit. First E-round runs BOTH and compares
+   `EXT_STATUS` lock/slip bits — the wire decides which mode this
+   device wants; neither is assumed.
+7. **DICE writes** ride `ProtocolRegisterIO::WriteQuadBE` directly
+   (the `--toggle-rate` pattern); RX register addresses composed from
+   `GeneralSections.rxStreamFormat.offset` + `RxStreamOffset::*`
+   (`DICETypes.hpp:466-473`). Teardown order: filler stopped →
+   `RX_ISOCHRONOUS=-1` → `GLOBAL_ENABLE=0` → ring stop/release →
+   restore clock select (if changed) → OWNER release → unregister
+   notification space (the M2-B release-before-unregister rule).
+8. **RT filler** reuses `tools/dclprobe/rt_thread.{hpp,cpp}` by
+   reference from the legacyaudio Makefile (dclprobe stays frozen and
+   standalone; legacyaudio may point at its files, not vice versa).
+   750 µs cadence, fill horizon = stamps-derived hardware position +
+   safety lead; 48 kHz ring 64 DCLs (8 ms), 44.1 kHz ring 640 (80 ms) —
+   both geometries wire-proven on both targets.
+9. **Rates:** 48 kHz is the milestone bar; 44.1 kHz is a follow-on
+   E-round rung (`--rate 44100`). SFC/FDF: 48k=0x02, 44.1k=0x01.
+10. **Build wiring:** `legacy/sources.mk` += `IEC61883/{CipHeader,
+    DbcCounter,Syt}.cpp` + `Isoch/Legacy/NuDclTxRing.cpp`;
+    `tools/legacyaudio/Makefile` mirrors `legacydice`'s (links
+    `libasfwlegacy.a`); root `Makefile` gains a `legacyaudio` target;
+    encoder gets a host-runnable `make check` (wire_math_test
+    precedent) covering SYT deltas, cadence closure, DBC/empty-packet
+    rules against Linux-derived vectors.
+
+**Phases:** M2.5-A design freeze [FABLE] — this section, DONE. M2.5-B
+transport + M2.5-C encoder + M2.5-D tool/build wiring [FABLE, same
+session — the compose-directly precedent]. M2.5-E compile loop + runtime
+rounds on user hardware (10.15 mini first, then 10.6/PPC; round bar:
+tone audible + `EXT_STATUS` lock + zero slips over a soak; then 44.1k;
+wedge-bit hygiene: record IsocHammer or repeat-run health after rounds).
+M2.5-F docs closure (tool README + trail, F1/F2 split).
 
 ## Ground Rules for Sonnet sessions
 

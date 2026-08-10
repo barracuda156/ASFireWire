@@ -1,7 +1,9 @@
-# legacy/sources.mk -- the M1+M2 link set for the legacy-port build.
+# legacy/sources.mk -- the M1+M2+M2.5 link set for the legacy-port build.
 #
 # Maintained BY HAND per ASFWDriver/Async/Legacy/BUILD_PLAN.md tasks A1 (M1
-# set) and M2-A (DICE control additions); the authoritative exclusion tables
+# set), M2-A (DICE control additions) and the "M2.5 plan" (audio TX: the
+# NuDCL transmit ring + the pure IEC61883 framing primitives its tool-side
+# encoder composes); the authoritative exclusion tables
 # live there -- read them before adding or removing anything. Paths are
 # relative to the repository root. Keep alphabetical. Every .cpp here is in
 # the verified include closure of the milestone roots (ConfigROM scan +
@@ -31,7 +33,11 @@ LEGACY_SOURCES := \
   ASFWDriver/Async/Legacy/FireWireLibBusImpl.cpp \
   ASFWDriver/Async/Legacy/TopologyManagerIRMStub.cpp \
   ASFWDriver/Audio/Protocols/DICE/Core/DICETransaction.cpp \
+  ASFWDriver/Audio/Wire/IEC61883/CipHeader.cpp \
+  ASFWDriver/Audio/Wire/IEC61883/DbcCounter.cpp \
+  ASFWDriver/Audio/Wire/IEC61883/Syt.cpp \
   ASFWDriver/Bus/Role/RolePolicy.cpp \
+  ASFWDriver/Isoch/Legacy/NuDclTxRing.cpp \
   ASFWDriver/ConfigROM/Parse/ConfigROMParser.cpp \
   ASFWDriver/ConfigROM/Remote/ROMReader.cpp \
   ASFWDriver/ConfigROM/Remote/ROMScanSession.cpp \

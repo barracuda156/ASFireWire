@@ -103,3 +103,7 @@ __pycache__/
 /mcp_log_query.json
 /mcp_log_query_latest.json
 /captures/**/*.json
+
+# Legacy-tool build artifacts (built by the tool Makefiles; never committed)
+/tools/legacyaudio/encoder_test
+/tools/*/[a-z_]*.o

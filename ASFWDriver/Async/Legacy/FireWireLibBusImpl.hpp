@@ -67,6 +67,16 @@ class FireWireLibBusImpl final : public IFireWireBus, public IInboundAddressSpac
     /// this backend deliberately has no access to.
     [[nodiscard]] std::vector<uint8_t> DiscoveredRemoteNodes() const;
 
+    /// The local node's IOFireWireLibDeviceRef, returned as void* because
+    /// Apple types can't appear in this header. Borrowed, valid between
+    /// Open() and Close(); nullptr outside that window. Consumed by
+    /// Isoch/Legacy/NuDclTxRing so isoch rides the SAME controller this
+    /// backend bound (a multi-controller Mac has independent buses -- see
+    /// Open()'s multi-controller note). Not part of IFireWireBus: it is an
+    /// IOFireWireLib-backend-to-IOFireWireLib-transport handoff, meaningless
+    /// to the OHCI stack and to mocks.
+    [[nodiscard]] void* LocalDeviceInterface() const;
+
     // IFireWireBusOps
     AsyncHandle ReadBlock(FW::Generation generation, FW::NodeId nodeId, FWAddress address,
                           uint32_t length, FW::FwSpeed speed,

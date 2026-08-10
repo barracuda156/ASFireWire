@@ -1174,6 +1174,13 @@ std::vector<uint8_t> FireWireLibBusImpl::DiscoveredRemoteNodes() const {
     return nodes;
 }
 
+void* FireWireLibBusImpl::LocalDeviceInterface() const {
+    if (impl_ == nullptr || !impl_->opened) {
+        return nullptr;
+    }
+    return static_cast<void*>(impl_->local.device);
+}
+
 // --------------------------------------------------------------------- ops
 
 AsyncHandle FireWireLibBusImpl::ReadBlock(FW::Generation generation, FW::NodeId nodeId,
