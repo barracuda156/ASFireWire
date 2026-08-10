@@ -47,13 +47,20 @@ runtime-verified `FireWireLibBusImpl` backend on the two legacy targets
   so it's a "nice to have" behind the audio work, not a value driver.
   Ordering: M2 (DICE control) → audio streaming (isoch un-park) → M3.
 - **End goal on record (user, 2026-08-09): audio streaming.** Isoch
-  stays parked per `tools/dclprobe/README.md` (do not restart the NuDCL
-  bisection without a new information source — candidate: Apple FireWire
-  SDK's `AVCVideoServices` as a known-good DCL client, or a bus
-  analyzer), but it is the acknowledged critical path after M2 — DICE
-  control alone does not make sound.
-- **Out of scope:** `Protocols/DV` (isoch; NuDCL transmit is parked per
-  `tools/dclprobe/README.md`), `Bus/`, `Isoch/`, `Hardware/`,
+  transmit was parked pending a new information source; **RESOLVED
+  2026-08-11** — root cause was transmit speed, not program shape (a
+  default `kFWSpeedMaximum` request negotiates to S800 on FW800-class
+  controllers, and `AppleFWOHCI`'s userspace S800 IT path neither arms nor
+  tears down cleanly; pinning S400 with `--speed 2` runs cleanly,
+  cross-platform confirmed on 10.5.8/PPC and 10.15/x86_64). Full trail
+  `tools/dclprobe/AVS_DIFF.md`, design package `tools/dclprobe/README.md`,
+  summary below in "Isoch un-park output". Isoch remains the acknowledged
+  critical path after M2 — DICE control alone does not make sound; next
+  step is legacy AMDTP/audio TX integration, then the Weiss back to PPC,
+  then M3.
+- **Out of scope:** `Protocols/DV` (isoch NuDCL transmit is no longer
+  parked — see `tools/dclprobe/README.md` — but DV itself remains
+  unscheduled and out of M1 scope regardless), `Bus/`, `Isoch/`, `Hardware/`,
   `Controller/` (except type-only headers), `UserClient/`, `Snapshot/`,
   `Diagnostics/` (M1 does not need metrics). `Audio/` is no longer
   wholesale out of scope: M2 pulls `Audio/Protocols/DICE/{Core,TCAT}`
@@ -825,8 +832,42 @@ compare-polarity counts (the third CAS polarity — reassert from a stale
 claim — only ran on the G5; 10.15 never leaked a claim to reassert from).
 No code changed; both files are docs-only. **M2 is closed end-to-end**:
 A through F all done, both targets, full runtime matrix. **NEXT per
-`[[legacy-macos-port]]`: isoch un-park (dclprobe AVS ladder, S1/S3/S4 flags
-not yet coded) returns to the critical path.**
+`[[legacy-macos-port]]`: isoch un-park (dclprobe AVS ladder) — RESOLVED,
+see "Isoch un-park output" below.**
+
+## Isoch un-park output (dclprobe, resolved 2026-08-11)
+
+The NuDCL transmit park referenced throughout M1/M2 as blocking audio
+streaming is resolved. Full round-by-round trail:
+`tools/dclprobe/AVS_DIFF.md`; design summary and verification status:
+`tools/dclprobe/README.md`.
+
+**Root cause:** `dclprobe` requested `kFWSpeedMaximum` as its channel
+preference, which the userlib negotiates to the talker's hardware maximum —
+S800 on the FW800-class controllers on every bench used (G5 Shasta, FW800-era
+minis). No Apple NuDCL client — including `UniversalTransmitter.cpp`, the
+known-good reference this project's AVS bisect ladder replicated
+byte-for-byte — ever transmits above S400, and `AppleFWOHCI`'s userspace
+S800 IT path neither arms nor tears down cleanly; the teardown poisons every
+subsequent isoch client until reboot. That poison is what made a speed bug
+look like a permanent, rig-wide, program-shape park: the entire seven-rung
+structural bisect (S1–S7: start condition, program topology, DCL flags,
+header mask, remote port, session-less open, run-loop pumping) was innocent.
+
+**Fix / confirmed design:** pin S400 (`--speed 2`) — never
+`kFWSpeedMaximum` — through whatever API surface requests transmit speed.
+With S400 pinned, the plain cadence-baked design runs: immediate start, a
+compile-time-closed ring, zero `Notify()` on the hot path, per-packet
+CYCLE_TIMER timestamps free in shared memory on DCLs carrying
+`kNuDCLDynamic | kNuDCLUpdateBeforeCallback`. Root-caused and fully
+characterized on 10.5.8/PPC, then cross-platform confirmed on 10.15/x86_64
+(mini). For ASFW this is a design note, not a limitation — FireWire audio is
+an S400 world (the Weiss INT_202 is `linkSpd=2`).
+
+**Remaining outside this bench:** an end-to-end listen test with the Weiss
+attached (device-side receive validation), and integrating the design into
+ASFW's legacy AMDTP/audio TX path — the next roadmap step per
+`[[legacy-macos-port]]`, ahead of moving the Weiss back to PPC and then M3.
 
 ## Ground Rules for Sonnet sessions
 

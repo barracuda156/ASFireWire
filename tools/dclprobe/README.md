@@ -87,6 +87,19 @@ Start with `--sched-only`. It touches no FireWire resources, so it runs on any
 Mac — including one with no FireWire controller — and answers the question that
 can sink the whole approach on its own.
 
+**`--speed 2` (S400) is mandatory on FW800-class controllers.** The default
+channel-preference speed negotiates to the talker's hardware max; on FW800
+hardware that is S800, and `AppleFWOHCI`'s userspace S800 IT path neither
+arms nor tears down cleanly — the teardown poisons every later isoch client
+until reboot. No Apple NuDCL client ever transmits above S400. See
+"Resolution" below for the full story.
+
+```sh
+./dclprobe --remote-port --speed 2 --update-list --dcl-flags --seconds 15
+                                          # the confirmed design: S400,
+                                          # ratio ~1.0, CYCLE_TIMER stamps
+```
+
 ### The AVS experiment ladder (parked-ring bisect)
 
 The plain probe's ring is accepted end-to-end but never executes, on both
@@ -107,15 +120,27 @@ run that transmits:
                                          # literal-replica convergence
 ```
 
-Status after the 2026-08-10 mini run: **S1–S4 are exonerated** (all dead,
-alone and combined — see `AVS_DIFF.md`'s run-results section, including the
-discovery that `kNuDCLDynamic` gates pre-start Notify acceptance). S5/S6 are
-the live suspects; after them, the rig/OS itself.
+**Resolution (2026-08-11): the entire ladder is exonerated — the killer was
+transmit speed, not program shape.** `dclprobe` defaulted to
+`kFWSpeedMaximum` as its channel-preference speed, which negotiates to the
+talker's hardware maximum — S800 on the FW800-class controllers on both
+benches (G5 Shasta, FW800-era mini). No Apple NuDCL client (including the
+`UniversalTransmitter.cpp` this ladder replicates) ever transmits above S400,
+and `AppleFWOHCI`'s userspace S800 IT path neither arms nor tears down
+cleanly — the teardown poisons every later isoch client until reboot, which
+is what made the park look permanent and rig-wide. `--speed 2` pins S400;
+with it, **the plain, unmodified probe (immediate start, compile-time-closed
+ring, zero Notify) transmits** — S1–S7 were never the problem. Full trail:
+`AVS_DIFF.md`'s "ROOT CAUSE FOUND" / "CHAPTER CLOSED" / "PROBE COMPLETE"
+entries; cross-platform confirmation on 10.15/x86_64 in the "10.15 mini
+confirmation" entry.
 
-The flags are orthogonal and freely composable — that is what makes the bisect
-attributable. S4 (user-header mask shrunk to SY+TAG only, matching AVS) is not
-a flag: it is the new default; `--own-header` claims speed, channel, tcode and
-data_length instead, as the explicit deviation.
+The flags are orthogonal and freely composable — that is what made the bisect
+attributable, even though the true variable turned out to live in channel
+allocation (`AllocatePort` speed), an axis the ladder never ranked. S4
+(user-header mask shrunk to SY+TAG only, matching AVS) is not a flag: it is
+the new default; `--own-header` claims speed, channel, tcode and data_length
+instead, as the explicit deviation.
 
 Notes for reading an `--avs-shape` run:
 
@@ -247,13 +272,37 @@ answered form because each answer generalises to the wider port:
    AVS *never* starts immediately, which promoted this from "kept out of the
    measurement" to prime suspect S1.
 
-Still genuinely open: which ladder rung un-parks the ring (a hardware
-question), and the timestamp encoding (unchanged since v0.1).
+Both items that were still open at the end of the AVS diff are now answered:
 
-`AppleFWOHCI.kext` is closed source and absent from Apple's OSS drops, so the
-DCL-to-descriptor compiler, interrupt coalescing, and exactly when timestamps
-are written relative to transmission cannot be read — only measured. That is
-the irreducible unknown this probe exists to bound.
+- **Which ladder rung un-parks the ring:** none of them — S1–S7 were all
+  exonerated. The real variable was transmit speed, an axis outside the
+  ladder entirely: `dclprobe` defaulted to `kFWSpeedMaximum`, which
+  negotiates to the talker's hardware max (S800 on both benches' FW800-class
+  controllers), and `AppleFWOHCI`'s userspace S800 IT path neither arms nor
+  tears down cleanly — the teardown poisons every later isoch client until
+  reboot. `--speed 2` pins S400 and the plain, unmodified probe transmits.
+  See "Resolution" in the AVS ladder section above, and `AVS_DIFF.md`'s
+  "ROOT CAUSE FOUND" / "CHAPTER CLOSED" entries.
+- **Timestamp encoding:** full `CYCLE_TIMER` (7-bit seconds / 13-bit cycle /
+  12-bit offset), offset cycle-quantized to zero — confirmed by a per-slot
+  lap delta clustering exactly on the ring length, on both 10.5.8/PPC and
+  10.15/x86_64. The OHCI descriptor-style 3-bit-seconds decoding is the
+  wrong row; it never clusters. Timestamps only land on DCLs carrying
+  `kNuDCLDynamic | kNuDCLUpdateBeforeCallback` — an update list alone does
+  not gate them (measured directly on both targets: `--update-list` without
+  `--dcl-flags` stays dark).
+
+The final design package — S400 pinned via `--speed 2` (never
+`kFWSpeedMaximum`), immediate start, a compile-time-closed ring, zero
+`Notify()` on the hot path, and the flag pair above wherever timestamps are
+needed — is cross-platform confirmed: root-caused and fully characterized on
+10.5.8/PPC (`AVS_DIFF.md`'s "PROBE COMPLETE" entry), then confirmed on
+10.15/x86_64 (the "10.15 mini confirmation" entry). `AppleFWOHCI.kext` is
+still closed source, so *why* S800 fails to arm/tear down cleanly and
+*exactly* when timestamps are written relative to transmission remain
+unreadable from source — measured facts, not derivations. What remains
+outside this bench: an end-to-end listen test with the Weiss attached, and
+integrating the design into ASFW's legacy AMDTP/audio TX path.
 
 ## Files
 

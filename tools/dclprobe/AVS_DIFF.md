@@ -676,7 +676,56 @@ stamps; flags are the gate), immediate start fine, zero Notify in steady
 state, per-packet cycle-accurate TX timestamps free in shared memory.
 Scheduling headroom: p99 wake ~15 us vs the 1.33 ms budget.
 
-Remaining outside this bench: 10.15 mini confirmation (--speed 2), Weiss
-end-to-end listen, docs closure (dclprobe README verification section,
-BUILD_PLAN isoch-un-park RESOLVED), optional minimal-gate run
-(--dcl-flags without --update-list) and S800 kernel postmortem.
+### 10.15 mini confirmation (2026-08-10/11): S400 design CONFIRMED cross-platform
+
+Five runs on the genuine 10.15 mini (raw output: `barracuda/dclprobe_mini.txt`),
+all `--speed 2` (S400 confirmed in every run's channel-health line:
+`allocated channel: 0 at speed S400`):
+
+1. `--remote-port --speed 2 --seconds 15` (default shape, no flags): 0
+   packets observed, timestamps dark (raw samples all `0x00000000`),
+   18,755/20,000 callbacks (93.8%). Verdict text: "TRANSMITTING, BUT
+   TIMESTAMPS ARE NOT WRITTEN" — byte-identical conclusion to 10.5.8's
+   default-shape run.
+2. `--update-list --seconds 15`: still 0 observed, timestamps still dark,
+   18,758/20,000 callbacks. Confirms update-list alone does not gate
+   timestamps (10.5.8 characterization run 1, same result).
+3. `--update-list --dcl-flags --seconds 15`: **ratio 1.0004**
+   (120,042/120,000), timestamps land on every slot, CYCLE_TIMER cycle lap
+   clusters exactly on the ring length (min=p50=p99=64, mean=65.5 — the one
+   `max=256` sample is a single outlier, not a second cluster), OHCI
+   descriptor-style lap flat at 0 (the wrong decoding, as expected). One bus
+   reset landed mid-run (gen 6→7, unrelated device activity elsewhere on the
+   bus) and did not disturb the ring — 18,756/20,000 callbacks, ratio still
+   ~1.0. Matches 10.5.8's "ratio 1.0000, stamps on every packet, CYCLE_TIMER
+   lap = 64 exactly" finding, on the second target.
+4. `--update-list --seconds 60` (60 s soak of the dark condition, no
+   `--dcl-flags`): ratio stayed low (0.0156, 7,504/480,000) with lap deltas
+   that do not cluster on 64 (OHCI-style 1,024–4,097; CYCLE_TIMER 0–8,177) —
+   noise, not a timestamp signal, consistent with runs 1–2's dark verdict
+   extended over a longer window. 75,030/80,000 callbacks (93.8%, same ratio
+   as the 15 s runs).
+5. `--rate 44100 --update-list --seconds 30` (no `--dcl-flags`): the 640-DCL
+   / 80 ms cadence ring runs — 39,759/40,000 callbacks (99.4%), matching
+   10.5.8's corresponding 44.1 kHz run (39,746 callbacks) almost exactly.
+   Packet ratio stayed low (0.0031) for the same reason as run 4 — no
+   `--dcl-flags`, so timestamps are dark; this run answers "does the 640-DCL
+   cadence ring transmit on the second target", not "does 44.1 kHz get
+   timestamps" (that combination — `--dcl-flags` at the 44.1 kHz ring size —
+   was not run on either target).
+
+**The entire 10.5.8 design package now holds on 10.15/x86_64 too:** S400
+pinned via `--speed 2`, the `kNuDCLDynamic | kNuDCLUpdateBeforeCallback`
+timestamp gate, full CYCLE_TIMER encoding with ring-length-exact lap
+clustering, and the 640-DCL 44.1 kHz cadence ring, all cross-platform. The
+design is no longer a single-target result.
+
+Not run on the mini (optional, non-blocking — each dimension already has
+independent cross-platform confirmation): `--dcl-flags` combined with
+`--rate 44100`, and a 60 s+ soak with `--dcl-flags` present.
+
+Remaining outside this bench: Weiss end-to-end listen, optional minimal-gate
+run (--dcl-flags without --update-list), the 44.1 kHz + --dcl-flags
+combination, and S800 kernel postmortem. 10.15 mini confirmation: DONE
+(above). Docs closure (dclprobe README verification section, BUILD_PLAN
+isoch-un-park RESOLVED note): DONE, this pass.
