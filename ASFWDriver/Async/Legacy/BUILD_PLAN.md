@@ -617,7 +617,8 @@ section):**
   `NOTIFY_CLOCK_ACCEPTED` is what Linux waits on), 10.6/PPC
   byte-identical regression rerun.**
 
-**Phase M2-F — docs + closure,** same F1/F2 split.
+**Phase M2-F — docs + closure,** same F1/F2 split. **DONE 2026-08-10 — see
+"M2-F output" below.**
 
 ## M2-A output — DICE control file set (frozen 2026-08-09)
 
@@ -786,6 +787,46 @@ assumed. **Not verified**: an actual compile. A plain Linux `g++
 `CoreFoundation` headers at all (not just no DriverKit SDK), so — same as
 every prior M1/M2 Sonnet task — the first real compile on 10.15 or 10.6 is
 the actual test of this code (M2-D).
+
+## M2-F output — docs closure (2026-08-10)
+
+Same F1/F2 split M1 used, done in one session (Sonnet wrote, an independent
+Fable-tier review pass checked every specific claim against `main.cpp`, the
+M2-E trail, and this file before anything was committed — mirroring the
+Sonnet-writes/Fable-reviews precedent from M1's F1/F2, `[[legacy-macos-port]]`
+memory). New `tools/legacydice/README.md` (mirrors `tools/legacyscan/README.md`'s
+structure: what it is, building, running/flags, the OWNER-claim recipe,
+vendor-kext contention, notification-stimulus reasoning, reading the output,
+runtime-verified matrix, one deferred item) plus a "What M2 adds" paragraph
+in `ASFWDriver/Async/Legacy/README.md`'s "Legacy build" section (repo-root
+`make` targets extended to include `legacydice`) — no restatement of the
+round-by-round M2-E trail, which stays the authoritative source, per the
+same rule F1 followed for M1's E2.
+
+Also fixed, found stale during the review: the "Legacy build" section's
+`Protocols/AVC` exclusion note still said "(M2 — needs a pseudo-address-space
+backend surface first)" — true when F1/F2 wrote it (2026-08-09, before the
+same-day roadmap reset that redefined M2 as DICE control and deferred AVC
+indefinitely for lack of hardware). Repointed to the "AVC (deferred,
+unscheduled)" milestone note above, where the ruled-out-approach finding
+actually lives now.
+
+The review pass's fixes (in `tools/legacydice/README.md`, before commit):
+the worst was a vendor-kext-contention example that quoted the wrong branch
+(`OWNER already claimed by ... refusing`, which only fires when a CAS
+*succeeds* with an unexpected previous value — the round-four decode-bug
+signature) where contention actually surfaces as a `lock_compare_fail`
+CAS failure (round one's real output); also `kind=VendorAudio` (not
+`VendorSpecificAudio`), "locked on its internal clock" (not "on ARX1" — r3p3
+prep's correction, this device has no external clock source), the
+discovery-exclusion vs. routing-refusal distinction for a stale device
+(r3p2's three separate fix sites), and the 10.15/10.6 matrix rows'
+compare-polarity counts (the third CAS polarity — reassert from a stale
+claim — only ran on the G5; 10.15 never leaked a claim to reassert from).
+No code changed; both files are docs-only. **M2 is closed end-to-end**:
+A through F all done, both targets, full runtime matrix. **NEXT per
+`[[legacy-macos-port]]`: isoch un-park (dclprobe AVS ladder, S1/S3/S4 flags
+not yet coded) returns to the critical path.**
 
 ## Ground Rules for Sonnet sessions
 

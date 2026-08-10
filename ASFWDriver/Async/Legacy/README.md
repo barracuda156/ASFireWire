@@ -313,19 +313,21 @@ DriverKit dext build (`./build.sh` / `project.yml` / Xcode, see the top-level
 `CLAUDE.md`) and never touches `ASFWDriver.xcodeproj`:
 
 ```sh
-make                     # build libasfwlegacy.a, legacybus_probe, legacyscan
+make                     # build libasfwlegacy.a, legacybus_probe, legacyscan, legacydice
 make legacy              # just the archive
 make legacybus_probe     # just that tool (builds the archive first)
 make legacyscan          # just that tool (builds the archive first)
-make install             # honours DESTDIR and PREFIX for all three
-make clean               # cleans all three
+make legacydice          # just that tool (builds the archive first)
+make install             # honours DESTDIR and PREFIX for all four
+make clean               # cleans all four
 ```
 
 Every tunable is `?=` and propagates from the root Makefile into each
 sub-make (`legacy/Makefile`, `tools/legacybus_probe/Makefile`,
-`tools/legacyscan/Makefile`): `CXX`, `CXXSTD` (default `c++23`), `CXXFLAGS`,
-`CPPFLAGS`, `LDFLAGS`, `LDLIBS`, `ARCHFLAGS`, `PREFIX`, `DESTDIR`. MacPorts-
-style example (from the root Makefile's own header comment):
+`tools/legacyscan/Makefile`, `tools/legacydice/Makefile`): `CXX`, `CXXSTD`
+(default `c++23`), `CXXFLAGS`, `CPPFLAGS`, `LDFLAGS`, `LDLIBS`, `ARCHFLAGS`,
+`PREFIX`, `DESTDIR`. MacPorts-style example (from the root Makefile's own
+header comment):
 
 ```sh
 make CXX=${configure.cxx} CXXFLAGS="${configure.cxxflags}" \
@@ -353,11 +355,27 @@ side of that link line and it silently has no effect.
 transport. Excluded (build-level only, nothing deleted — see
 `[[exclude-dont-delete]]`): all OHCI transport (`Hardware/`, `Isoch/`,
 `Bus/` bus-policy internals, `Async/` minus `Interfaces/`+`Legacy/`),
-local Config ROM staging, SelfID/topology capture, `Protocols/AVC` (M2 —
-needs a pseudo-address-space backend surface first) and `Protocols/SBP2`
-(M3). The full file-by-file reasoning is `BUILD_PLAN.md`'s "A1 output"
-exclusion table — read that before adding or removing anything from
-`legacy/sources.mk` rather than re-deriving it here.
+local Config ROM staging, SelfID/topology capture, `Protocols/AVC`
+(deferred indefinitely — no AVC hardware on the bench; see
+`BUILD_PLAN.md`'s "AVC (deferred, unscheduled)" milestone note for the
+ruled-out raw-address-space approach, kept on record for whenever AVC
+hardware appears) and
+`Protocols/SBP2` (M3, deprioritized — the legacy OS's own storage stack
+already drives SBP-2 disks natively). The full file-by-file reasoning is
+`BUILD_PLAN.md`'s "A1 output" exclusion table — read that before adding or
+removing anything from `legacy/sources.mk` rather than re-deriving it here.
+
+**What M2 adds.** `tools/legacydice` — DICE/TCAT control-plane over the same
+backend, control plane only (no isoch, no stream bring-up, no
+AudioDriverKit). One new `.cpp`,
+`Audio/Protocols/DICE/Core/DICETransaction.cpp` (appended to
+`legacy/sources.mk`), composed directly over `Protocols/Ports/ProtocolRegisterIO`
+and this backend's `IInboundAddressSpacePort` implementation (see "Inbound
+address space" above) — `DeviceProtocolFactory`/`IDeviceProtocol` and the
+stream-coupled `DICEDuplexBringupController`/`DICERestartSession` stay
+excluded, same direct-composition precedent M1 set for `legacyscan`. Full
+scope-fence reasoning: `BUILD_PLAN.md`'s "M2-A output". Usage, the OWNER-claim
+recipe, and the runtime-verified matrix: `tools/legacydice/README.md`.
 
 **The `ASFW_LEGACY_HOST` seam.** A third build mode alongside the DriverKit
 dext and the CMake-test `ASFW_HOST_TEST` mode: it defines `-DASFW_LEGACY_HOST`
