@@ -1315,3 +1315,38 @@ for any additional device-initiated traffic.
 Retest command: `legacydice --toggle-rate` (Weiss ON). Expect two
 `[notify] ... ClockAccepted` lines, two `read-back ... (match)` lines,
 and `toggle-rate: PASS`.
+
+### Round three, part 3 (2026-08-10, 10.15): `--toggle-rate` PASS — notification path proven end-to-end
+
+```
+  -- --toggle-rate: 2 -> 1 -> 2 (rate idx) --
+  [notify] ClockAccepted (raw=0x00000020)
+  toggle-rate target: wrote 0x0000010c, NOTIFY_CLOCK_ACCEPTED=yes, read-back 0x0000010c (match)
+  [notify] ClockAccepted (raw=0x00000020)
+  toggle-rate restore: wrote 0x0000020c, NOTIFY_CLOCK_ACCEPTED=yes, read-back 0x0000020c (match)
+  toggle-rate: PASS (notification path proven end-to-end)
+```
+
+What this single run proves, all firsts:
+- **First device-initiated write ever received in the M2-B inbound
+  address space**: the Weiss wrote `NOTIFY_CLOCK_ACCEPTED` to the
+  kernel-allocated address we claimed OWNER with — handler fired,
+  mailbox published, observer decoded. The full
+  register-space → `TurnOnNotification` → handler →
+  `PublishInboundNotification` chain works.
+- **The space did not wedge after the first notification** — the
+  second `ClockAccepted` arrived and was delivered, which implicitly
+  proves the per-notification `ClientCommandIsComplete` contract
+  (M2-B's "mandatory or the space wedges" note) is being honored.
+- **First mutating op**: `GLOBAL_CLOCK_SELECT` writes take effect on
+  real hardware (both read-backs match), rate cleanly toggled
+  48k → 44.1k → 48k and restored, source bits preserved.
+- The device answers within the Linux-shaped timing (well under the
+  2 s window; Linux budgets 100 ms).
+
+**M2-E runtime matrix on 10.15 is now fully green**: global read +
+decode (r1), OWNER claim via 64-bit CAS (r2), exit release / both CAS
+polarities (r3p1), suspended-device robustness (r3p2 fix), inbound
+notifications + mutating op (r3p3). Remaining in M2-E: the 10.6/PPC
+regression rerun only (byte-identical bar for the non-mutating path;
+`--toggle-rate` expected to pass there too). Then M2-F docs closure.
