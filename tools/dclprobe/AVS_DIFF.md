@@ -348,3 +348,15 @@ Next instruments:
 2. The legacydice stream-enable extension (above) with the Weiss attached,
    on either rig — still the only way to validate IsocViewer and observe
    cycle-start liveness.
+3. **Official 10.5.8 control (user proposal, 2026-08-11):** the user also
+   has genuine Leopard 10.5.8 — the era-correct official OS this stack
+   demonstrably worked on. Running the SAME prebuilts there (they target
+   10.4+) separates hacked-10.6 quirks from everything else on the PPC
+   side: hammer RUNS on 10.5.8 → hacked build implicated for the G5 park
+   AND a live known-good transmitter exists (validate IsocViewer +
+   self-listen immediately, then build dclprobe there — reverse-bisect on
+   PPC becomes possible); hammer PARKS on official 10.5.8 on the same
+   hardware → the hacked-build theory collapses and something
+   deeper/common is implicated. dclprobe/avs_utt build there with
+   `CXXSTD=gnu++98` and the system toolchain (dclprobe deliberately avoids
+   C++11-only constructs; report compile errors as a normal D-loop round).
