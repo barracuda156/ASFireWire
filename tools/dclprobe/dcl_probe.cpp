@@ -8,6 +8,7 @@
 #include <cstring>
 #include <vector>
 
+#include <AvailabilityMacros.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOCFPlugIn.h>
 #include <IOKit/IOKitLib.h>
@@ -446,11 +447,27 @@ bool DclProbe::BuildRing(const IsochConfig& config, std::string& error) {
                                      statusBytes + overrunBytes + payloadTotal,
                                  4096);
 
+    // posix_memalign arrived in 10.6. Pre-10.6 (official 10.5.8) falls back
+    // to valloc: page-aligned like the posix_memalign(4096) call, freeable
+    // with plain free() (the destructor's std::free stays valid), and as old
+    // as the platform. Raw 1060 on purpose -- the 10.5 SDK's
+    // AvailabilityMacros.h has no MAC_OS_X_VERSION_10_6 constant to compare
+    // against. Both macros checked: MAX_ALLOWED < 1060 = building against a
+    // pre-10.6 SDK (no declaration), MIN_REQUIRED < 1060 = deploying to a
+    // pre-10.6 runtime (no symbol).
+#if (MAC_OS_X_VERSION_MIN_REQUIRED < 1060) || (MAC_OS_X_VERSION_MAX_ALLOWED < 1060)
+    void* raw = valloc(impl_->bufferBytes);
+    if (raw == 0) {
+        error = "valloc for the isoch buffer failed";
+        return false;
+    }
+#else
     void* raw = 0;
     if (posix_memalign(&raw, 4096, impl_->bufferBytes) != 0 || raw == 0) {
         error = "posix_memalign for the isoch buffer failed";
         return false;
     }
+#endif
     impl_->buffer = static_cast<unsigned char*>(raw);
     std::memset(impl_->buffer, 0, impl_->bufferBytes);
 
