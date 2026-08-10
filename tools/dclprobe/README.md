@@ -101,7 +101,16 @@ run that transmits:
                                          #     + notify sweep + runtime re-aim
 ./dclprobe --dcl-flags                   # S3: kNuDCLDynamic|kNuDCLUpdateBeforeCallback
 ./dclprobe --start-on-second --avs-shape --dcl-flags   # converge on a replica
+./dclprobe --remote-port                 # S5: AVS-style listener on the channel
+./dclprobe --no-open                     # S6: session-less local node
+./dclprobe --start-on-second --avs-shape --dcl-flags --remote-port --no-open
+                                         # literal-replica convergence
 ```
+
+Status after the 2026-08-10 mini run: **S1–S4 are exonerated** (all dead,
+alone and combined — see `AVS_DIFF.md`'s run-results section, including the
+discovery that `kNuDCLDynamic` gates pre-start Notify acceptance). S5/S6 are
+the live suspects; after them, the rig/OS itself.
 
 The flags are orthogonal and freely composable — that is what makes the bisect
 attributable. S4 (user-header mask shrunk to SY+TAG only, matching AVS) is not

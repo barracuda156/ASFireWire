@@ -44,9 +44,14 @@ class DclProbe {
     DclProbe();
     ~DclProbe();
 
-    /// Opens the local FireWire node and acquires the device interface.
-    /// Does not touch isochronous resources.
-    bool OpenBus(std::string& error);
+    /// Acquires the local FireWire node's device interface. Does not touch
+    /// isochronous resources. `skipOpen` (S6, --no-open) leaves the node
+    /// session-less, as the known-good client always is -- it never calls
+    /// Open() (AVSCommon.cpp GetFireWireLocalNodeInterface); every UUID
+    /// resolves to the same interface object in the userlib
+    /// (IOFireWireLibDevice.cpp:174), so skipping Open() is the ONLY
+    /// difference between the probe's session and AVS's.
+    bool OpenBus(std::string& error, bool skipOpen);
 
     /// Allocates the shared buffer, builds the NuDCL ring with pre-baked
     /// cadence headers, and creates the local isoch port.
@@ -124,6 +129,29 @@ class DclProbe {
     /// loop thread by the DCL callback thunk; public for the same reason the
     /// counters are.
     void HandleSegmentBoundary();
+
+    // ---- remote listener port (S5) ----
+
+    /// Handler invocation counts on the AVS-style remote listener port. The
+    /// userlib channel machinery calls these synchronously during
+    /// AllocateChannel/Start/Stop -- nonzero counts prove the channel engaged
+    /// the listener.
+    uint32_t RemoteGetSupportedCalls() const;
+    uint32_t RemoteAllocateCalls() const;
+    uint32_t RemoteReleaseCalls() const;
+    uint32_t RemoteStartCalls() const;
+    uint32_t RemoteStopCalls() const;
+    /// Channel number the AllocatePort handler saw; 0xFFFFFFFF until called.
+    /// The first direct visibility into which channel the kernel picked.
+    uint32_t RemoteChannel() const;
+
+    /// Bookkeeping targets for the remote-port thunks (main-thread
+    /// synchronous calls, not the run loop); public like the other counters.
+    void NoteRemoteGetSupported();
+    void NoteRemoteAllocate(uint32_t channel);
+    void NoteRemoteRelease();
+    void NoteRemoteStart();
+    void NoteRemoteStop();
 
   private:
     struct Impl;

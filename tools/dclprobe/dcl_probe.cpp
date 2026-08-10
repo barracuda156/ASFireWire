@@ -43,6 +43,7 @@ struct DclProbe::Impl {
     IOFireWireLibNuDCLPoolRef pool;
     IOFireWireLibLocalIsochPortRef port;
     IOFireWireLibIsochChannelRef channel;
+    IOFireWireLibRemoteIsochPortRef remote; // S5, else null
 
     unsigned char* buffer;
     std::size_t bufferBytes;
@@ -63,6 +64,15 @@ struct DclProbe::Impl {
     uint32_t sweepFailures;
     uint32_t firstSweepError;
 
+    // S5 remote-port handler bookkeeping. Written synchronously on the main
+    // thread inside AllocateChannel/Start/Stop -- no concurrency.
+    uint32_t remoteGetSupportedCalls;
+    uint32_t remoteAllocateCalls;
+    uint32_t remoteReleaseCalls;
+    uint32_t remoteStartCalls;
+    uint32_t remoteStopCalls;
+    uint32_t remoteChannel;
+
     IsochConfig config;
     uint32_t framesPerPacket;
     bool deviceOpen;
@@ -76,6 +86,7 @@ struct DclProbe::Impl {
           pool(0),
           port(0),
           channel(0),
+          remote(0),
           buffer(0),
           bufferBytes(0),
           headers(0),
@@ -88,6 +99,12 @@ struct DclProbe::Impl {
           sweepBatches(0),
           sweepFailures(0),
           firstSweepError(0),
+          remoteGetSupportedCalls(0),
+          remoteAllocateCalls(0),
+          remoteReleaseCalls(0),
+          remoteStartCalls(0),
+          remoteStopCalls(0),
+          remoteChannel(0xFFFFFFFFu),
           framesPerPacket(0),
           deviceOpen(false),
           channelAllocated(false),
@@ -142,6 +159,61 @@ extern "C" void DclProbeForceStopThunk(IOFireWireLibIsochChannelRef channel,
     }
 }
 
+// ---- S5: AVS-style remote listener port handlers ----
+//
+// The userlib channel machinery calls these synchronously (AllocateChannel /
+// Start / Stop, IOFireWireLibIsochChannel.cpp:163-277) -- they represent the
+// "device" side and never touch the kernel. All five are installed, exactly
+// like the known-good client (UniversalTransmitter.cpp:357-362).
+
+extern "C" IOReturn DclProbeRemoteGetSupportedThunk(
+    IOFireWireLibIsochPortRef interface, IOFWSpeed* outMaxSpeed,
+    UInt64* outChanSupported) {
+    DclProbe* self = static_cast<DclProbe*>((*interface)->GetRefCon(interface));
+    if (self != 0) {
+        self->NoteRemoteGetSupported();
+    }
+    // "No constraint": the talker's hardware speed decides (AVS returns its
+    // configured xmitSpeed instead). Channel mask is AVS's any-channel value:
+    // ~1ULL excludes bit 0 = channel 63 (UniversalTransmitter.cpp:834-838).
+    *outMaxSpeed = kFWSpeedMaximum;
+    *outChanSupported = ~1ULL;
+    return kIOReturnSuccess;
+}
+
+extern "C" IOReturn DclProbeRemoteAllocateThunk(
+    IOFireWireLibIsochPortRef interface, IOFWSpeed /*maxSpeed*/, UInt32 channel) {
+    DclProbe* self = static_cast<DclProbe*>((*interface)->GetRefCon(interface));
+    if (self != 0) {
+        self->NoteRemoteAllocate(static_cast<uint32_t>(channel));
+    }
+    return kIOReturnSuccess;
+}
+
+extern "C" IOReturn DclProbeRemoteReleaseThunk(IOFireWireLibIsochPortRef interface) {
+    DclProbe* self = static_cast<DclProbe*>((*interface)->GetRefCon(interface));
+    if (self != 0) {
+        self->NoteRemoteRelease();
+    }
+    return kIOReturnSuccess;
+}
+
+extern "C" IOReturn DclProbeRemoteStartThunk(IOFireWireLibIsochPortRef interface) {
+    DclProbe* self = static_cast<DclProbe*>((*interface)->GetRefCon(interface));
+    if (self != 0) {
+        self->NoteRemoteStart();
+    }
+    return kIOReturnSuccess;
+}
+
+extern "C" IOReturn DclProbeRemoteStopThunk(IOFireWireLibIsochPortRef interface) {
+    DclProbe* self = static_cast<DclProbe*>((*interface)->GetRefCon(interface));
+    if (self != 0) {
+        self->NoteRemoteStop();
+    }
+    return kIOReturnSuccess;
+}
+
 // ----------------------------------------------------------------- lifecycle
 
 DclProbe::DclProbe()
@@ -177,7 +249,7 @@ DclProbe::~DclProbe() {
     }
 }
 
-bool DclProbe::OpenBus(std::string& error) {
+bool DclProbe::OpenBus(std::string& error, bool skipOpen) {
     CFMutableDictionaryRef matching = IOServiceMatching("IOFireWireLocalNode");
     if (matching == 0) {
         error = "IOServiceMatching(IOFireWireLocalNode) returned null";
@@ -218,14 +290,20 @@ bool DclProbe::OpenBus(std::string& error) {
         return false;
     }
 
-    const IOReturn ret = (*impl_->device)->Open(impl_->device);
-    if (ret != kIOReturnSuccess) {
-        char buf[128];
-        std::snprintf(buf, sizeof(buf), "device Open() failed (0x%08x)", ret);
-        error = buf;
-        return false;
+    // S6 (--no-open): stay session-less like the known-good client, which
+    // never calls Open() on the local node. All info calls and the isoch
+    // objects below are exercised session-less by AVS, so a failure here
+    // under --no-open is itself a datum, not a setup bug.
+    if (!skipOpen) {
+        const IOReturn ret = (*impl_->device)->Open(impl_->device);
+        if (ret != kIOReturnSuccess) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "device Open() failed (0x%08x)", ret);
+            error = buf;
+            return false;
+        }
+        impl_->deviceOpen = true;
     }
-    impl_->deviceOpen = true;
 
     UInt32 generation = 0;
     UInt16 nodeID = 0;
@@ -618,6 +696,34 @@ bool DclProbe::StartTransmit(std::string& error) {
 
     const uint32_t maxPacketBytes = static_cast<uint32_t>(payloadStride_);
 
+    // S5 (--remote-port): an AVS-style remote isoch port joins the channel as
+    // listener (UniversalTransmitter.cpp:342-362,483-487). It represents the
+    // device side, lives entirely in the userlib, and installs all five
+    // handlers; with it in place the channel's speed/channel selection flows
+    // through GetSupported intersection exactly as in the known-good client.
+    if (impl_->config.remotePort) {
+        impl_->remote =
+            (*impl_->device)
+                ->CreateRemoteIsochPort(
+                    impl_->device, false /* listening */,
+                    CFUUIDGetUUIDBytes(kIOFireWireRemoteIsochPortInterfaceID));
+        if (impl_->remote == 0) {
+            error = "CreateRemoteIsochPort failed";
+            return false;
+        }
+        IOFireWireLibIsochPortRef remoteBase =
+            reinterpret_cast<IOFireWireLibIsochPortRef>(impl_->remote);
+        (*impl_->remote)->SetRefCon(remoteBase, this);
+        (*impl_->remote)->SetGetSupportedHandler(impl_->remote,
+                                                 &DclProbeRemoteGetSupportedThunk);
+        (*impl_->remote)->SetAllocatePortHandler(impl_->remote,
+                                                 &DclProbeRemoteAllocateThunk);
+        (*impl_->remote)->SetReleasePortHandler(impl_->remote,
+                                                &DclProbeRemoteReleaseThunk);
+        (*impl_->remote)->SetStartHandler(impl_->remote, &DclProbeRemoteStartThunk);
+        (*impl_->remote)->SetStopHandler(impl_->remote, &DclProbeRemoteStopThunk);
+    }
+
     impl_->channel =
         (*impl_->device)
             ->CreateIsochChannel(impl_->device,
@@ -630,12 +736,26 @@ bool DclProbe::StartTransmit(std::string& error) {
         return false;
     }
 
+    // Listener first, then talker -- AVS's order (UniversalTransmitter.cpp:
+    // 483-487).
+    IOReturn ret;
+    if (impl_->remote != 0) {
+        ret = (*impl_->channel)
+                  ->AddListener(impl_->channel,
+                                reinterpret_cast<IOFireWireLibIsochPortRef>(impl_->remote));
+        if (ret != kIOReturnSuccess) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "AddListener failed (0x%08x)", ret);
+            error = buf;
+            return false;
+        }
+    }
+
     // The local isoch port interface shares a common prefix with the base isoch
     // port interface, so this cast is the documented usage pattern.
-    IOReturn ret =
-        (*impl_->channel)
-            ->SetTalker(impl_->channel,
-                        reinterpret_cast<IOFireWireLibIsochPortRef>(impl_->port));
+    ret = (*impl_->channel)
+              ->SetTalker(impl_->channel,
+                          reinterpret_cast<IOFireWireLibIsochPortRef>(impl_->port));
     if (ret != kIOReturnSuccess) {
         char buf[128];
         std::snprintf(buf, sizeof(buf), "SetTalker failed (0x%08x)", ret);
@@ -689,6 +809,10 @@ void DclProbe::StopTransmit() {
         }
         (*impl_->channel)->Release(impl_->channel);
         impl_->channel = 0;
+    }
+    if (impl_->remote != 0) {
+        (*impl_->remote)->Release(impl_->remote);
+        impl_->remote = 0;
     }
     if (impl_->port != 0) {
         (*impl_->port)->Release(impl_->port);
@@ -783,6 +907,61 @@ uint32_t DclProbe::SweepFailures() const {
 
 uint32_t DclProbe::FirstSweepError() const {
     return impl_ != 0 ? impl_->firstSweepError : 0;
+}
+
+uint32_t DclProbe::RemoteGetSupportedCalls() const {
+    return impl_ != 0 ? impl_->remoteGetSupportedCalls : 0;
+}
+
+uint32_t DclProbe::RemoteAllocateCalls() const {
+    return impl_ != 0 ? impl_->remoteAllocateCalls : 0;
+}
+
+uint32_t DclProbe::RemoteReleaseCalls() const {
+    return impl_ != 0 ? impl_->remoteReleaseCalls : 0;
+}
+
+uint32_t DclProbe::RemoteStartCalls() const {
+    return impl_ != 0 ? impl_->remoteStartCalls : 0;
+}
+
+uint32_t DclProbe::RemoteStopCalls() const {
+    return impl_ != 0 ? impl_->remoteStopCalls : 0;
+}
+
+uint32_t DclProbe::RemoteChannel() const {
+    return impl_ != 0 ? impl_->remoteChannel : 0xFFFFFFFFu;
+}
+
+void DclProbe::NoteRemoteGetSupported() {
+    if (impl_ != 0) {
+        ++impl_->remoteGetSupportedCalls;
+    }
+}
+
+void DclProbe::NoteRemoteAllocate(uint32_t channel) {
+    if (impl_ != 0) {
+        ++impl_->remoteAllocateCalls;
+        impl_->remoteChannel = channel;
+    }
+}
+
+void DclProbe::NoteRemoteRelease() {
+    if (impl_ != 0) {
+        ++impl_->remoteReleaseCalls;
+    }
+}
+
+void DclProbe::NoteRemoteStart() {
+    if (impl_ != 0) {
+        ++impl_->remoteStartCalls;
+    }
+}
+
+void DclProbe::NoteRemoteStop() {
+    if (impl_ != 0) {
+        ++impl_->remoteStopCalls;
+    }
 }
 
 // AVS-shape segment engine, run on the run-loop thread when a segment-end DCL

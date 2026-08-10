@@ -172,6 +172,12 @@ void PrintUsage(const char* argv0) {
         "                     on every DCL, as the known-good client sets\n"
         "  (S4, always on: the default user-header mask is now SY+TAG only,\n"
         "   matching the known-good client; --own-header claims the rest)\n"
+        "  --remote-port      S5: add an AVS-style remote isoch port to the\n"
+        "                     channel as listener (any-channel mask, all five\n"
+        "                     handlers); also reports the channel number the\n"
+        "                     kernel actually allocated\n"
+        "  --no-open          S6: session-less local node -- skip Open(), as\n"
+        "                     the known-good client always is\n"
         "  --help\n",
         argv0);
 }
@@ -240,6 +246,10 @@ bool ParseArgs(int argc, char** argv, Options& opts, bool& wantHelp) {
             opts.isoch.avsShape = true;
         } else if (arg == "--dcl-flags") {
             opts.isoch.dclFlags = true;
+        } else if (arg == "--remote-port") {
+            opts.isoch.remotePort = true;
+        } else if (arg == "--no-open") {
+            opts.isoch.noOpen = true;
         } else if (arg == "--settle" && hasNext) {
             if (!ParseUInt(argv[++i], opts.settleSeconds)) return false;
         } else {
@@ -367,11 +377,12 @@ int main(int argc, char** argv) {
     DclProbe probe;
     std::string error;
 
-    if (!probe.OpenBus(error)) {
+    if (!probe.OpenBus(error, opts.isoch.noOpen)) {
         std::fprintf(stderr, "OpenBus failed: %s\n", error.c_str());
         return 1;
     }
-    std::printf("\n-- bus --\n  %s\n", probe.BusSummary().c_str());
+    std::printf("\n-- bus --\n  %s%s\n", probe.BusSummary().c_str(),
+                opts.isoch.noOpen ? "  (session-less: Open() skipped)  [S6]" : "");
 
     // Opening the local node user client provokes a bus reset, and a reset
     // force-stops a running isoch channel. Let it settle before starting,
@@ -406,6 +417,10 @@ int main(int argc, char** argv) {
     if (opts.isoch.dclFlags) {
         std::printf("  DCL flags: kNuDCLDynamic | kNuDCLUpdateBeforeCallback "
                     "on every DCL  [S3]\n");
+    }
+    if (opts.isoch.remotePort) {
+        std::printf("  remote port: AVS-style listener on the channel, "
+                    "any-channel mask  [S5]\n");
     }
     if (opts.isoch.avsShape) {
         const uint32_t segs = probe.RingPackets() / opts.isoch.groupPackets;
@@ -566,6 +581,19 @@ int main(int argc, char** argv) {
     if (probe.ForceStopCount() != 0) {
         std::printf("  last stop condition:   0x%08lx\n",
                     static_cast<unsigned long>(probe.LastStopCondition()));
+    }
+    if (opts.isoch.remotePort) {
+        std::printf("  remote port handlers:  GetSupported x%lu  AllocatePort "
+                    "x%lu  Start x%lu  Stop x%lu  Release x%lu\n",
+                    static_cast<unsigned long>(probe.RemoteGetSupportedCalls()),
+                    static_cast<unsigned long>(probe.RemoteAllocateCalls()),
+                    static_cast<unsigned long>(probe.RemoteStartCalls()),
+                    static_cast<unsigned long>(probe.RemoteStopCalls()),
+                    static_cast<unsigned long>(probe.RemoteReleaseCalls()));
+        if (probe.RemoteChannel() != 0xFFFFFFFFu) {
+            std::printf("  allocated channel:     %lu\n",
+                        static_cast<unsigned long>(probe.RemoteChannel()));
+        }
     }
     if (opts.isoch.avsShape) {
         std::printf("  overrun DCL fired:     %lu%s\n",

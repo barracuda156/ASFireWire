@@ -184,8 +184,9 @@ old behaviour). Flags are orthogonal and composable; `--start-on-second
 --avs-shape --dcl-flags` is the convergence run. The `kFWDCLCycleEvent` /
 `kNuDCLDynamic` / `kNuDCLUpdateBeforeCallback` enumerator question is closed
 from `IOFireWireFamilyCommon.h:744-746,1073-1074` (installed SDK header; AVS
-compiles against stock SDKs). Step 5 (remote listener port, session-less local
-node) remains uncoded — only reached if 1–4 all fail.
+compiles against stock SDKs). Step 5 is coded too after the 2026-08-10 run
+killed rungs 1–4: S5 = `--remote-port`, S6 = `--no-open` (see the run-results
+section below).
 
 Each step is a small dclprobe flag; run in order, stop at first success:
 
@@ -202,3 +203,39 @@ Each step is a small dclprobe flag; run in order, stop at first success:
    is also dead, the rig/OS is implicated → run Apple's prebuilt IsocHammer
    (`references/FireWireSDK26/Applications/`, PPC/i386 — G5 only) to settle
    machine vs. program.
+
+## Run results — 2026-08-10, 10.15 mini (no device attached)
+
+**Rungs 1–4 are ALL DEAD**, alone and combined (`--start-on-second`,
+`--avs-shape`, `--dcl-flags`, and the three together; S4 default active in
+every run). Zero timestamps, zero callbacks, zero overrun fires, zero force
+stops, generation stable across each run. Every setup call still succeeds.
+Scheduling clean (p99 wake ≈ 31 µs). Note: `localNodeID=0xffc1` in all runs —
+the bound bus had a second node (nothing FireWire-audio was attached; likely
+an HDD on the other-controller port), IRM ops succeeded.
+
+**New mechanism discovered — `kNuDCLDynamic` gates pre-start Notify.** The
+S2-alone run's pre-start sweep failed all 3 batches with `0xe00002e2`
+(`kIOReturnNotPermitted`); the S1+S2+S3 run's sweep succeeded 3/3. The only
+relevant delta is the S3 flags → a pre-start `kFWNuDCLModifyNotification` is
+accepted iff the DCLs carry `kNuDCLDynamic`. Consequences: (a) in the
+S2-alone run the branches never reached the kernel, so the kernel-side program
+was the *unbranched open chain ending at the overrun DCL* — and even that
+never executed (no overrun fire), ruling out ring topology as the killer on
+its own; (b) in the convergence run the virtual ring WAS correctly closed
+kernel-side (sweep accepted) — still nothing.
+
+**S1–S4 are now exonerated. What survives:** S5 (remote listener port), S6
+(session-less local node — AVS never calls `Open()`; the userlib returns the
+same interface object for every UUID, `IOFireWireLibDevice.cpp:174`, so the
+session is the *only* difference there), and the rig/OS itself. The S5
+channel-63 sub-theory is dead on source: the kernel allocator scans channels
+from 0 upward (`IOFWIsochChannel.cpp:808-814`), so talker-only allocation
+lands on channel 0, not 63.
+
+**Step-5 flags now coded:** `--remote-port` (S5 — full five-handler AVS
+listener; also reports the allocated channel number via the AllocatePort
+handler, first direct visibility) and `--no-open` (S6). Next run: 5)
+`--remote-port`, 6) `--no-open`, 7) all five ladder flags together (the
+literal-replica convergence). If that is dead too, the rig/OS is implicated →
+IsocHammer on the G5, or the same convergence run on 10.6/PPC.

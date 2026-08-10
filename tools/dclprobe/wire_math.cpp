@@ -37,7 +37,9 @@ IsochConfig::IsochConfig()
       minimalProgram(false),
       startOnSecond(false),
       avsShape(false),
-      dclFlags(false) {}
+      dclFlags(false),
+      remotePort(false),
+      noOpen(false) {}
 
 uint32_t DefaultFramesPerDataPacket(uint32_t sampleRateHz) {
     // amdtp_syt_intervals[], Linux amdtp-stream.c:138-147.

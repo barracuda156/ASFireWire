@@ -66,6 +66,10 @@ struct IsochConfig {
                                   ///< segment re-aim (virtual ring).
     bool dclFlags;                ///< S3: kNuDCLDynamic |
                                   ///< kNuDCLUpdateBeforeCallback on every DCL.
+    bool remotePort;              ///< S5: add an AVS-style remote isoch port
+                                  ///< as listener (any-channel, all handlers).
+    bool noOpen;                  ///< S6: session-less local node -- skip
+                                  ///< Open(), as the known-good client does.
 
     IsochConfig();
 };
