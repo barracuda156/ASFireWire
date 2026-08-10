@@ -58,7 +58,10 @@ ALL_LDFLAGS  = $(ARCHFLAGS) $(LDFLAGS)
 ALL_LDLIBS   = $(AUDIO_LDLIBS) $(LDLIBS)
 
 AUDIO     = legacyaudio
-AUDIO_OBJ = main.o amdtp_tx_encoder.o rt_thread.o
+# rt_thread.o needs wire_math.o: MachTimebase::AbsDeltaToNanos delegates to
+# dclprobe::ScaleTimebaseDelta, which lives in wire_math.cpp so it stays
+# host-testable (the PPC non-1/1-timebase arithmetic).
+AUDIO_OBJ = main.o amdtp_tx_encoder.o rt_thread.o wire_math.o
 
 .PHONY: all check install clean
 
@@ -74,6 +77,9 @@ amdtp_tx_encoder.o: amdtp_tx_encoder.cpp amdtp_tx_encoder.hpp
 	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
 
 rt_thread.o: $(DCLPROBE_DIR)/rt_thread.cpp $(DCLPROBE_DIR)/rt_thread.hpp
+	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
+
+wire_math.o: $(DCLPROBE_DIR)/wire_math.cpp $(DCLPROBE_DIR)/wire_math.hpp
 	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
 
 # Recurses into legacy/ with the same tunables this invocation received —
