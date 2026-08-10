@@ -541,3 +541,15 @@ over; two known-unranked differences are next, then the avs_utt morph:
 Reset discovery still owed: whether a CABLE plug/unplug (true attach/detach,
 unlike a power toggle on a bus-powered PHY) clears the wedge -- if yes,
 per-rung resets are cheap; if no, each rung needs a shutdown-boot.
+
+### Hacked-10.6 cleared (2026-08-11): hammer healthy after reboot
+
+After a reboot of the hacked 10.6-PPC build, IsocHammer runs fine (callbacks
+flowing). The earlier "Apple's own hammer parks on 10.6" datum is confirmed
+as dclprobe-wedge contamination -- the ladder had poisoned the bus first. No
+10.6-build FireWire quirks detected. Environment scoreboard: 10.5.8 official
+GOOD, hacked 10.6 GOOD, genuine 10.15 untested with an Apple client
+(avs_utt queued) but now strongly presumed good. dclprobe: fails and poisons
+everywhere -- the sole remaining suspect is whatever unranked difference
+rungs F/G and the avs_utt morph will isolate. Both PPC benches are now valid
+for the bisect (10.5.8/system gcc or hacked 10.6/MacPorts gcc).
