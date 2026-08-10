@@ -323,3 +323,28 @@ TX: extend `tools/legacydice` with a stream-enable op (Linux
 the Weiss transmits — one experiment then answers three things: viewer
 validity, cycle-start liveness (devices only transmit isoch when cycle
 starts flow), and whether host TX alone is dead.
+
+### Oracle steps 2-3 (2026-08-11, G5): viewer silent for both — and a rig fact
+
+IsocViewer detected nothing with IsocHammer running, and nothing with
+`dclprobe --remote-port` — expected-but-ambiguous (no validated transmitter
+exists; cannot separate empty-wire / no-self-listen / dead-viewer). **Rig
+fact disclosed: the G5's "10.6 PPC" is a HACKED build** (Snow Leopard was
+Intel-only), so its kernel FireWire stack is non-standard by construction —
+the G5 park may be the hack's fault, and the two rigs must be interpreted
+separately from here on. The genuine-macOS question now rests entirely on
+the 10.15 mini, where no Apple client has ever run (prebuilts are PPC/i386).
+
+Next instruments:
+1. **`avs-utt-src.tar.gz`** — Apple's own `UniversalTransmitTest` made
+   buildable on the mini (sources CR→LF converted — modern compilers treat
+   CR-only files as one line; 6-file link closure; `-std=gnu++98 -w`;
+   `-idirafter sdk-shims` supplying `<IOKit/avc/*.h>` if the SDK lacks
+   them; two marked liveness-probe lines in the TEST APP only — a healthy
+   run prints ~1333 pulls/s, a parked one freezes right after prefetch).
+   Parks on the mini = genuine macOS userspace NuDCL isoch dead, proven
+   with Apple's client. Runs = a findable difference exists → reverse-bisect
+   Apple's source toward dclprobe on the mini.
+2. The legacydice stream-enable extension (above) with the Weiss attached,
+   on either rig — still the only way to validate IsocViewer and observe
+   cycle-start liveness.
