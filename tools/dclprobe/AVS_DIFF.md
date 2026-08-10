@@ -291,3 +291,35 @@ FireBug 2.3 rides along as a bus monitor if the above needs a second angle.
 Fallback beyond that: build `UniversalTransmitTest` from the SDK sources on
 target with the MacPorts toolchain and bisect Apple's source toward dclprobe
 (the reverse bisect — only meaningful if IsocHammer transmits).
+
+### Oracle step 1 result (2026-08-11, G5): IsocHammer PARKS IDENTICALLY
+
+Apple's own prebuilt IsocHammer (controller "Apple Shasta", one stream,
+channel 0, S400, length 512): `UT: New stream Channel:0 ...` then, one second
+later, `Warning: Stream callbacks stopped!` — Callbacks/S pinned at 0. The
+IRM bandwidth claim succeeded (`BW Avail 4391 Bytes 89%`). **Apple's shipped
+binary, running Apple's shipped AVCVideoServices UniversalTransmitter,
+reproduces the park exactly. dclprobe and the whole ladder are exonerated —
+the phenomenon is in the OS/driver/hardware layer, on both rigs.**
+
+Interpretation fork (unresolved until the wire is observed): either (a) the
+IT DMA truly never runs, or (b) the DMA transmits but the entire completion
+chain (kernel-side DCL update processing → timestamps AND callbacks — both
+ride the same completion path) is dark, e.g. a dead IT interrupt. Only a
+receiver distinguishes these — protocol steps 2-3 (IsocViewer vs hammer,
+then vs dclprobe) are now the decisive observations, with the caveat that a
+silent viewer is ambiguous (no self-listen? wire empty? viewer broken?)
+until a known-good transmitter exists on the bus.
+
+Cycle-master theory checked against the open kext source and NOT supported:
+`finishedBusScan` sets cycle master unconditionally when local is root
+(`IOFireWireController.cpp:3366-3367`); `AssignCycleMaster` gates only on
+`DelegateCycleMaster`/bad-IRM flags (`:2331-2482`), not on isoch-capable
+peers. The LinkControl write itself is closed (AppleFWOHCI).
+
+If the viewer stays silent on steps 2-3, the circle-breaker is device-side
+TX: extend `tools/legacydice` with a stream-enable op (Linux
+`dice-stream.c` recipe: write TX isoc channel/speed, `GLOBAL_ENABLE`=1) so
+the Weiss transmits — one experiment then answers three things: viewer
+validity, cycle-start liveness (devices only transmit isoch when cycle
+starts flow), and whether host TX alone is dead.
