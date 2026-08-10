@@ -646,3 +646,37 @@ Characterization queue (S400 is proven non-poisoning -- no reboots needed):
 measurement), same + `--dcl-flags` if dark, 60 s soak, `--rate 44100`
 (640-ring), then the 10.15 mini confirmation with `--speed 2`, then the
 Weiss end-to-end. S800 kernel-side postmortem: optional curiosity.
+
+### PROBE COMPLETE on 10.5.8 (2026-08-11): all questions answered
+
+Four characterization runs at S400:
+1. `--update-list` alone: transmits, stamps DARK -- update list alone does
+   not gate timestamp writes.
+2. `--update-list --dcl-flags`: **ratio 1.0000** (119,994/120,000), stamps
+   on every packet, idle ticks 0, mean 6.0 new/tick. **Timestamp encoding
+   ANSWERED: full CYCLE_TIMER layout** (seconds[31:25]|cycle[24:12]|
+   offset[11:0]), offset zeroed (cycle-quantized) -- raw samples step by
+   0x1000/cycle, CYCLE_TIMER lap row = 64 exactly (= ring length). The
+   earlier AVS-run "4096-exact" anomaly was aliasing from applying the
+   13-bit OHCI decoding to full-CYCLE_TIMER values.
+3. 60 s soak (`--update-list`): stable, no force stops; callbacks at
+   exactly 4x the 15 s figure.
+4. `--rate 44100`: the 640-DCL (80 ms) cadence ring runs.
+
+Callback-rate note: the recurring "94%" is placement arithmetic, not loss --
+64 % 6 != 0 leaves the last partial group callback-less: 10 callbacks per
+64-lap = exactly 1250/s (18,748 twice, 74,992 = 4x); at 44.1k, 106 per
+640-lap = 1325/s (39,746 observed). Delivery is deterministic and complete.
+
+**Design package for ASFW legacy audio TX, final:** NuDCL cadence-baked
+closed ring, S400 pinned (NEVER kFWSpeedMaximum -- S800 negotiation parks
+the context and poisons the controller until reboot), kNuDCLDynamic |
+kNuDCLUpdateBeforeCallback on every DCL (+ update-list {self} optional for
+stamps; flags are the gate), immediate start fine, zero Notify in steady
+state, per-packet cycle-accurate TX timestamps free in shared memory.
+Scheduling headroom: p99 wake ~15 us vs the 1.33 ms budget.
+
+Remaining outside this bench: 10.15 mini confirmation (--speed 2), Weiss
+end-to-end listen, docs closure (dclprobe README verification section,
+BUILD_PLAN isoch-un-park RESOLVED), optional minimal-gate run
+(--dcl-flags without --update-list) and S800 kernel postmortem.
