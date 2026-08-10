@@ -1283,3 +1283,35 @@ exits with "no remote nodes found"; with the Weiss ON, output is
 byte-identical to round two. **The notification stimulus for round
 three remains: device ON, `--watch 30`, pull/replug the EXTERNAL CLOCK
 cable (or toggle its clock source) during the watch window.**
+
+### Round three, part 3 prep (2026-08-10): the stimulus reality check + `--toggle-rate`
+
+User question resolved a wrong assumption in the round-three plan: the
+rig has **no external clock gear**. The Weiss INT202 is a
+FireWire→AES/SPDIF *output* interface running on its own internal clock
+(`source=Internal` in every round's dump) — a DAC on its output would
+**slave to** the Weiss, not feed it, so no cable stimulus exists on
+this rig. (The "pull the clock cable" plan assumed wordclock/AES-input
+studio gear.)
+
+That leaves exactly one reachable notification stimulus, the mutating
+op deliberately deferred since M2-C: **write `GLOBAL_CLOCK_SELECT`** —
+the device answers by writing `NOTIFY_CLOCK_ACCEPTED` (0x20) to the
+owner's notification address, the very completion Linux blocks on
+before streaming (`dice-stream.c:92`, 100 ms timeout there).
+
+Implemented as `legacydice --toggle-rate` (opt-in, default off):
+after the OWNER claim, toggle the rate index 48k↔44.1k with source
+bits preserved (`CLOCK_RATE_MASK`/`SHIFT`, Linux `dice-interface.h:
+105-117`), wait up to 2 s for `NOTIFY_CLOCK_ACCEPTED`, verify by
+read-back, then restore the original value (expecting a second
+notification). Always toggles to a *different* rate: Linux treats a
+value-unchanged write's missing notification as success
+(`dice-stream.c:94-95`), so a same-value write would prove nothing.
+Caps-checked before writing (one bit per rate index). PASS line =
+notification path proven end-to-end; the plain `--watch` window stays
+for any additional device-initiated traffic.
+
+Retest command: `legacydice --toggle-rate` (Weiss ON). Expect two
+`[notify] ... ClockAccepted` lines, two `read-back ... (match)` lines,
+and `toggle-rate: PASS`.

@@ -29,9 +29,13 @@
 // Unregister).
 //
 // Control plane only, per the M2 scope fence: no isoch, no stream bring-up,
-// no AudioDriverKit. A mutating operation (clock/rate change) is explicitly
-// an M2-E runtime judgment call ("BUILD_PLAN.md" M2 plan) and is NOT
-// implemented here.
+// no AudioDriverKit. The one mutating operation -- a clock-select rate
+// toggle behind the opt-in --toggle-rate flag -- was added as the M2-E
+// round-three judgment call: with no external clock gear on the rig, a
+// CLOCK_SELECT write (device answers NOTIFY_CLOCK_ACCEPTED to the owner
+// address) is the only reachable notification stimulus. Recipe mirrors
+// Linux dice-stream.c:60-99 (write with source bits preserved, wait for
+// the accept notification, verify by read-back, restore).
 
 #include "../../ASFWDriver/Async/Legacy/FireWireLibBusImpl.hpp"
 #include "../../ASFWDriver/Async/Interfaces/IInboundAddressSpacePort.hpp"
@@ -65,6 +69,7 @@ namespace {
 struct Options {
     unsigned settleSeconds = 2;
     unsigned watchSeconds = 5;
+    bool toggleRate = false;
 };
 
 void PrintUsage(const char* argv0) {
@@ -81,6 +86,11 @@ void PrintUsage(const char* argv0) {
         "               (default 2, same as tools/legacyscan's --settle).\n"
         "  --watch N    seconds to watch for DICE notifications after the\n"
         "               OWNER claim (default 5; 0 skips the watch phase).\n"
+        "  --toggle-rate  MUTATING: toggle the sample rate (48k <-> 44.1k)\n"
+        "               via GLOBAL_CLOCK_SELECT and wait for the device's\n"
+        "               NOTIFY_CLOCK_ACCEPTED write -- the software-only\n"
+        "               notification stimulus. Restores the original rate\n"
+        "               before the watch phase.\n"
         "  --help\n",
         argv0);
 }
@@ -105,6 +115,8 @@ bool ParseArgs(int argc, char** argv, Options& opts, bool& wantHelp) {
                 return false;
             }
             opts.watchSeconds = static_cast<unsigned>(value);
+        } else if (arg == "--toggle-rate") {
+            opts.toggleRate = true;
         } else {
             std::fprintf(stderr, "unrecognised argument: %s\n", arg.c_str());
             return false;
@@ -171,6 +183,7 @@ void PrintGlobalState(const DICE::GlobalState& state) {
 // per-run state is threaded through the context pointer instead of a capture.
 struct NotifyState {
     unsigned count = 0;
+    unsigned acceptedCount = 0;  // notifications carrying NOTIFY_CLOCK_ACCEPTED
 };
 
 void OnDiceNotification(void* context, uint32_t bits) {
@@ -178,7 +191,11 @@ void OnDiceNotification(void* context, uint32_t bits) {
     std::printf("  [notify] %s (raw=0x%08x)\n", DICE::FormatNotification(bits, buf, sizeof(buf)),
                bits);
     if (context != nullptr) {
-        static_cast<NotifyState*>(context)->count += 1;
+        auto* state = static_cast<NotifyState*>(context);
+        state->count += 1;
+        if ((bits & DICE::Notify::kClockAccepted) != 0) {
+            state->acceptedCount += 1;
+        }
     }
 }
 
@@ -188,7 +205,8 @@ void OnDiceNotification(void* context, uint32_t bits) {
 // watch for notifications, then release. See this file's header comment for
 // the excluded-source recipe this re-composes.
 void RunDiceControl(FireWireLibBusImpl& bus, Discovery::DeviceRegistry& registry,
-                    Discovery::Guid64 guid, const std::string& label, unsigned watchSeconds) {
+                    Discovery::Guid64 guid, const std::string& label, unsigned watchSeconds,
+                    bool toggleRate) {
     const auto routeOpt = registry.CurrentRoute(guid);
     if (!routeOpt || !*routeOpt) {
         std::fprintf(stderr, "  %s: no live route -- skipping DICE control\n", label.c_str());
@@ -294,6 +312,95 @@ void RunDiceControl(FireWireLibBusImpl& bus, Discovery::DeviceRegistry& registry
         std::printf("  OWNER claimed: 0x%016llx (was 0x%016llx)\n",
                     static_cast<unsigned long long>(ownerValue),
                     static_cast<unsigned long long>(previousOwner));
+    }
+
+    if (claimed && toggleRate) {
+        // The M2-E mutating op: toggle the sample rate via GLOBAL_CLOCK_SELECT
+        // and wait for the device to write NOTIFY_CLOCK_ACCEPTED to our
+        // notification space -- the completion signal Linux blocks on before
+        // streaming (dice-stream.c:92, NOTIFICATION_TIMEOUT_MS=100; generous
+        // 2 s here). Two steps, target then restore, each expecting its own
+        // notification. The target rate is always DIFFERENT from the current
+        // one: Linux treats a value-unchanged write's missing notification
+        // as success (dice-stream.c:94-95), i.e. no-change writes may not
+        // notify -- a same-value write would prove nothing.
+        const uint32_t originalSelect = global.clockSelect;
+        const uint32_t currentIdx =
+            (originalSelect & DICE::ClockSelect::kRateMask) >> DICE::ClockSelect::kRateShift;
+        const uint32_t targetIdx = (currentIdx == 2u) ? 1u : 2u;  // 48k <-> 44.1k
+        const ASFW::Async::FWAddress clockSelectAddr =
+            DICE::MakeDICEAddress(sections.global.offset + DICE::GlobalOffset::kClockSelect);
+
+        // Rate-caps register: one bit per rate index (Linux dice-interface.h
+        // CLOCK_CAPS_RATE_*), already decoded in the caps print above.
+        if ((global.clockCaps & (1u << targetIdx)) == 0) {
+            std::fprintf(stderr,
+                         "  %s: --toggle-rate: caps 0x%08x lack rate idx %u -- skipping\n",
+                         label.c_str(), global.clockCaps, targetIdx);
+        } else {
+            auto stepClockSelect = [&](uint32_t newSelect, const char* what) -> bool {
+                const unsigned acceptedBefore = notifyState.acceptedCount;
+
+                bool wdone = false;
+                ASFW::Async::AsyncStatus wstatus{};
+                (void)io.WriteQuadBE(clockSelectAddr, newSelect,
+                                     [&](ASFW::Async::AsyncStatus s) {
+                                         wstatus = s;
+                                         wdone = true;
+                                     });
+                if (!RunLoopUntil(wdone, 10.0) || wstatus != ASFW::Async::AsyncStatus::kSuccess) {
+                    std::fprintf(stderr, "  %s: CLOCK_SELECT write (%s) failed (status=%s)\n",
+                                 label.c_str(), what, ASFW::Async::ToString(wstatus));
+                    return false;
+                }
+
+                // Pump the run loop in short slices until the accept
+                // notification lands (or 2 s pass).
+                bool sawAccepted = false;
+                for (int i = 0; i < 20 && !sawAccepted; ++i) {
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, true);
+                    sawAccepted = notifyState.acceptedCount > acceptedBefore;
+                }
+
+                bool rdone = false;
+                ASFW::Async::AsyncStatus rstatus{};
+                uint32_t readback = 0;
+                (void)io.ReadBlock(clockSelectAddr, 4,
+                                   [&](ASFW::Async::AsyncStatus s,
+                                       std::span<const uint8_t> payload) {
+                                       rstatus = s;
+                                       if (s == ASFW::Async::AsyncStatus::kSuccess &&
+                                           payload.size() >= 4) {
+                                           readback = FW::ReadBE32(payload.data());
+                                       }
+                                       rdone = true;
+                                   });
+                if (!RunLoopUntil(rdone, 10.0) || rstatus != ASFW::Async::AsyncStatus::kSuccess) {
+                    std::fprintf(stderr, "  %s: CLOCK_SELECT read-back (%s) failed (status=%s)\n",
+                                 label.c_str(), what, ASFW::Async::ToString(rstatus));
+                    return false;
+                }
+
+                std::printf("  toggle-rate %s: wrote 0x%08x, NOTIFY_CLOCK_ACCEPTED=%s,"
+                            " read-back 0x%08x (%s)\n",
+                            what, newSelect, sawAccepted ? "yes" : "NO",
+                            readback, readback == newSelect ? "match" : "MISMATCH");
+                return sawAccepted && readback == newSelect;
+            };
+
+            const uint32_t targetSelect =
+                (originalSelect & ~DICE::ClockSelect::kRateMask) |
+                (targetIdx << DICE::ClockSelect::kRateShift);
+            std::printf("  -- --toggle-rate: %u -> %u -> %u (rate idx) --\n", currentIdx,
+                        targetIdx, currentIdx);
+            const bool toStep = stepClockSelect(targetSelect, "target");
+            // Restore unconditionally (the write may have taken effect even
+            // if the notification or read-back check failed).
+            const bool backStep = stepClockSelect(originalSelect, "restore");
+            std::printf("  toggle-rate: %s\n",
+                        (toStep && backStep) ? "PASS (notification path proven end-to-end)"
+                                             : "FAIL (see lines above)");
+        }
     }
 
     if (claimed && watchSeconds != 0) {
@@ -430,7 +537,7 @@ int main(int argc, char** argv) {
                     label.c_str(), static_cast<unsigned long long>(record.guid),
                     std::string(device->GetVendorName()).c_str());
         ++candidateCount;
-        RunDiceControl(bus, registry, record.guid, label, opts.watchSeconds);
+        RunDiceControl(bus, registry, record.guid, label, opts.watchSeconds, opts.toggleRate);
     }
 
     if (candidateCount == 0) {
