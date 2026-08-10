@@ -490,3 +490,30 @@ kernel completion path (the one that also writes DCL timestamps) works
 perfectly on 10.5.8 when a program truly executes — so dclprobe's own
 timestamps/callbacks are valid oracles for the bisect, and the viewer is
 dropped from the protocol entirely.
+
+### Round A attempt (2026-08-11): parked -- but the run was not provably fresh
+
+Full replica parked (sweep 3/3 accepted, handlers fired, ch 0, no reset
+in-run) -- BUT: generation was 40-48, localNodeID CLIMBED across runs
+(0xffc1 -> 0xffc2; a 2-node bus should give 0/1 -- phantom self-IDs), and
+afterwards the hammer stopped recovering even across Weiss power-toggles
+(600 -> 0 immediately). Two lessons: (1) a Weiss power toggle is NOT a
+conclusive reset -- the wedge can survive it, and a "powered-off" DICE box
+likely keeps its PHY alive on bus power, so the node never actually leaves;
+(2) round A therefore ran on an unproven bus and its park is NOT yet a
+verdict on the full replica.
+
+Conclusive-reset rule from here on: FULL SHUTDOWN of the Mac (not restart --
+PCI power must drop so the OHCI truly resets), FireWire cable disconnected,
+then boot. Baseline gate before any experiment: IsocHammer must show ~8000
+callbacks/s; no dclprobe result counts unless the hammer was healthy
+immediately before AND its health immediately after is recorded (wedge bit).
+
+The decisive triplet, once cleanly baselined: healthy hammer -> round A
+(full replica) -> hammer again. If A parks between two healthy hammer runs,
+flag-level bisection is over and the instrument switches to avs_utt built
+on the G5 (same tarball; era toolchain), morphed stepwise toward dclprobe.
+Known structural diffs NOT covered by the six flags, in morph order:
+per-DCL interleaved header+mask array vs dclprobe's single shared mask
+pointer; vm_allocate vs valloc/posix_memalign; dedicated CFRunLoopRun
+thread vs main-thread pumped run loop; nub UUID always vs v6-first.
