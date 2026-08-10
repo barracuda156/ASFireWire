@@ -603,10 +603,19 @@ section):**
   operand into host-order integers — byte-reversed compare on the wire
   on little-endian x86_64, invisible on PPC. Readback had the mirror
   bug. Both fixed (memcpy raw images through); the 32-bit path had the
-  same latent bugs and is fixed identically. **Round two bar: OWNER
-  claim succeeds (`DidLock` true, old value decodes as
-  `kOwnerNoOwner`), release-then-reclaim round-trips, 10.6/PPC rerun
-  stays byte-identical (regression guard — PPC was correct before).**
+  same latent bugs and is fixed identically. **ROUND TWO RAN 2026-08-10:
+  OWNER claim GREEN** — `claimed: 0xffc0000100000000 (was
+  0xffff000000000000)`, both fix directions proven on the wire in one
+  run (compare matched + readback decoded exactly), claimed value
+  correctly composed from the kernel-returned address-space base. Zero
+  notifications in the watch window is expected without stimulus
+  (Linux `dice-interface.h:59-63`: NOTIFICATION is written only on
+  events; the claim is not an event) — the inbound handler path is
+  still unproven. **Round three bar: rerun to verify the exit release
+  (pre-claim Owner should read `kOwnerNoOwner` again), notification
+  stimulus (clock-cable plug/unplug or the mutating clock-select op —
+  `NOTIFY_CLOCK_ACCEPTED` is what Linux waits on), 10.6/PPC
+  byte-identical regression rerun.**
 
 **Phase M2-F — docs + closure,** same F1/F2 split.
 

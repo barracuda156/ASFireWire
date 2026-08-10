@@ -1166,3 +1166,47 @@ and every header signature. **Round two bar:**
 4. 10.6/PPC rerun stays worthwhile as the regression guard: PPC was
    correct before the fix and must remain byte-identical after it
    (memcpy == the old readBE path there).
+
+---
+
+## M2-E round two (2026-08-10, 10.15 x86_64): CAS fix runtime-VERIFIED — OWNER claim GREEN
+
+Same rig, rebuilt from the fix tarball (`1856850`). Scan + section/global
+reads pass as before; pre-claim owner read `0xffff000000000000`
+(`kOwnerNoOwner` — device still free).
+
+**`OWNER claimed: 0xffc0000100000000 (was 0xffff000000000000)` — both
+directions of the byte-order fix proven on the wire in one line:** the
+compare matched a real register value (submit-side raw images correct),
+and the old-value readback decoded as exact `kOwnerNoOwner`
+(readback-side correct). The claimed value composes `0xFFC0|node0 << 48`
+with the **kernel-returned** address-space base (`0x0001:00000000`,
+matching the printed registration) — the M2-B "claim with the returned
+`GetFWAddress`, not `kHandlerOffset`" caveat is now verified live.
+
+Incidental validation: the raw global dump shows the nickname bytes
+per-quadlet byte-swapped on the wire (`"sieW" "NI s" "202T"`) with the
+decoded print correct (`'Weiss INT202'`) — matches the DICE spec comment
+"Quadlets are byte-swapped" (Linux `dice-interface.h:78`).
+
+**0 notifications in the 5 s watch window: EXPECTED, benign — but the
+inbound path stays UNPROVEN.** Cross-checked against Linux:
+`GLOBAL_NOTIFICATION` is written to the owner's address only "when any
+event(s) happen" (`dice-interface.h:59-63`); claiming ownership is not
+an event, and Linux's identical claim recipe
+(`register_notification_address`, `dice-transaction.c:162-206`) expects
+no notification either. No device write has ever hit our handler, so
+the address-space → mailbox path has still never fired.
+
+**Round three bar:**
+1. Plain rerun, look at the pre-claim `Owner:` line: `kOwnerNoOwner`
+   again proves this run's exit release worked (the release is itself a
+   CAS with a *nonzero* expected value — the strongest single CAS
+   check); a leftover `0xffc0000100000000` means a release bug (and the
+   subsequent claim refusal is the diagnostic signature).
+2. Stimulus during the watch window: plug/unplug the external clock
+   cable (`NOTIFY_EXT_STATUS`/`NOTIFY_LOCK_CHG`) or run the planned
+   mutating clock-select op (`NOTIFY_CLOCK_ACCEPTED` — the bit Linux
+   waits on, `dice-stream.c:92`) — proves the notification path
+   end-to-end.
+3. 10.6/PPC rerun as the byte-identical regression guard.
