@@ -386,3 +386,53 @@ Next experiments, in value order (10.5.8 booted):
    seeing traffic there proves TX DMA runs and only completions die
    (asymmetric: a silent viewer on 10.6 stays ambiguous, since a global
    completion break would blind RX too).
+
+### BREAKTHROUGH observation (2026-08-11, official 10.5.8): the park is a LATCH
+
+User-observed pattern on 10.5.8, Weiss attached+powered throughout: the FIRST
+IsocHammer run after a bus event works (callbacks flow); every subsequent run
+parks (callbacks 0 immediately); powering the Weiss off (= bus reset with a
+topology change) restores exactly ONE more working run; repeat forever.
+dclprobe run in that same session (state unknown, likely wedged) parked with
+the usual signature (channel 0 allocated, all remote handlers fired,
+generation stable in-run). IsocViewer saw nothing during dclprobe — expected
+if wedged; note the viewer was NEVER yet confirmed against a WORKING hammer
+stream, and the viewer itself is an active isoch RX client (a possible
+confounder AND a possible wedge participant).
+
+**Consequence: every prior "dead" result is suspect — the hidden variable in
+the entire matrix was bus/driver STATE, not program shape.** The S1–S6
+exoneration stands (those were never the variable), but "userspace NuDCL
+isoch is dead on hacked-10.6/10.15" is RETRACTED to unproven: none of those
+runs controlled for freshness. The park being state-dependent and
+reset-clearable also finally explains why a byte-faithful replica of a
+known-good client parks: the client was never the problem.
+
+Theory-shape (unconfirmed, matches the latch pattern): the
+cycle-master-disable class of OHCI failure — e.g. a cycleTooLong-style event
+clears LinkControl.cycleMaster in hardware and cycle starts stop until
+software re-arms it; an isoch TEARDOWN path that wedges cycle-start
+generation (or the IT scheduling machinery) host-side would starve every
+subsequent program silently while async and IRM stay perfect. Open puzzle
+against this theory: dclprobe runs 1→2 straddled a generation bump (3→4,
+probably our own Close()-triggered reset) yet run 2 still parked — so either
+a same-topology reset does not clear the latch (only topology-change resets
+do), or the state lives elsewhere. The experiments below discriminate.
+
+### Fresh-state protocol (10.5.8) — run in exactly this order
+
+1. **Fresh + dclprobe FIRST, no viewer running:** power-cycle (or unplug/
+   replug) the Weiss, wait ~5 s, then `./dclprobe --remote-port --seconds 15`
+   as the FIRST isoch client since the reset. If timestamps/callbacks flow →
+   dclprobe is fully vindicated end-to-end and the investigation becomes
+   "what does teardown latch".
+2. **Immediately run dclprobe again** (no Weiss touch): parks → OUR teardown
+   latches it too (wedge is teardown-generic, not hammer-specific). This pair
+   is the core datum.
+3. **Fresh again + IsocHammer with IsocViewer already scanning:** validates
+   the viewer against a known-working stream (never yet done) and answers
+   same-node self-listen.
+4. Then carry the fresh-first discipline to the other OSes: hacked 10.6
+   (fresh → hammer; fresh → dclprobe) and genuine 10.15 (fresh → dclprobe /
+   avs_utt) — their entire result matrices need re-running under state
+   control.
