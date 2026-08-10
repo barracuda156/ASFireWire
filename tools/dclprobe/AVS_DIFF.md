@@ -617,3 +617,32 @@ Remaining to close the chapter:
    lap-delta anomaly (4096-exact vs expected 72), stamp-vs-callback
    cadence, longer runs, 44.1 kHz family, S800 root-cause postmortem
    (kernel-side; optional).
+
+### CHAPTER CLOSED (2026-08-11): the default design RUNS at S400
+
+1. Hammer healthy after the S400 replica run -- the poison was specifically
+   the S800 teardown. Wedge mystery closed.
+2. **Default dclprobe (immediate start, compile-time-closed ring, no flags,
+   no sweep, zero Notify) + `--speed 2`: RUNS.** 18,748 callbacks / 20,000
+   (~94%, immediate start), "TRANSMITTING, BUT TIMESTAMPS ARE NOT WRITTEN"
+   -- the exact anticipated healthy-ring signature: bare DCLs never get
+   stamps; the AVS-shape run already proved stamps advance when DCLs carry
+   an update list (+ flags). Every structural suspect (S1-S7) was innocent;
+   the entire park was the S800 negotiation.
+
+Probe verdicts:
+- Q3 (cadence-baked zero-Notify ring): **YES** -- the ASFW legacy audio hot
+  path (buffer writes only) is viable on the NuDCL API at S400.
+- Q1 (timestamps): land only for DCLs with update machinery (update list /
+  kNuDCLUpdateBeforeCallback); bare DCLs stay dark by design.
+- Q2 (encoding): preliminary OHCI-style; the AVS run's 4096-exact lap
+  anomaly needs a dedicated measurement run (--update-list at default
+  shape, expect per-slot lap = ring length).
+- Q4 (callbacks vs polling): callbacks ~94% at 1333/s via a pumped main
+  loop; polling requires update lists.
+
+Characterization queue (S400 is proven non-poisoning -- no reboots needed):
+`--remote-port --speed 2 --update-list` (stamps at zero Notify + encoding
+measurement), same + `--dcl-flags` if dark, 60 s soak, `--rate 44100`
+(640-ring), then the 10.15 mini confirmation with `--speed 2`, then the
+Weiss end-to-end. S800 kernel-side postmortem: optional curiosity.
