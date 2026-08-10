@@ -564,7 +564,9 @@ target, `sources.mk` additions from M2-A. Ground Rules unchanged.
 **Phase M2-D — compile loop** on both targets (user hardware, tarball
 workflow — full-repo `git archive`, canonical CMake/CTest for the test
 half; expect availability-gate class issues on 10.15 per
-[[ppc-toolchain-constraints]]'s inversion note).
+[[ppc-toolchain-constraints]]'s inversion note). **CLOSED 2026-08-10**:
+clean build on both 10.15 x86_64 and 10.6 PPC, no errors — first-ever
+compile of `tools/legacydice` and the DICE control-plane sources.
 
 **Phase M2-E — runtime rounds** against the Weiss on both rigs, trail
 in `ASFWDriver/Async/Legacy/README.md` as before. Round one bar: global
@@ -573,7 +575,26 @@ subscription (plug/unplug clock cable, watch NOTIFY), one mutating op.
 Watch item from E2: the Weiss's vendor kext may hold the device on
 10.15 (round-7 history) — the absolute-fallback path does NOT cover
 address-space registration, so an unopenable device is a real limit
-here, not a fallback case.
+here, not a fallback case. **ROUND ONE STARTED 2026-08-10, 10.15 —
+read+print bar PASSED, OWNER-claim bar BLOCKED on a real backend bug,
+NOT YET FIXED (full trail in README.md's new "M2-E round one"
+section):**
+- `WeissFirewireAudio` vendor kext (`tc.tctechnologies.driver.WeissFirewire`)
+  confirmed as the watch-item concern materializing — it was loaded and
+  held `GLOBAL_OWNER`. `sudo kextunload -b tc.tctechnologies.driver.WeissFirewire`
+  released it cleanly (stayed unloaded, unlike round eight's reprobe
+  caution) — `GLOBAL_OWNER` then read back as genuinely
+  `kOwnerNoOwner` (`0xffff000000000000`).
+- With the register confirmed free, the 64-bit `CompareSwap64BE` OWNER
+  claim still failed (`kLockCompareFail`) against an expected value
+  verified byte-identical to what was just read — rules out device
+  contention, stale route/generation, and address mismatch. Working
+  theory: `FireWireLibBusImpl::Lock()`'s `is64` path creates the command
+  32-bit (`CreateCompareSwapCommand(...,0,0,...)`) then calls
+  `SetValues64()` hoping to widen it — `IOFireWireLib.h`'s dedicated v4
+  `CreateCompareSwapCommand64` factory (creates the command already
+  64-bit) was likely the correct API all along. **Fix proposed, deliberately
+  NOT applied — next session, by user request.**
 
 **Phase M2-F — docs + closure,** same F1/F2 split.
 

@@ -198,11 +198,24 @@ real build says otherwise:
    by the userlib (`:500-511`), so the thunk returns 0. First M2-E round
    must confirm: a device write actually reaches the handler, and the
    returned `GetFWAddress` base is claimable in the OWNER register.
-6. **64-bit compare-swap (`SetValues64`/`Locked64`) — header-verified only**
-   (base `_v2` interface, `IOFireWireLib.h:3268-3302`); the runtime plugin
-   populating those slots is exactly the class of thing the `_v3` lesson
-   says not to trust from a header. The DICE OWNER claim is the natural
-   first runtime check (M2-E).
+6. **64-bit compare-swap (`SetValues64`/`Locked64`) — runtime-tested
+   2026-08-10, and the `_v3` lesson's warning was justified: the
+   create-then-`SetValues64` approach does NOT reliably produce a real
+   64-bit compare on the wire.** See "Runtime-verified" below (M2-E round
+   one) for the full trail. Short version: `Lock()` creates the command
+   32-bit (`CreateCompareSwapCommand(..., 0, 0, ...)`) then calls
+   `SetValues64()` hoping it "switches" the command to 64-bit — but a CAS
+   against a register read moments earlier as the exact expected value
+   still reported `kLockCompareFail`. Working theory (NOT YET FIXED OR
+   VERIFIED — next session): `SetValues64` only updates values on a
+   command already created 64-bit; it does not convert a 32-bit-created
+   command. `IOFireWireLib.h:1562-1581` (v4 device interface, `CreateCompareSwapCommand64`)
+   creates the command already populated with real 64-bit values and is
+   the more likely-correct API — untested. `Locked64`/`DidLock`
+   themselves are validated as working correctly at the *reporting* level
+   (they correctly flagged the mismatch rather than silently
+   succeeding) — the suspected defect is upstream, in which values reach
+   the wire, not in the readback/detection path.
 
 ## Deferred
 
@@ -962,3 +975,92 @@ INT_202 (audio, session path), LaCie 4big Quadra + WD My Book + Oxford
 FirePen (storage, absolute path), multi-node, multi-controller
 scoping/selection/disclosure, replug/renumber-across-runs, endian
 parity, Model_Id + LUN parser fixes verified on the wire.
+
+---
+
+## M2-E round one, `tools/legacydice` (2026-08-10, 10.15 x86_64)
+
+**Compile loop (M2-D) CLOSED first: clean build on both 10.15 and 10.6,
+no errors.** First-ever compile of `tools/legacydice` and the DICE
+control-plane sources (`DICETransaction.cpp`) in this build mode.
+
+**Attempt 1: bus scan + DICE reads PASS; OWNER claim correctly refused —
+but by the wrong thing.** Full run against the real Weiss INT_202:
+`FireWireLibBus` bound the right controller, `ROMScanner` +
+`DeviceRegistry` + `DeviceProfiles` matched it (`vendor=Weiss Engineering
+model=INT202 kind=VendorAudio audioCandidate=1`), `RegisterInboundAddressSpace`
+got a kernel-chosen address, and `DICETransaction::ReadGeneralSections` +
+`ReadGlobalState` decoded a real, sane global block (locked 48kHz on
+ARX1, clock caps for all 7 standard rates, version `0x01000400`,
+nickname `"Weiss INT202"`). The `GLOBAL_OWNER` CompareSwap64BE failed
+with `kLockCompareFail`, decoded pre-claim owner `0xffc0000100000000` —
+nodeID field `0xFFC0|0`, address field `0x000100000000`.
+
+That address is exactly `NotificationMailbox::kHandlerOffset`
+(`DICENotificationMailbox.hpp:15`), the address the *production DriverKit
+dext* uses for its own OWNER claim (`DICEDuplexBringupController.cpp:281`).
+**First-pass theory (production dext left a stale claim) was WRONG** —
+this rig has no macOS 26 install, so the real dext has never touched this
+device. Real explanation, found by checking this rig's own prior M1
+history (round seven/eight, this same README, `_v3`/exclusive-access
+saga): a vendor kext, `WeissFirewireAudio`
+(bundle `tc.tctechnologies.driver.WeissFirewire`), was loaded and bound
+directly to this node — the actual OWNER holder. The address matching
+`kHandlerOffset` is most likely two independent DICE implementations
+converging on the same conventional private-space offset, not any real
+connection between them. Lesson restated (see
+`[[check-memory-before-hardware-claims]]`): check this rig's own
+documented history before proposing a hardware explanation.
+
+Diagnostic command (still works on 10.15/Catalina — `kmutil` is 11+):
+```
+kextstat | grep -i weiss
+```
+
+**Attempt 2, same session: kext unloaded cleanly (`sudo kextunload -b
+tc.tctechnologies.driver.WeissFirewire`), confirmed unloaded and — unlike
+round eight's caution about IOKit reprobing — it stayed unloaded across
+two separate `kextstat` checks.** Rerunning `legacydice`: bus scan + DICE
+reads PASS again, and this time the pre-claim `GLOBAL_OWNER` read back as
+genuinely `0xffff000000000000` (`kOwnerNoOwner`) — confirms the vendor
+kext really was the prior holder, and unloading it released the claim (or
+at minimum the register now reports free).
+
+**The CAS against that exact, freshly-confirmed-correct expected value
+still failed with `kLockCompareFail`.** Same generation throughout (no
+route/generation staleness — that would report `kStaleGeneration`, not a
+compare failure), same address used for the read and the CAS
+(`sections.global.offset + GlobalOffset::kOwnerHi`, `GlobalOffset::kOwnerHi`
+is 0 so both resolve identically), expected value built from the same
+`kOwnerNoOwner` constant the read had just confirmed present on the wire
+byte-for-byte (`ff ff 00 00 00 00 00 00`). This rules out device
+contention, a stale route, and an address-computation mismatch — the
+CAS mechanism itself is not producing the compare it should.
+
+**Root-cause theory, NOT YET FIXED OR VERIFIED (deferred to a following
+session by request — no code changed):** `FireWireLibBusImpl::Lock()`
+(`FireWireLibBusImpl.cpp:1370-1399`), in the `is64` branch, creates the
+command via the 32-bit `CreateCompareSwapCommand(..., cmpVal=0, newVal=0,
+...)` and then calls `SetValues64(command, compareValue64, newValue64)`,
+on the assumption (stated in the code's own comment, added in M2-B) that
+`SetValues64` "switches" an already-created 32-bit command to a real
+64-bit compare. `IOFireWireLib.h:1562-1581` documents a separate, v4
+device-interface factory, `CreateCompareSwapCommand64`, that creates the
+command already populated with real 64-bit `cmpVal`/`newVal` — no later
+"switch" needed. Given the runtime evidence above, the more likely
+explanation is that `SetValues64` does not retroactively widen a
+32-bit-created command (it more plausibly exists to update values on a
+command that's already 64-bit, e.g. before resubmitting it), so the
+actual on-wire compare still used the create-time `(0, 0)` rather than
+our real values — which explains failing against literally any nonzero
+device value, including one just read as identical to the expected value.
+`Locked64`/`DidLock` themselves worked correctly at the reporting layer
+in both attempts (correctly surfaced a mismatch rather than silently
+succeeding or corrupting data) — the suspected defect is specifically in
+which compare/new values reach the wire, not in the completion/readback
+path. **Proposed fix for the next session:** in the `is64` branch, call
+`CreateCompareSwapCommand64` directly with `compareValue64`/`newValue64`
+instead of the create-32-bit-then-`SetValues64` sequence. The device is
+currently in exactly the right state to retest immediately (kext
+unloaded, `GLOBAL_OWNER` confirmed free) — check it hasn't reclaimed
+itself via IOKit reprobe before assuming the state still holds.
