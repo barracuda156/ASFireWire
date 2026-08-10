@@ -556,7 +556,8 @@ v1-interface signature against the 10.6 SDK header, not from memory —
 run-loop dispatch rules from the M1 rounds apply: `TurnOnNotification`
 etc.). Wire it to `DICENotificationMailbox`. New surface is Fable-only.
 
-**Phase M2-C [SONNET] — build wiring.** `tools/legacydice/{main.cpp,
+**Phase M2-C [SONNET] — build wiring.** **DONE 2026-08-10 — see "M2-C
+output" below.** `tools/legacydice/{main.cpp,
 Makefile}` mirroring `legacyscan`'s (C1/E1 pattern), umbrella Makefile
 target, `sources.mk` additions from M2-A. Ground Rules unchanged.
 
@@ -693,6 +694,56 @@ Unregister on the run-loop thread after the OWNER release write; the
 protocol needs that order anyway). No sources.mk change (all additions
 header-only or in already-listed files); `project.yml` globs `ASFWDriver/`
 so the new header rides along.
+
+## M2-C output — `tools/legacydice` build wiring (2026-08-10)
+
+**`tools/legacydice/{main.cpp,Makefile}`** added, mirroring
+`legacyscan`'s C1 (Makefile-only, links `libasfwlegacy.a`) + E1
+(composition-root `main.cpp`) shape exactly; root `Makefile` extended with
+a third `legacydice: legacy` target (`all`/`install`/`clean` updated to
+match). **No `sources.mk` change** — M2-A already appended
+`DICETransaction.cpp` and M2-B's additions were header-only, so the link
+set needed nothing new.
+
+**Composition root re-uses the M1 scan pattern verbatim** (ROMScanner +
+`DeviceRegistry::UpsertFromROM` + `DeviceManager::UpsertDevice`, same
+`--settle` idiom and `RunLoopUntil` helper as `legacyscan`), then gates DICE
+control on `FWDevice::IsAudioCandidate()` — the same DeviceProfiles
+classification that already marked the Weiss `audioCandidate=1` in the M1
+runtime trail — rather than inventing a new device filter.
+
+**Per-device DICE round, composed directly from `DICETransaction` +
+`ProtocolRegisterIO` (no `DeviceProtocolFactory`/`DICETcatProtocol`, per
+"M2-A output"):** `RegisterInboundAddressSpace(4, handler)` wired to
+`NotificationMailbox::PublishInboundNotification` exactly as specified in
+"M2-B output"; `ReadGeneralSections` + `ReadGlobalState` for the round-one
+global-register-block read/print (owner/clock caps/select/rate/status/
+nickname — `DICETransaction`'s own `ASFW_LOG(DICE, "Global: ...")` line
+already decodes this; the tool additionally prints it directly so the
+result doesn't depend on log verbosity); a 64-bit `CompareSwap64BE` OWNER
+claim re-composing `DICEDuplexBringupController::OwnerValue()`/
+`DoClaimOwner()` (`DICEDuplexBringupController.cpp:278-282,486-511` — cited
+in "M2-A output", excluded from this build as stream-coupled) with the
+M2-B kernel-allocated address substituted for the dext's fixed
+`kHandlerOffset`; a bounded notification-watch window via
+`NotificationMailbox::SetObserver`; then release (CAS back to
+`kOwnerNoOwner`) before `UnregisterInboundAddressSpace`, matching M2-B's
+deferred unregister-while-hot ordering note. No mutating operation
+(clock/rate change) is implemented — that stays an explicit M2-E judgment
+call per the M2 plan.
+
+**Verification performed (Ground Rule 5 — no macOS SDK in this sandbox):**
+`make -n legacydice`/`all`/`install`/`clean` from the repo root all produce
+the expected recursive-build/link/install/clean command sequences with no
+Make errors; brace/paren balance checked; every type/signature used in
+`main.cpp` was cross-read against its actual header (`ProtocolRegisterIO`,
+`IInboundAddressSpacePort`, `DICETransaction`, `DICENotificationMailbox`,
+`DeviceRegistry`/`DeviceRouteToken`, `FireWireLibBusImpl`) rather than
+assumed. **Not verified**: an actual compile. A plain Linux `g++
+-fsyntax-only` attempt confirmed the sandbox has no `IOKit`/
+`CoreFoundation` headers at all (not just no DriverKit SDK), so — same as
+every prior M1/M2 Sonnet task — the first real compile on 10.15 or 10.6 is
+the actual test of this code (M2-D).
 
 ## Ground Rules for Sonnet sessions
 
