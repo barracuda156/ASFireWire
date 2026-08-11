@@ -1217,6 +1217,139 @@ than the M1/M2 two-tier F1/F2 split (Sonnet drafts, Fable reviews before
 commit) — self-reviewed against the sources above in place of that second
 pass.
 
+## M2.6 plan — file playback + the producer seam (frozen 2026-08-11)
+
+**Milestone:** `legacyaudio` plays a real PCM file (or a playlist of them) to
+the device instead of the synthesized tone, at the session rate, with no
+resampling. The *deliverable* is not the file support — it is the **producer
+seam**: an RT-safe sample FIFO with a decoding producer thread on one side and
+the AMDTP encoder's hot path on the other. M2.8's CoreAudio daemon replaces
+the producer (HAL client instead of a file decoder) and keeps everything else,
+so this seam is designed for that succession, not for file playback alone.
+
+**Nothing in this milestone is wire-observable.** The CIP/AM824 framing, SYT
+machine, ring geometry, start order and teardown are M2.5's, untouched; only
+the *sample values* handed to the encoder change. Consequently the only
+reference check that applies is the underrun/no-source behavior, and Linux
+answers it directly: with no PCM substream running, `amdtp-am824.c` writes
+AM824 MBLA silence (`0x40000000` per channel, `write_pcm_silence`
+`:209-220`, called from `process_it_ctx_payloads` `:362`) — it keeps the
+stream running rather than skipping packets. We do the same. WAV/AIFF
+container parsing has no reference in `references/` and needs none (host-side
+file handling, invisible on the bus).
+
+**Frozen decisions:**
+
+1. **Format set.** WAV: PCM 16- and 24-bit LE, `WAVE_FORMAT_PCM` and
+   `WAVE_FORMAT_EXTENSIBLE` whose SubFormat is the PCM GUID. AIFF: 16/24-bit
+   BE; AIFF-C compression `NONE`/`twos` (BE) and `sowt` (LE — the common
+   macOS flavor). Everything else (float, 8/32-bit, µ-law, IMA4, RF64, …) is
+   refused by name at open time. **No resampling and no downmix**: a file
+   whose rate differs from the session rate is refused with both rates
+   printed.
+2. **Sample convention across the seam:** 24-bit signed, right-justified in
+   `int32` (−8388608…8388607), interleaved by frame. That is exactly what
+   AM824 MBLA carries and what the M2.5 tone already produced; Linux performs
+   the same narrowing one step earlier (`(*src >> 8) | 0x40000000`,
+   `amdtp-am824.c:167-172`). 16-bit files scale by `<<8`, 24-bit are
+   sign-extended.
+3. **Pull seam.** `ISampleSource::Pull(dest, frames)` returns however many
+   frames it has; the encoder fills the shortfall with AM824 silence (per the
+   Linux behavior above) and never stalls, skips, or shortens a packet. The
+   encoder holds the source as an atomic pointer so the main thread can swap
+   it while the RT filler runs. The M2.5 tone moves out of the encoder into
+   `ToneSource` — the default when no file is given, so the proven bring-up
+   path is bit-identical to M2.5.
+4. **FIFO.** Lock-free SPSC, capacity rounded up to a power of two so the
+   free-running `uint32_t` indices stay continuous across their own wrap
+   (`w & mask`, never `w % capacity`). Indices and counters are
+   `std::atomic<uint32_t>` only — **no 64-bit atomics anywhere near the RT
+   path**, since `std::atomic<uint64_t>` is not lock-free on 32-bit PPC and
+   would silently take a libstdc++ mutex on the filler thread. Default depth
+   250 ms (`--fifo-ms`).
+5. **Producer thread.** Own pthread (same opaque-storage idiom as
+   `rt_thread`), decodes → channel-maps → pushes, tops the FIFO up and naps
+   2 ms. All I/O and all allocation live here. `PumpOnce()` is public and
+   thread-free so host checks can drive the entire producer deterministically
+   instead of racing a thread.
+6. **Channel mapping** (the device's `RX_NUMBER_AUDIO` is authoritative):
+   equal counts → straight copy; mono file → replicated to every device
+   channel; fewer file channels → the first N carry audio and the rest are
+   silent; more file channels than the device has → refused (no downmix, same
+   reasoning as no resampling).
+7. **Head and tail.** The encoder's source stays silent through prefill and
+   the sync lap and is switched to the FIFO exactly at `GLOBAL_ENABLE`, so
+   the file starts where the device starts listening — otherwise the first
+   8 ms (48 k) or 160 ms (44.1 k) of the file would be transmitted at a
+   device that is not yet enabled. At EOF the producer sets the FIFO's
+   end-of-stream flag, which reclassifies the shortfall as *tail* rather than
+   *underrun*; main then drains and tears down in the M2.5 order.
+8. **Underrun policy:** silence, counted (frames and contiguous events),
+   surfaced in the 2 s heartbeat and the closing totals. Never stall the
+   ring. `under=0` over a full album side is the milestone bar, not a
+   nice-to-have.
+9. **Duration.** `--seconds` keeps its M2.5 meaning (default 30) for the
+   tone; with a playlist the default becomes "play to the end", and
+   `--seconds 0` means unlimited. `--loop` repeats the playlist (soak use).
+10. **Pre-flight.** The playlist is opened and validated *before the bus is
+    opened*, so a typo'd path or a 96 kHz file never costs an `OWNER` claim
+    on the device.
+11. **Verification.** `make check` grows a second host binary, `source_test`:
+    WAV/AIFF parsing from byte-level in-memory vectors (including the 80-bit
+    IEEE-extended sample-rate field), both endian paths, 16/24 conversion and
+    sign extension, every refusal path, FIFO wrap/underrun/EOS semantics, a
+    threaded SPSC stress run, the channel maps, and an end-to-end
+    producer→FIFO→`FifoSource` pass over a temp file. On-target compile and
+    the album-side rungs are M2.6-E, on hardware.
+
+**Phases:** M2.6-A freeze (this section) → M2.6-B/C/D implementation in the
+same session (the M2.5 compose-directly precedent) → M2.6-E on-target rungs
+(10.15 mini first, then the G5; bar: an album side at 44.1 k and 48 k with
+`under=0`, audibly gapless) → M2.6-F docs closure.
+
+## M2.6-B/C/D output — the producer seam, implemented (2026-08-11)
+
+Same session as the freeze above (the M2.5 compose-directly precedent). Five
+new tool-local files, all platform-free apart from POSIX threads, plus the
+encoder rework and the composition-root wiring:
+
+| File | Role |
+|---|---|
+| `sample_source.{hpp,cpp}` | `ISampleSource` (the pull seam) + `ToneSource` — the M2.5 tone, moved out of the encoder unchanged |
+| `pcm_file.{hpp,cpp}` | `ByteReader`/`FileByteReader`/`MemoryByteReader` + `PcmFileReader`: WAV and AIFF/AIFF-C parsing and decode to the 24-bit-in-int32 convention |
+| `sample_fifo.{hpp,cpp}` | lock-free SPSC `SampleFifo` + `FifoSource` (underrun/tail accounting) |
+| `file_producer.{hpp,cpp}` | playlist, decode thread, channel mapping, pre-flight validation |
+| `source_test.cpp` | the second `make check` binary |
+
+`AmdtpTxEncoder` lost its internal sine generator and gained
+`SetSource(ISampleSource*)` behind a `std::atomic` pointer (so the main thread
+can swap sources while the RT filler runs) plus a fixed member staging buffer
+for the pull — no allocation on the hot path. `EncoderConfig` lost its
+`toneHz`/`toneAmplitude` fields; those now configure `ToneSource`, and the
+flagless tone run is byte-identical to M2.5's.
+
+Notes worth keeping:
+
+- **What is NOT tested here.** `make check` covers the containers, the FIFO,
+  the producer and the encoder's silence path on the host. It cannot cover
+  `main.cpp` (CoreFoundation/IOKit) — that compiles for the first time on
+  target, as every previous D-loop did. Both check binaries are green on
+  Linux/g++ 13 at commit time; on-target compile and the album-side rungs are
+  M2.6-E.
+- **Two ordering decisions are load-bearing** and were easy to get wrong:
+  `FifoSource` reads the end-of-stream flag *after* popping (so a producer
+  that finishes between the two reads yields "tail", not a phantom fault at
+  the end of every normal playback), and `SampleFifo::Drained()` reads the
+  flag *before* the indices (the producer sets the flag after its last
+  release-store, so seeing the flag guarantees seeing the final index).
+- **Lifetime.** The FIFO lives in `main()` and the decode thread is stopped by
+  a scope guard inside the session, so the thread can never outlive the buffer
+  it pushes into and never survives a `return fail(...)`. The same class of
+  bug as FW-60, one layer up.
+- **Underruns fail the session** (nonzero exit, named reason) rather than
+  printing a warning: the milestone bar is gapless playback and an underrun
+  frame is silence the device actually received.
+
 ## Ground Rules for Sonnet sessions
 
 1. Work only tasks tagged [SONNET]; read this whole file first.

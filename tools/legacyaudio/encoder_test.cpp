@@ -213,6 +213,109 @@ void TestMidiQuadlet() {
     CHECK(payload[17] == 0 && payload[18] == 0 && payload[19] == 0);
 }
 
+/// Hands out a fixed number of frames of a known ramp and then runs dry --
+/// the encoder must silence the shortfall rather than shorten the packet.
+class RampSource : public legacyaudio::ISampleSource {
+  public:
+    RampSource(uint32_t channels, uint32_t frameLimit)
+        : channels_(channels), remaining_(frameLimit), next_(1) {}
+
+    uint32_t Channels() const override { return channels_; }
+
+    uint32_t Pull(int32_t* dest, uint32_t frames) override {
+        const uint32_t give = (frames < remaining_) ? frames : remaining_;
+        for (uint32_t frame = 0; frame < give; ++frame) {
+            for (uint32_t ch = 0; ch < channels_; ++ch) {
+                *dest++ = next_;
+            }
+            ++next_;
+        }
+        remaining_ -= give;
+        return give;
+    }
+
+  private:
+    uint32_t channels_;
+    uint32_t remaining_;
+    int32_t next_;
+};
+
+void TestSourceSeam() {
+    legacyaudio::AmdtpTxEncoder enc;
+    legacyaudio::EncoderConfig cfg;
+    cfg.rateHz = 48000;
+    cfg.pcmChannels = 2;
+    std::string error;
+    CHECK(enc.Configure(cfg, error));
+
+    uint8_t payload[256];
+
+    // No source bound: every sample quadlet is AM824 MBLA silence, which is
+    // what Linux transmits with no PCM substream running (write_pcm_silence,
+    // amdtp-am824.c:209-220) -- label 0x40 over a zero sample.
+    enc.ResetStream();
+    CHECK(enc.EncodeNextCycle(payload, 0) == enc.DataPacketBytes());
+    for (uint32_t q = 0; q < 8 * 2; ++q) {
+        CHECK(LoadBE32(payload + 8 + q * 4) == 0x40000000u);
+    }
+
+    // A source that runs dry mid-packet: the frames it supplied are carried
+    // verbatim, the rest are silence, and the packet keeps its full length --
+    // blocking mode has no shorter data packet to fall back to.
+    RampSource ramp(2, 3);
+    CHECK(enc.SetSource(&ramp, error));
+    enc.ResetStream();
+    CHECK(enc.EncodeNextCycle(payload, 0) == enc.DataPacketBytes());
+    for (uint32_t frame = 0; frame < 8; ++frame) {
+        const uint32_t expected =
+            (frame < 3) ? (0x40000000u | (frame + 1)) : 0x40000000u;
+        CHECK(LoadBE32(payload + 8 + (frame * 2 + 0) * 4) == expected);
+        CHECK(LoadBE32(payload + 8 + (frame * 2 + 1) * 4) == expected);
+    }
+
+    // Negative samples keep their 24-bit two's-complement bits under the label.
+    class NegativeSource : public legacyaudio::ISampleSource {
+      public:
+        uint32_t Channels() const override { return 2; }
+        uint32_t Pull(int32_t* dest, uint32_t frames) override {
+            for (uint32_t i = 0; i < frames * 2; ++i) {
+                dest[i] = -1;
+            }
+            return frames;
+        }
+    } negative;
+    CHECK(enc.SetSource(&negative, error));
+    enc.ResetStream();
+    CHECK(enc.EncodeNextCycle(payload, 0) == enc.DataPacketBytes());
+    CHECK(LoadBE32(payload + 8) == 0x40FFFFFFu);
+
+    // A source of the wrong width is refused rather than silently misread.
+    RampSource wrongWidth(4, 100);
+    error.clear();
+    CHECK(!enc.SetSource(&wrongWidth, error));
+    CHECK(!error.empty());
+}
+
+void TestToneSource() {
+    legacyaudio::ToneSource tone;
+    std::string error;
+    CHECK(tone.Configure(2, 48000, 12000, 0.5, error)); // 4 samples per period
+    CHECK(tone.Channels() == 2);
+
+    int32_t frames[8];
+    CHECK(tone.Pull(frames, 4) == 4);
+    // sin(0), sin(pi/2), sin(pi), sin(3pi/2) scaled by 0.5 full scale, and the
+    // same value on every channel.
+    CHECK(frames[0] == 0);
+    CHECK(frames[1] == 0);
+    CHECK(frames[2] == static_cast<int32_t>(0.5 * 8388607.0));
+    CHECK(frames[3] == frames[2]);
+    CHECK(frames[6] < 0);
+
+    CHECK(!tone.Configure(2, 48000, 1000, 1.5, error)); // amplitude out of range
+    CHECK(!tone.Configure(0, 48000, 1000, 0.5, error)); // no channels
+}
+
 } // namespace
 
 int main() {
@@ -221,6 +324,8 @@ int main() {
     Test441Pattern();
     Test441Stream();
     TestMidiQuadlet();
+    TestSourceSeam();
+    TestToneSource();
     if (failures == 0) {
         std::printf("encoder_test: all checks passed\n");
         return 0;

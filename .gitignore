@@ -106,4 +106,5 @@ __pycache__/
 
 # Legacy-tool build artifacts (built by the tool Makefiles; never committed)
 /tools/legacyaudio/encoder_test
+/tools/legacyaudio/source_test
 /tools/*/[a-z_]*.o

@@ -3,7 +3,6 @@
 
 #include "amdtp_tx_encoder.hpp"
 
-#include <cmath>
 #include <cstring>
 
 namespace legacyaudio {
@@ -110,17 +109,15 @@ bool SytSequence::AtInitialState() const {
 
 // ---------------------------------------------------------- AmdtpTxEncoder
 
+AmdtpTxEncoder::AmdtpTxEncoder() {}
+
 bool AmdtpTxEncoder::Configure(const EncoderConfig& config, std::string& error) {
     if (config.rateHz != 48000 && config.rateHz != 44100) {
         error = "unsupported rate (48000 and 44100 only in M2.5)";
         return false;
     }
-    if (config.pcmChannels == 0 || config.pcmChannels > 32) {
+    if (config.pcmChannels == 0 || config.pcmChannels > kMaxPcmChannels) {
         error = "implausible PCM channel count";
-        return false;
-    }
-    if (config.toneAmplitude < 0.0 || config.toneAmplitude > 1.0) {
-        error = "tone amplitude must be within 0..1";
         return false;
     }
     config_ = config;
@@ -156,9 +153,16 @@ bool AmdtpTxEncoder::Configure(const EncoderConfig& config, std::string& error) 
         error = "SYT sequence rejected the rate";
         return false;
     }
-    tonePhaseStep_ = 2.0 * 3.14159265358979323846 *
-                     static_cast<double>(config.toneHz) / static_cast<double>(config.rateHz);
     ResetStream();
+    return true;
+}
+
+bool AmdtpTxEncoder::SetSource(ISampleSource* source, std::string& error) {
+    if (source != nullptr && source->Channels() != config_.pcmChannels) {
+        error = "sample source width does not match the stream's PCM channel count";
+        return false;
+    }
+    source_.store(source, std::memory_order_release);
     return true;
 }
 
@@ -187,23 +191,31 @@ bool AmdtpTxEncoder::BuildSlotPattern(uint32_t ringSlots,
 void AmdtpTxEncoder::ResetStream() {
     syt_.Reset();
     dbc_.Reset(0);
-    tonePhase_ = 0.0;
 }
 
-void AmdtpTxEncoder::WriteTone(uint8_t* dest) {
-    // SYT_INTERVAL frames x pcm channels of MBLA quadlets, identical tone on
-    // every channel, then the MPX-MIDI no-data quadlet(s) (label 0x80) when
-    // the stream carries MIDI positions.
-    const uint32_t midiQuadlets = dbs_ - config_.pcmChannels;
-    for (uint32_t frame = 0; frame < SytInterval(); ++frame) {
-        const double sample = config_.toneAmplitude * std::sin(tonePhase_);
-        tonePhase_ += tonePhaseStep_;
-        if (tonePhase_ > 2.0 * 3.14159265358979323846) {
-            tonePhase_ -= 2.0 * 3.14159265358979323846;
-        }
-        const int32_t pcm24 = static_cast<int32_t>(sample * 8388607.0);
-        for (uint32_t ch = 0; ch < config_.pcmChannels; ++ch) {
-            StoreAm824Sample(dest, pcm24);
+void AmdtpTxEncoder::WriteFrames(uint8_t* dest) {
+    const uint32_t frames = SytInterval();
+    const uint32_t channels = config_.pcmChannels;
+
+    ISampleSource* source = source_.load(std::memory_order_acquire);
+    const uint32_t got = (source != nullptr) ? source->Pull(pullBuffer_, frames) : 0;
+    if (got < frames) {
+        // Whatever the source could not supply is silence -- AM824 MBLA zeros,
+        // the same thing Linux transmits when no PCM substream is running
+        // (write_pcm_silence, amdtp-am824.c:209-220). A data packet always
+        // carries exactly SYT_INTERVAL frames in blocking mode, so shortening
+        // or skipping it is not an option.
+        std::memset(&pullBuffer_[static_cast<std::size_t>(got) * channels], 0,
+                    static_cast<std::size_t>(frames - got) * channels * sizeof(int32_t));
+    }
+
+    // SYT_INTERVAL frames x pcm channels of MBLA quadlets, then the MPX-MIDI
+    // no-data quadlet(s) (label 0x80) when the stream carries MIDI positions.
+    const uint32_t midiQuadlets = dbs_ - channels;
+    const int32_t* sample = pullBuffer_;
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+        for (uint32_t ch = 0; ch < channels; ++ch) {
+            StoreAm824Sample(dest, *sample++);
             dest += 4;
         }
         for (uint32_t m = 0; m < midiQuadlets; ++m) {
@@ -232,7 +244,7 @@ uint32_t AmdtpTxEncoder::EncodeNextCycle(uint8_t* payload, uint32_t absCycle) {
         cip_.BuildData(dbc_.ValueForNextPacket(), syt);
     StoreBE32(payload + 0, words.q0);
     StoreBE32(payload + 4, words.q1);
-    WriteTone(payload + kCipHeaderBytes);
+    WriteFrames(payload + kCipHeaderBytes);
     dbc_.AdvanceDataBlocks(static_cast<uint8_t>(SytInterval()));
     return DataPacketBytes();
 }

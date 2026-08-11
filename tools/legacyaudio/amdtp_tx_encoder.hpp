@@ -6,6 +6,13 @@
 // CIP payloads (header + samples) into the buffers NuDclTxRing exposes; knows
 // nothing about DCLs, channels or DMA.
 //
+// M2.6 moved sample generation out: the encoder pulls frames from an
+// ISampleSource (sample_source.hpp) -- the M2.5 tone, a file-fed FIFO, and in
+// M2.8 the CoreAudio daemon's ring, all interchangeable. Whatever the source
+// cannot supply is emitted as AM824 silence, never as a stall or a short
+// packet, which is exactly what Linux does when no PCM substream is running
+// (write_pcm_silence, amdtp-am824.c:209-220,362).
+//
 // Composes ASFW's shared IEC61883/AM824 primitives (CipHeaderBuilder,
 // DbcCounter, SytFormatter, AM824Encoder) -- the same ones the dext's
 // packetizer builds on -- plus a faithful port of Linux's SYT sequence
@@ -20,9 +27,12 @@
 
 #pragma once
 
+#include "sample_source.hpp"
+
 #include "../../ASFWDriver/Audio/Wire/IEC61883/CipHeader.hpp"
 #include "../../ASFWDriver/Audio/Wire/IEC61883/DbcCounter.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -62,20 +72,32 @@ class SytSequence {
 };
 
 struct EncoderConfig {
-    uint32_t rateHz{48000};    ///< 48000 or 44100
-    uint32_t pcmChannels{2};   ///< from the device's RX_NUMBER_AUDIO
-    uint32_t midiPorts{0};     ///< from RX_NUMBER_MIDI (INT202: expected 0)
-    uint8_t sid{0};            ///< CIP source ID = local node number (0..62)
-    uint32_t toneHz{440};      ///< sine frequency
-    double toneAmplitude{0.1}; ///< linear full-scale fraction (0.1 = -20 dBFS)
+    uint32_t rateHz{48000};  ///< 48000 or 44100
+    uint32_t pcmChannels{2}; ///< from the device's RX_NUMBER_AUDIO
+    uint32_t midiPorts{0};   ///< from RX_NUMBER_MIDI (INT202: expected 0)
+    uint8_t sid{0};          ///< CIP source ID = local node number (0..62)
 };
+
+/// Widest stream this encoder will pull for in one packet: SYT_INTERVAL frames
+/// of at most 32 channels. Fixed so the hot path's staging buffer is a member,
+/// not an allocation.
+constexpr uint32_t kMaxPcmChannels = 32;
 
 /// Blocking-mode AM824 encoder: 8-frame data packets (SYT_INTERVAL at both
 /// milestone rates), CIP-only empty packets, MBLA sample quadlets, one MIDI
 /// quadlet per data block when midiPorts > 0 (no-data label 0x80).
 class AmdtpTxEncoder {
   public:
+    AmdtpTxEncoder();
+
     [[nodiscard]] bool Configure(const EncoderConfig& config, std::string& error);
+
+    /// Binds the PCM source. nullptr means silence, which is the deliberate
+    /// state during prefill and the sync lap: the file must start where the
+    /// device starts listening, not one ring lap earlier (BUILD_PLAN.md M2.6
+    /// decision 7). Safe to call while the RT filler runs -- the pointer is
+    /// atomic and read once per packet.
+    [[nodiscard]] bool SetSource(ISampleSource* source, std::string& error);
 
     [[nodiscard]] uint32_t SytInterval() const { return 8; }
     /// Quadlets per data block: pcm channels + ceil(midiPorts/8).
@@ -94,7 +116,8 @@ class AmdtpTxEncoder {
                                         std::vector<uint32_t>& outSlotBytes,
                                         std::string& error) const;
 
-    /// Reset the runtime stream state (SYT machine, DBC, tone phase).
+    /// Reset the runtime stream state (SYT machine, DBC). Does not touch the
+    /// source: whatever is bound keeps its own position.
     void ResetStream();
 
     /// Hot path (RT thread; no allocation, no locks). Encode the next cycle
@@ -109,7 +132,9 @@ class AmdtpTxEncoder {
     static constexpr uint32_t kCycleUnknown = 0xFFFFFFFFu;
 
   private:
-    void WriteTone(uint8_t* dest);
+    /// Pull one packet's worth of frames from the bound source (silence for
+    /// whatever it cannot supply) and write them as AM824 quadlets.
+    void WriteFrames(uint8_t* dest);
 
     EncoderConfig config_{};
     uint32_t dbs_{0};
@@ -117,8 +142,8 @@ class AmdtpTxEncoder {
     ASFW::Protocols::Audio::IEC61883::CipHeaderBuilder cip_{};
     ASFW::Protocols::Audio::IEC61883::DbcCounter dbc_{};
     SytSequence syt_{};
-    double tonePhase_{0.0};
-    double tonePhaseStep_{0.0};
+    std::atomic<ISampleSource*> source_{nullptr};
+    int32_t pullBuffer_[8 * kMaxPcmChannels]{}; ///< SYT_INTERVAL frames, hot path
 };
 
 } // namespace legacyaudio

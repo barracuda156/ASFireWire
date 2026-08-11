@@ -1,4 +1,4 @@
-# legacyaudio — the M2.5 composition-root CLI for the legacy-macOS port's
+# legacyaudio — the M2.5/M2.6 composition-root CLI for the legacy-macOS port's
 # AMDTP audio TX path.
 #
 # Wires FireWireLibBusImpl + ROMScanner + DeviceRegistry + DeviceManager (bus
@@ -6,8 +6,10 @@
 # (owner claim, clock select, RX stream registers, GLOBAL_ENABLE per Linux
 # dice-stream.c), the NuDCL transmit ring (ASFWDriver/Isoch/Legacy/
 # NuDclTxRing, the dclprobe-proven S400 design) and a blocking-mode AM824
-# encoder (amdtp_tx_encoder) to stream a test tone to a DICE device. See
-# ASFWDriver/Async/Legacy/BUILD_PLAN.md "M2.5 plan" for the frozen design.
+# encoder (amdtp_tx_encoder) to stream audio to a DICE device: a test tone, or
+# a WAV/AIFF playlist decoded off the hot path by the M2.6 producer seam
+# (pcm_file + sample_fifo + file_producer). See BUILD_PLAN.md's "M2.5 plan"
+# and "M2.6 plan" for the frozen designs.
 #
 # Reuses tools/dclprobe/rt_thread.{hpp,cpp} by reference (compiled here, not
 # copied): dclprobe stays frozen and standalone; this tool may point at its
@@ -18,7 +20,7 @@
 #
 #   make                     build legacyaudio (builds libasfwlegacy.a first
 #                             if needed; needs a macOS SDK)
-#   make check               host checks for the encoder — no SDK, any OS
+#   make check               host checks: encoder + producer seam — no SDK, any OS
 #   make install             honours DESTDIR and PREFIX
 #
 # Example, MacPorts-style:
@@ -61,7 +63,8 @@ AUDIO     = legacyaudio
 # rt_thread.o needs wire_math.o: MachTimebase::AbsDeltaToNanos delegates to
 # dclprobe::ScaleTimebaseDelta, which lives in wire_math.cpp so it stays
 # host-testable (the PPC non-1/1-timebase arithmetic).
-AUDIO_OBJ = main.o amdtp_tx_encoder.o rt_thread.o wire_math.o
+AUDIO_OBJ = main.o amdtp_tx_encoder.o sample_source.o sample_fifo.o pcm_file.o \
+            file_producer.o rt_thread.o wire_math.o
 
 .PHONY: all check install clean
 
@@ -70,10 +73,22 @@ all: $(AUDIO)
 $(AUDIO): $(AUDIO_OBJ) $(LEGACY_LIB)
 	$(CXX) $(ALL_LDFLAGS) -o $@ $(AUDIO_OBJ) $(LEGACY_LIB) $(ALL_LDLIBS)
 
-main.o: main.cpp amdtp_tx_encoder.hpp
+main.o: main.cpp amdtp_tx_encoder.hpp sample_source.hpp sample_fifo.hpp file_producer.hpp
 	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
 
-amdtp_tx_encoder.o: amdtp_tx_encoder.cpp amdtp_tx_encoder.hpp
+amdtp_tx_encoder.o: amdtp_tx_encoder.cpp amdtp_tx_encoder.hpp sample_source.hpp
+	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
+
+sample_source.o: sample_source.cpp sample_source.hpp
+	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
+
+sample_fifo.o: sample_fifo.cpp sample_fifo.hpp sample_source.hpp
+	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
+
+pcm_file.o: pcm_file.cpp pcm_file.hpp
+	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
+
+file_producer.o: file_producer.cpp file_producer.hpp pcm_file.hpp sample_fifo.hpp
 	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
 
 rt_thread.o: $(DCLPROBE_DIR)/rt_thread.cpp $(DCLPROBE_DIR)/rt_thread.hpp
@@ -89,19 +104,28 @@ $(LEGACY_LIB):
 		CXXFLAGS="$(CXXFLAGS)" CPPFLAGS="$(CPPFLAGS)" \
 		LDFLAGS="$(LDFLAGS)" ARCHFLAGS="$(ARCHFLAGS)"
 
-# Host checks: the encoder and its IEC61883 dependencies are platform-free,
-# so this builds and runs on any OS (no SDK, no frameworks, no mocks) —
-# wire_math_test precedent from tools/dclprobe.
-CHECK_SRCS = encoder_test.cpp amdtp_tx_encoder.cpp \
-             $(ASFW_ROOT)/ASFWDriver/Audio/Wire/IEC61883/CipHeader.cpp \
-             $(ASFW_ROOT)/ASFWDriver/Audio/Wire/IEC61883/DbcCounter.cpp
+# Host checks: the encoder, the containers, the FIFO and the producer are all
+# platform-free (POSIX threads aside), so these build and run on any OS — no
+# SDK, no frameworks, no mocks. wire_math_test precedent from tools/dclprobe.
+ENCODER_CHECK_SRCS = encoder_test.cpp amdtp_tx_encoder.cpp sample_source.cpp \
+                     $(ASFW_ROOT)/ASFWDriver/Audio/Wire/IEC61883/CipHeader.cpp \
+                     $(ASFW_ROOT)/ASFWDriver/Audio/Wire/IEC61883/DbcCounter.cpp
+# The M2.6 producer seam: containers, FIFO, channel mapping, producer thread.
+SOURCE_CHECK_SRCS = source_test.cpp pcm_file.cpp sample_fifo.cpp sample_source.cpp \
+                    file_producer.cpp
 
-check: encoder_test
+check: encoder_test source_test
 	./encoder_test
+	./source_test
 
-encoder_test: $(CHECK_SRCS) amdtp_tx_encoder.hpp
+encoder_test: $(ENCODER_CHECK_SRCS) amdtp_tx_encoder.hpp sample_source.hpp
 	$(CXX) -std=$(CXXSTD) -Wall -Wextra -I$(ASFW_ROOT) $(CPPFLAGS) $(CXXFLAGS) \
-		-o $@ $(CHECK_SRCS)
+		-o $@ $(ENCODER_CHECK_SRCS)
+
+source_test: $(SOURCE_CHECK_SRCS) pcm_file.hpp sample_fifo.hpp sample_source.hpp \
+             file_producer.hpp
+	$(CXX) -std=$(CXXSTD) -Wall -Wextra -I$(ASFW_ROOT) $(CPPFLAGS) $(CXXFLAGS) \
+		-o $@ $(SOURCE_CHECK_SRCS) -lpthread
 
 install: $(AUDIO)
 	$(INSTALL) -d $(DESTDIR)$(BINDIR)
@@ -109,4 +133,4 @@ install: $(AUDIO)
 
 # Only this tool's own artifacts — libasfwlegacy.a has its own lifecycle.
 clean:
-	rm -f $(AUDIO) $(AUDIO_OBJ) encoder_test
+	rm -f $(AUDIO) $(AUDIO_OBJ) encoder_test source_test

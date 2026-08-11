@@ -1,14 +1,16 @@
 # legacyaudio
 
-The M2.5 composition root for the legacy-macOS port (10.6 PPC, 10.15 x86_64):
-streams a host-generated stereo test tone to a DICE audio device's RX stream 0
-over a NuDCL isochronous ring at S400, audible on the device's analog/digital
-output. This is the "Weiss end-to-end listen test" owed since the dclprobe
-isoch-unpark chapter — the first time the S400 NuDCL design (`tools/dclprobe`,
-`ASFWDriver/Isoch/Legacy/NuDclTxRing`) faced a real receiver instead of a bus
-analyzer. See `[[legacy-macos-port]]`, `ASFWDriver/Async/Legacy/BUILD_PLAN.md`'s
-"M2.5 plan" for the frozen design this file wires together, and its
-"M2.5-E output" section for the runtime trail summarized below.
+The M2.5/M2.6 composition root for the legacy-macOS port (10.6 PPC, 10.15
+x86_64): streams audio — a host-generated test tone, or a WAV/AIFF playlist —
+to a DICE audio device's RX stream 0 over a NuDCL isochronous ring at S400,
+audible on the device's analog/digital output. M2.5 was the "Weiss end-to-end
+listen test" owed since the dclprobe isoch-unpark chapter — the first time the
+S400 NuDCL design (`tools/dclprobe`, `ASFWDriver/Isoch/Legacy/NuDclTxRing`)
+faced a real receiver instead of a bus analyzer. M2.6 replaced the tone
+generator with a real producer seam (see "File playback" below). See
+`[[legacy-macos-port]]`, `ASFWDriver/Async/Legacy/BUILD_PLAN.md`'s "M2.5 plan"
+and "M2.6 plan" for the frozen designs this file wires together, and its
+"M2.5-E output" / "M2.6 output" sections for the runtime trail.
 
 ## What it is
 
@@ -31,7 +33,8 @@ not repeated here. On top of that control session, `legacyaudio` additionally:
 - encodes a blocking-mode AM824/CIP stream (`amdtp_tx_encoder.{hpp,cpp}`, a
   tool-local port of Linux's `calculate_syt_offset` SYT machine over the
   shared `Audio/Wire/IEC61883` primitives — `CipHeaderBuilder`, `DbcCounter`,
-  header-only `AM824Encoder`);
+  header-only `AM824Encoder`), pulling samples from an `ISampleSource`
+  (`sample_source.hpp`) — the tone, or the file FIFO;
 - starts the ring **before** pointing the device at the channel (`BUILD_PLAN.md`
   decision 5: prefill carries `SYT_NO_INFO`, real timestamps land once the RT
   filler observes the first hardware stamps, only then is `RX_ISOCHRONOUS` +
@@ -43,10 +46,10 @@ not repeated here. On top of that control session, `legacyaudio` additionally:
   release → unregister notification space — `BUILD_PLAN.md` decision 7).
 
 One device per run (the first DICE audio candidate found) — a bring-up tool,
-not a mixer. Not in scope (per the M2.5 plan): capture, MIDI payload, rates
-above 48 kHz, CoreAudio/HAL integration, bus-reset stream recovery (a reset
-force-stops the ring; the tool reports and tears down cleanly — recovery is
-M2.7).
+not a mixer. Not in scope (per the M2.5/M2.6 plans): capture, MIDI payload,
+rates above 48 kHz, resampling or downmixing, CoreAudio/HAL integration,
+bus-reset stream recovery (a reset force-stops the ring; the tool reports and
+tears down cleanly — recovery is M2.7).
 
 Always links `../../legacy/libasfwlegacy.a` plus `tools/dclprobe/rt_thread.{hpp,cpp}`
 and `wire_math.{hpp,cpp}` **by reference** (compiled here from dclprobe's own
@@ -57,21 +60,34 @@ at its files, never the other way around).
 
 ```sh
 make                    # needs a macOS SDK; builds libasfwlegacy.a first if needed
-make check              # encoder host checks -- no SDK, runs on any OS
+make check              # host checks -- no SDK, runs on any OS
 make CXX=... CXXFLAGS="..." LDFLAGS="..." PREFIX=...   # packager-style
 make install DESTDIR=... PREFIX=...
 ```
 
 Same `?=`-everywhere contract as every Makefile under `legacy/` and `tools/`.
-`make check` builds `encoder_test` against `amdtp_tx_encoder.cpp` and the
-shared `IEC61883/{CipHeader,DbcCounter}.cpp` sources directly (no mocks, no
-frameworks — the encoder and its dependencies are platform-free) and
-verifies: 48 kHz's exact 4096-tick SYT deltas, 44.1 kHz's 441-in-640 blocking
-data/empty tiling (the 147-phase machine) lands exactly on a whole ring lap,
-DBC/no-data-packet rules, and that `BuildSlotPattern` rejects a ring length
-that doesn't close the SYT machine's cadence. `./encoder_test` on its own
-prints `encoder_test: all checks passed` (or a failure count) — run it after
-any encoder change before touching real hardware.
+`make check` builds and runs two host binaries directly from the sources (no
+mocks, no frameworks — everything they cover is platform-free):
+
+- **`encoder_test`** — 48 kHz's exact 4096-tick SYT deltas, 44.1 kHz's
+  441-in-640 blocking data/empty tiling (the 147-phase machine) landing
+  exactly on a whole ring lap, DBC/no-data-packet rules, `BuildSlotPattern`
+  rejecting a ring length that doesn't close the cadence, and the M2.6 source
+  seam: an unbound source and a source that runs dry mid-packet both produce
+  AM824 MBLA silence (`0x40000000`) for the shortfall while the packet keeps
+  its full blocking-mode length, negative samples keep their 24-bit two's
+  complement under the label, and a source of the wrong width is refused.
+- **`source_test`** — the M2.6 producer seam: WAV/AIFF/AIFF-C parsing from
+  byte-level containers built in memory (including the 80-bit IEEE-extended
+  sample rate against the spec's own golden encodings), 16/24-bit conversion
+  and sign extension on both endian paths, every refusal path, the SPSC
+  FIFO's wrap integrity over thousands of laps, underrun-vs-tail accounting,
+  a threaded producer/consumer stress run, the channel maps, and the producer
+  end to end over real temp files (gapless file-to-file continuity, looping,
+  rate/downmix refusals).
+
+Both print `all checks passed` (or a failure count) — run them after any
+change to the encoder or the producer seam, before touching real hardware.
 
 ## Running
 
@@ -80,6 +96,9 @@ any encoder change before touching real hardware.
 ./legacyaudio --rate 44100          # 44.1kHz session
 ./legacyaudio --seconds 60          # longer soak
 ./legacyaudio --tone 1000 --amp 0.05
+./legacyaudio side-a.wav            # play a file until it ends
+./legacyaudio --rate 44100 track*.aiff   # a playlist, gapless, one session
+./legacyaudio --loop --seconds 3600 loop.wav   # hour-long soak off a short file
 ./legacyaudio --keep-source         # leave device clock SOURCE alone (Linux snd-dice behavior)
 ./legacyaudio --settle 5            # slower bus / more devices, wait longer before scanning
 ./legacyaudio --help
@@ -88,6 +107,62 @@ any encoder change before touching real hardware.
 `--settle` matches `legacyscan`/`legacydice`. There's no `--node`: like those
 tools, it runs against the first device `DeviceProfiles` classifies as an
 audio candidate.
+
+## File playback (M2.6)
+
+Files come from `--file PATH` (repeatable) or bare paths; with none, the tool
+plays the M2.5 test tone exactly as it always did. What plays:
+
+| Container | Accepted |
+|---|---|
+| WAV | PCM 16/24-bit LE, `WAVE_FORMAT_PCM` or `WAVE_FORMAT_EXTENSIBLE` with the PCM SubFormat GUID |
+| AIFF | 16/24-bit BE |
+| AIFF-C | compression `NONE`/`twos` (BE) or `sowt` (LE — what macOS writes) |
+
+Everything else is refused **by name** at open time (IEEE float, 8/32-bit,
+`ima4` and friends, RF64). **No resampling and no downmixing**: a file whose
+rate differs from `--rate` is refused with both rates printed, and a file with
+more channels than the device accepts is refused rather than folded down. The
+whole playlist is validated *before the bus is opened*, so a typo'd path never
+costs an `OWNER` claim on the device.
+
+Channel mapping follows the device's `RX_NUMBER_AUDIO`: equal counts copy
+straight through, a mono file is replicated to every device channel, and a
+file narrower than the device fills the first N channels and silences the
+rest.
+
+The seam itself is the point of the milestone (`BUILD_PLAN.md`, "M2.6 plan"):
+a decoding thread (`file_producer`) pushes into a lock-free SPSC FIFO
+(`sample_fifo`, `--fifo-ms`, default 250 ms) that the RT filler pulls from —
+all I/O and all allocation on the producer side, nothing but a `memcpy` on the
+RT side. M2.8's CoreAudio daemon replaces the producer and keeps everything
+else. Two behaviors are worth knowing:
+
+- **Underruns never stall the ring.** Whatever the FIFO cannot supply is sent
+  as AM824 silence (the same thing Linux transmits with no PCM substream
+  running, `amdtp-am824.c:209-220`), counted in frames and in contiguous
+  events, and reported. A run with any underrun frames **fails** — the bar is
+  gapless playback, and every underrun frame is silence the device actually
+  received.
+- **Playback starts where the device starts listening.** The encoder is left
+  on silence through prefill and the sync lap, and switched to the FIFO at
+  `GLOBAL_ENABLE`; otherwise the first 8 ms (48 k) or 160 ms (44.1 k) of the
+  album would have been transmitted at a device that was not yet enabled. At
+  the end, the shortfall after the last frame is counted as *tail*, not
+  underrun, and the tool waits two ring laps before tearing down so the last
+  frames actually leave.
+
+`--seconds` keeps its tone meaning (default 30); with a playlist the default
+is "until the audio ends", and an explicit `--seconds` only shortens it.
+`--loop` repeats the playlist, which is what makes an hours-long soak possible
+from a short file.
+
+**Ctrl-C is a clean stop, in every mode**: the first `SIGINT` breaks the
+monitor loop and runs the full teardown (filler → `RX_ISOCHRONOUS=-1` →
+`GLOBAL_ENABLE=0` → ring → clock restore → `OWNER` release), so the device is
+left the way it was found; a second one takes the default action and kills the
+process. Killing an unbounded run any other way leaves `OWNER` claimed and the
+device enabled, which the next run then has to fight.
 
 ## Clock source: ARX1 sync-to-stream is the default
 
@@ -126,6 +201,9 @@ exactly what the pre-default-flip 44.1 kHz beep run looked like.
 
 ## Reading the output
 
+- In file mode, first the playlist pre-flight: `playlist: N file(s), S s at R
+  Hz`, then one line per file (`path: WAV 24-bit LE, 2 ch, NNN frames`). A
+  refusal here exits before the bus is even opened.
 - `Open() ok. localNodeID=... generation=...`, then the same settle +
   discovery + scan lines as `legacydice`.
 - Per session: pre-claim owner/caps/select line (same as `legacydice`, plus
@@ -138,17 +216,29 @@ exactly what the pre-default-flip 44.1 kHz beep run looked like.
   start (`ring started: N slots, channel C at speed S400 (generation G)`;
   the tool refuses and aborts if the negotiated speed isn't S400 — the S8
   lesson), `device enabled -- streaming ...`.
-- Every 2 s: `t=Ns refills=... callbacks=... forceStops=... gen=... status=LOCKED/UNLOCKED NNNNHz ext=lock[...] slip[...]`.
+- Every 2 s: `t=Ns refills=... callbacks=... forceStops=... gen=... status=LOCKED/UNLOCKED NNNNHz ext=lock[...] slip[...]`,
+  plus `fifo=readable/capacity under=N` in file mode.
   Steady state: `refills` tracks the cycle rate (≈8000/s), `callbacks` tracks
   the ring's group-boundary count (ring/groupSlots × cycle rate), `forceStops`
-  and slip bits stay 0 — anything else means the stream isn't healthy.
+  and slip bits stay 0, `fifo` sits near capacity and `under` stays 0 —
+  anything else means the stream isn't healthy. A `fifo` figure that sags
+  toward zero is the producer losing the race, which is the one thing that
+  turns into audible silence.
 - On exit: RT scheduling report (`ticks=... overruns=... wake lateness
-  p50/p99/max`, the dclprobe format) and stream totals, then
+  p50/p99/max`, the dclprobe format), stream totals, and in file mode a
+  `source: decoded=... played=... underruns=... tail=... files=...` line, then
   `== ...: session completed cleanly ==` or `session FAILED: <reason>`.
 
 ## Runtime-verified
 
-Both rungs against a real Weiss INT202, 10.15 x86_64 (mini), 2026-08-11:
+The M2.6 file path has **not** been run on hardware yet: it is verified by
+`make check` only (both host binaries green on Linux/g++ 13 at the time of
+writing). Its on-target rungs — an album side at 44.1 k and 48 k with
+`under=0`, on the mini and then the G5 — are M2.6-E and still owed. The
+M2.5 tone path below is unchanged by M2.6 and stays the reference for what
+the transport does.
+
+Both M2.5 rungs against a real Weiss INT202, 10.15 x86_64 (mini), 2026-08-11:
 
 | Rung | Result |
 |---|---|
@@ -174,7 +264,8 @@ downstream DAC re-lock behavior likely shaped the specific beep character
 heard, though the root cause (device-side ARX-FIFO recenter) is INT202-side
 and independent of what's downstream.
 
-**Deferred, not yet run:** the 10.6/PPC (G5) rung (the flagless default is
+**Deferred, not yet run:** the M2.6 file-playback rungs on both targets (see
+"Runtime-verified" above); the 10.6/PPC (G5) rung (the flagless default is
 now correct there too, per the same amendment — no G5-specific code path
 exists) and an optional extended soak (`--keep-source`, 48 kHz, ~300 s) to
 see whether the internal-clock drift that beeped at 44.1 kHz within 30 s

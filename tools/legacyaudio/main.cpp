@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 ASFireWire Project
 //
-// main.cpp -- tools/legacyaudio: the M2.5 composition root. Streams a
-// host-generated stereo test tone to a DICE audio device's RX stream 0 over
-// a NuDCL isochronous ring at S400, per the frozen design in
-// ASFWDriver/Async/Legacy/BUILD_PLAN.md "M2.5 plan" (read that first --
-// every decision below is recorded there, this file is wiring).
+// main.cpp -- tools/legacyaudio: the M2.5/M2.6 composition root. Streams
+// audio -- a host-generated test tone, or a WAV/AIFF playlist -- to a DICE
+// audio device's RX stream 0 over a NuDCL isochronous ring at S400, per the
+// frozen designs in ASFWDriver/Async/Legacy/BUILD_PLAN.md ("M2.5 plan" and
+// "M2.6 plan" -- read those first; every decision below is recorded there,
+// this file is wiring).
 //
 // Composition: bus discovery + DICE control exactly as tools/legacydice
 // (ROMScanner + DeviceRegistry + audio-candidate gate + owner claim +
@@ -20,8 +21,16 @@
 // flow, the RT filler rewrites every slot with cycle-accurate SYT; only
 // after a full valid lap is the device pointed at the channel and enabled,
 // so it never sees the unsynced prefill.
+//
+// Source order (M2.6 decision 7): in file mode the encoder pulls silence
+// through prefill and the sync lap and is switched to the FIFO exactly at
+// GLOBAL_ENABLE, so playback starts where the device starts listening rather
+// than a lap or two into the album.
 
 #include "amdtp_tx_encoder.hpp"
+#include "file_producer.hpp"
+#include "sample_fifo.hpp"
+#include "sample_source.hpp"
 
 #include "../../ASFWDriver/Async/Legacy/FireWireLibBusImpl.hpp"
 #include "../../ASFWDriver/Async/Interfaces/IInboundAddressSpacePort.hpp"
@@ -38,6 +47,7 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -65,12 +75,34 @@ constexpr uint32_t kClockCapSourceArx1 = 0x01000000u;
 // COMPLETE"): seconds[31:25] | cycle[24:12] | offset[11:0], offset zeroed.
 constexpr uint32_t StampCycle(uint32_t stamp) { return (stamp >> 12) & 0x1FFFu; }
 
+// Ctrl-C must reach the teardown path, not kill the process: an unbounded run
+// (--loop, or a long album) that dies mid-stream leaves OWNER claimed and
+// GLOBAL_ENABLE set, which the next run then has to fight (the M2-E round-one
+// lesson, self-inflicted).
+volatile std::sig_atomic_t gInterrupted = 0;
+
+extern "C" void OnInterrupt(int /*signal*/) {
+    if (gInterrupted != 0) {
+        // Second Ctrl-C: the user wants out now, dirty teardown and all.
+        (void)std::signal(SIGINT, SIG_DFL);
+        (void)std::raise(SIGINT);
+        return;
+    }
+    gInterrupted = 1;
+}
+
 struct Options {
     unsigned settleSeconds = 2;
+    // 0 means "no limit": with a playlist the natural end is the end of the
+    // audio, and --seconds only ever shortens it (M2.6 decision 9).
     unsigned runSeconds = 30;
+    bool secondsGiven = false;
     uint32_t rateHz = 48000;
     uint32_t toneHz = 440;
     double toneAmplitude = 0.1;
+    std::vector<std::string> files; ///< empty = the M2.5 test tone
+    bool loop = false;
+    unsigned fifoMs = 250;
     // Sync-to-stream is the default (BUILD_PLAN.md M2.5 decision-6
     // amendment): a cycle-timer-paced sender has exactly one clean clock
     // topology. TEMPORARY policy -- the HAL-tier end state is device-master
@@ -80,16 +112,23 @@ struct Options {
 
 void PrintUsage(const char* argv0) {
     std::printf(
-        "usage: %s [options]\n"
+        "usage: %s [options] [file.wav|file.aiff ...]\n"
         "\n"
-        "Streams a stereo test tone to the first DICE audio candidate on the\n"
-        "bus (RX stream 0) over a NuDCL isoch ring at S400. See\n"
-        "ASFWDriver/Async/Legacy/BUILD_PLAN.md \"M2.5 plan\".\n"
+        "Streams audio to the first DICE audio candidate on the bus (RX stream\n"
+        "0) over a NuDCL isoch ring at S400: a test tone by default, or the\n"
+        "given PCM files. See ASFWDriver/Async/Legacy/BUILD_PLAN.md, \"M2.5\n"
+        "plan\" and \"M2.6 plan\".\n"
         "\n"
+        "  --file PATH    add a file to the playlist (repeatable; bare paths work too)\n"
+        "                 WAV PCM 16/24-bit LE, AIFF/AIFF-C 16/24-bit (NONE/twos/sowt).\n"
+        "                 No resampling: the file rate must equal --rate.\n"
+        "  --loop         repeat the playlist (ends on --seconds, or Ctrl-C)\n"
+        "  --fifo-ms N    producer buffer depth in ms (default 250)\n"
         "  --settle N     seconds to wait after Open() before scanning (default 2)\n"
-        "  --seconds N    streaming duration (default 30)\n"
+        "  --seconds N    streaming duration; default 30 for the tone, and\n"
+        "                 \"until the playlist ends\" for files (0 = no limit)\n"
         "  --rate R       48000 (default) or 44100\n"
-        "  --tone HZ      sine frequency (default 440)\n"
+        "  --tone HZ      sine frequency (default 440; ignored in file mode)\n"
         "  --amp A        linear amplitude 0..1 (default 0.1 = -20 dBFS)\n"
         "  --keep-source  leave the device clock SOURCE untouched (Linux snd-dice\n"
         "                 behavior). The device may then free-run its internal\n"
@@ -122,6 +161,13 @@ bool ParseArgs(int argc, char** argv, Options& opts, bool& wantHelp) {
             opts.settleSeconds = static_cast<unsigned>(value);
         } else if (arg == "--seconds" && numeric(value)) {
             opts.runSeconds = static_cast<unsigned>(value);
+            opts.secondsGiven = true;
+        } else if (arg == "--fifo-ms" && numeric(value)) {
+            opts.fifoMs = static_cast<unsigned>(value);
+        } else if (arg == "--file" && (i + 1) < argc) {
+            opts.files.push_back(argv[++i]);
+        } else if (arg == "--loop") {
+            opts.loop = true;
         } else if (arg == "--rate" && numeric(value)) {
             opts.rateHz = static_cast<uint32_t>(value);
         } else if (arg == "--tone" && numeric(value)) {
@@ -136,6 +182,8 @@ bool ParseArgs(int argc, char** argv, Options& opts, bool& wantHelp) {
             opts.sourceArx1 = true; // compatibility: now the default
         } else if (arg == "--keep-source") {
             opts.sourceArx1 = false;
+        } else if (!arg.empty() && arg[0] != '-') {
+            opts.files.push_back(arg); // bare path: `legacyaudio side-a.wav`
         } else {
             std::fprintf(stderr, "unrecognised argument: %s\n", arg.c_str());
             return false;
@@ -264,6 +312,17 @@ bool FillerTick(void* context, uint64_t /*nowAbs*/, uint64_t /*deadlineAbs*/) {
 
 // ---- the audio session against one routed device ----
 
+/// File-mode state, owned by main() so the decoding thread can never outlive
+/// the FIFO it pushes into. Declaration order is the lifetime contract:
+/// producer destructs (stop + join) before the FIFO it writes to.
+struct FilePlayback {
+    legacyaudio::SampleFifo fifo;
+    legacyaudio::FifoSource source;
+    legacyaudio::FileProducer producer;
+
+    FilePlayback() : fifo(), source(fifo), producer() {}
+};
+
 struct SessionResult {
     bool ok{false};
     std::string failure;
@@ -271,7 +330,7 @@ struct SessionResult {
 
 SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry& registry,
                               Discovery::Guid64 guid, const std::string& label,
-                              const Options& opts) {
+                              const Options& opts, FilePlayback* playback) {
     SessionResult result;
     const auto routeOpt = registry.CurrentRoute(guid);
     if (!routeOpt || !*routeOpt) {
@@ -491,18 +550,59 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
         return fail("implausible RX PCM channel count");
     }
 
-    // -- encoder + ring --
+    // -- encoder + sample source --
     legacyaudio::AmdtpTxEncoder encoder;
     legacyaudio::EncoderConfig encCfg;
     encCfg.rateHz = opts.rateHz;
     encCfg.pcmChannels = pcmChannels;
     encCfg.midiPorts = midiPorts;
     encCfg.sid = static_cast<uint8_t>(bus.GetLocalNodeID().value & 0x3F);
-    encCfg.toneHz = opts.toneHz;
-    encCfg.toneAmplitude = opts.toneAmplitude;
     std::string error;
     if (!encoder.Configure(encCfg, error)) {
         return fail("encoder Configure: " + error);
+    }
+
+    const bool fileMode = (playback != nullptr);
+    legacyaudio::ToneSource tone;
+    if (!fileMode) {
+        // Tone mode is the M2.5 bring-up path verbatim: the tone is bound
+        // before prefill, so what the ring carries from the first cycle is
+        // exactly what M2.5 proved on both targets.
+        if (!tone.Configure(pcmChannels, opts.rateHz, opts.toneHz, opts.toneAmplitude, error)) {
+            return fail("tone source: " + error);
+        }
+        if (!encoder.SetSource(&tone, error)) {
+            return fail("tone source: " + error);
+        }
+    } else {
+        const uint32_t fifoFrames = static_cast<uint32_t>(
+            (static_cast<uint64_t>(opts.rateHz) * opts.fifoMs) / 1000ull);
+        if (!playback->fifo.Configure(pcmChannels, fifoFrames, error)) {
+            return fail("sample FIFO: " + error);
+        }
+        if (!playback->producer.Bind(playback->fifo, pcmChannels, error)) {
+            return fail(error);
+        }
+        std::printf("  producer FIFO: %u frames (%.0f ms) for %u channel(s)\n",
+                    playback->fifo.CapacityFrames(),
+                    1000.0 * playback->fifo.CapacityFrames() / opts.rateHz, pcmChannels);
+        // The encoder stays on silence until GLOBAL_ENABLE (M2.6 decision 7).
+    }
+
+    // Stops and joins the decoding thread on every exit path below, including
+    // the `return fail(...)`s -- it must never outlive this scope.
+    struct ProducerGuard {
+        legacyaudio::FileProducer* producer;
+        ~ProducerGuard() {
+            if (producer != nullptr) {
+                producer->RequestStop();
+                producer->Join();
+            }
+        }
+    } producerGuard = {fileMode ? &playback->producer : nullptr};
+
+    if (fileMode && !playback->producer.StartThread(error)) {
+        return fail("decoding thread: " + error);
     }
 
     // Ring geometry: both wire-proven on both targets (48k: 64 DCLs = 8 ms;
@@ -606,30 +706,48 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
         return fail("GLOBAL_ENABLE write failed");
     }
     deviceEnabled = true;
-    std::printf("  device enabled -- streaming %u s of %u Hz tone at %u Hz sample rate\n",
-                opts.runSeconds, opts.toneHz, opts.rateHz);
+    if (fileMode) {
+        // The device is listening now: hand the encoder the real audio (M2.6
+        // decision 7). The FIFO has been filling since StartThread(), so the
+        // first pull is already served from a full buffer.
+        if (!encoder.SetSource(&playback->source, error)) {
+            filler.stopFlag = 1;
+            rt.RequestStop();
+            rt.Join();
+            ring.Stop();
+            return fail("binding the file source: " + error);
+        }
+        std::printf("  device enabled -- playing %u file(s) at %u Hz\n",
+                    static_cast<unsigned>(playback->producer.Entries().size()), opts.rateHz);
+    } else {
+        std::printf("  device enabled -- streaming %u s of %u Hz tone at %u Hz sample rate\n",
+                    opts.runSeconds, opts.toneHz, opts.rateHz);
+    }
 
     // -- run + monitor --
     const ASFW::Async::FWAddress statusAddr =
         DICE::MakeDICEAddress(sections.global.offset + DICE::GlobalOffset::kStatus);
     const ASFW::Async::FWAddress extStatusAddr =
         DICE::MakeDICEAddress(sections.global.offset + DICE::GlobalOffset::kExtStatus);
+    // A playlist ends when it ends; --seconds only ever shortens it, and the
+    // tone (which never ends by itself) keeps its M2.5 default (decision 9).
+    const double limitSeconds = (opts.runSeconds == 0 || (fileMode && !opts.secondsGiven))
+                                    ? 0.0
+                                    : static_cast<double>(opts.runSeconds);
+    const CFAbsoluteTime startTime = CFAbsoluteTimeGetCurrent();
+    double lastReport = 0.0;
     bool streamHealthy = true;
-    for (unsigned elapsed = 0; elapsed < opts.runSeconds; elapsed += 2) {
-        PumpRunLoop(2.0);
-        uint32_t status = 0;
-        uint32_t extStatus = 0;
-        char statusBuf[40];
-        char extBuf[128];
-        const bool statusOk =
-            ReadQuad(io, statusAddr, status) && ReadQuad(io, extStatusAddr, extStatus);
-        std::printf("  t=%3us refills=%u callbacks=%u forceStops=%u gen=%u status=%s ext=%s\n",
-                    elapsed + 2, filler.refills, ring.CallbackCount(), ring.ForceStopCount(),
-                    ring.CurrentGeneration(),
-                    statusOk ? DICE::FormatGlobalStatus(status, statusBuf, sizeof(statusBuf))
-                             : "(read failed)",
-                    statusOk ? DICE::FormatExtStatus(extStatus, extBuf, sizeof(extBuf))
-                             : "");
+    bool playlistDone = false;
+    for (;;) {
+        // File mode polls finer so the end of the playlist is noticed promptly;
+        // the heartbeat below still prints every 2 s either way.
+        PumpRunLoop(fileMode ? 0.25 : 2.0);
+        const double elapsed = CFAbsoluteTimeGetCurrent() - startTime;
+
+        if (gInterrupted != 0) {
+            std::printf("  interrupted -- stopping and tearing down cleanly\n");
+            break;
+        }
         if (filler.sizeMismatches != 0) {
             streamHealthy = false;
             result.failure = "encoder/ring drift detected on the hot path";
@@ -640,12 +758,57 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
             result.failure = "channel force-stopped (bus reset?) -- see counters above";
             break;
         }
+
+        if (elapsed - lastReport >= 2.0) {
+            lastReport = elapsed;
+            uint32_t status = 0;
+            uint32_t extStatus = 0;
+            char statusBuf[40];
+            char extBuf[128];
+            char fileBuf[64];
+            fileBuf[0] = '\0';
+            if (fileMode) {
+                std::snprintf(fileBuf, sizeof(fileBuf), " fifo=%u/%u under=%u",
+                              playback->fifo.ReadableFrames(), playback->fifo.CapacityFrames(),
+                              playback->source.UnderrunFrames());
+            }
+            const bool statusOk =
+                ReadQuad(io, statusAddr, status) && ReadQuad(io, extStatusAddr, extStatus);
+            std::printf(
+                "  t=%3us refills=%u callbacks=%u forceStops=%u gen=%u status=%s ext=%s%s\n",
+                static_cast<unsigned>(elapsed + 0.5), filler.refills, ring.CallbackCount(),
+                ring.ForceStopCount(), ring.CurrentGeneration(),
+                statusOk ? DICE::FormatGlobalStatus(status, statusBuf, sizeof(statusBuf))
+                         : "(read failed)",
+                statusOk ? DICE::FormatExtStatus(extStatus, extBuf, sizeof(extBuf)) : "",
+                fileBuf);
+        }
+
+        if (fileMode && playback->fifo.Drained()) {
+            playlistDone = true;
+            break;
+        }
+        if (limitSeconds > 0.0 && elapsed >= limitSeconds) {
+            break;
+        }
+    }
+
+    if (playlistDone) {
+        // The filler writes each slot a full lap ahead of its transmission, so
+        // the last real frames are still in the ring at this point. Let them
+        // leave before anything is torn down.
+        PumpRunLoop(2.0 * static_cast<double>(ringSlots) / 8000.0 + 0.05);
+        std::printf("  playlist finished\n");
     }
 
     // -- teardown (M2.5 decision 7 order) --
     filler.stopFlag = 1;
     rt.RequestStop();
     rt.Join();
+    if (fileMode) {
+        playback->producer.RequestStop();
+        playback->producer.Join();
+    }
     (void)WriteQuad(io, rxIsochAddr, 0xFFFFFFFFu);
     rxChannelSet = false;
     (void)WriteQuad(io, enableAddr, 0);
@@ -680,6 +843,28 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
     std::printf("  totals: refills=%u callbacks=%u forceStops=%u mismatches=%u\n",
                 filler.refills, ring.CallbackCount(), ring.ForceStopCount(),
                 filler.sizeMismatches);
+    if (fileMode) {
+        std::printf("  source: decoded=%u frames played=%u underruns=%u frames in %u event(s) "
+                    "tail=%u files=%u\n",
+                    playback->producer.FramesDecoded(), playback->fifo.PoppedFrames(),
+                    playback->source.UnderrunFrames(), playback->source.UnderrunEvents(),
+                    playback->source.TailFrames(), playback->producer.FilesCompleted());
+        if (!playback->producer.LastError().empty() && streamHealthy) {
+            streamHealthy = false;
+            result.failure = "decode failed: " + playback->producer.LastError();
+        }
+        if (playback->source.UnderrunFrames() != 0 && streamHealthy) {
+            // The milestone bar is gapless playback, and every underrun frame
+            // is silence the device actually received. Not a warning.
+            char buf[128];
+            std::snprintf(buf, sizeof(buf),
+                          "producer underran: %u frames of silence in %u event(s) -- playback "
+                          "was not gapless",
+                          playback->source.UnderrunFrames(), playback->source.UnderrunEvents());
+            streamHealthy = false;
+            result.failure = buf;
+        }
+    }
 
     result.ok = streamHealthy;
     if (result.ok) {
@@ -706,7 +891,33 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    std::printf("legacyaudio -- AMDTP test-tone streamer (M2.5)\n");
+    std::printf("legacyaudio -- AMDTP audio streamer (M2.5/M2.6)\n");
+    (void)std::signal(SIGINT, &OnInterrupt);
+
+    // Playlist pre-flight BEFORE the bus is opened (M2.6 decision 10): a typo'd
+    // path or an out-of-rate file must not cost an OWNER claim on the device.
+    FilePlayback playback;
+    const bool fileMode = !opts.files.empty();
+    if (fileMode) {
+        std::string error;
+        if (!playback.producer.Prepare(opts.files, opts.rateHz, opts.loop, error)) {
+            std::fprintf(stderr, "playlist: %s\n", error.c_str());
+            return 2;
+        }
+        const std::vector<legacyaudio::PlaylistEntry>& entries = playback.producer.Entries();
+        std::printf("playlist: %u file(s), %.1f s at %u Hz%s\n",
+                    static_cast<unsigned>(entries.size()),
+                    static_cast<double>(playback.producer.TotalFrames()) / opts.rateHz,
+                    opts.rateHz, opts.loop ? " (looping)" : "");
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            const legacyaudio::PcmFormat& format = entries[i].format;
+            std::printf("  %s: %s %u-bit %s, %u ch, %llu frames\n", entries[i].path.c_str(),
+                        format.container, static_cast<unsigned>(format.bitsPerSample),
+                        format.littleEndian ? "LE" : "BE",
+                        static_cast<unsigned>(format.channels),
+                        static_cast<unsigned long long>(format.frameCount));
+        }
+    }
 
     FireWireLibBusImpl bus;
     std::string error;
@@ -772,7 +983,8 @@ int main(int argc, char** argv) {
         std::printf("\n== %s: GUID=0x%016llx -- streaming ==\n", label.c_str(),
                     static_cast<unsigned long long>(record.guid));
         ranSession = true;
-        const SessionResult sr = RunAudioSession(bus, registry, record.guid, label, opts);
+        const SessionResult sr =
+            RunAudioSession(bus, registry, record.guid, label, opts, fileMode ? &playback : nullptr);
         if (sr.ok) {
             std::printf("== %s: session completed cleanly ==\n", label.c_str());
         } else {
