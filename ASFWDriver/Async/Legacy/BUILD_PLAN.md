@@ -964,6 +964,31 @@ driver-tier work for later).
    original select on exit. First E-round runs BOTH and compares
    `EXT_STATUS` lock/slip bits — the wire decides which mode this
    device wants; neither is assumed.
+
+   **AMENDMENT (2026-08-11, runtime-driven — E rungs 1–2, 10.15 mini +
+   INT202): the wire decided, and this decision is superseded in two
+   places.** (a) On internal source the device free-runs its crystal
+   against our bus-locked stream and its ARX FIFO recenters audibly
+   (~10 s period at 44.1 k; the same mechanism at 48 k is merely slower
+   than the 30 s listen window) — with **no** slip bit raised and every
+   host-side counter clean. With source=ARX1 the identical 44.1 k run
+   is audibly clean for 60 s. So sync-to-stream is now the **default**,
+   with `--keep-source` as the opt-out (`--source-arx1` kept for
+   compatibility). (b) The caps gate is a warning, not a refusal: this
+   firmware UNDER-REPORTS caps (0x1000007e = internal-only) yet
+   ACCEPTS source=ARX1, matching snd-firewire-ctl-services which
+   documents arx1 as a real INT202/203 source cap
+   (`protocols/dice/src/weiss/normal.rs`, `WeissInt203Protocol`); the
+   write is attempted regardless, the readback arbitrates, and a
+   refusal falls back to rate-only select. **Scope: TEMPORARY, tool
+   tier only (user decision 2026-08-11).** A cycle-timer-paced sender
+   has exactly one clean topology (host-master), hence the default —
+   but the HAL-tier end state is **Strategy B: the device's (superior)
+   clock is master and the host slaves its pacing to it** (device TX
+   stream SYT / published HAL clock). Once HAL support lands, do NOT
+   propagate the host's inferior clock to devices by default; the
+   monitoring chain (INT202 DDC → downstream DAC on PLL) then traces
+   to the Weiss crystal, not the Mac's.
 7. **DICE writes** ride `ProtocolRegisterIO::WriteQuadBE` directly
    (the `--toggle-rate` pattern); RX register addresses composed from
    `GeneralSections.rxStreamFormat.offset` + `RxStreamOffset::*`

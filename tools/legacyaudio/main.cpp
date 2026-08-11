@@ -71,7 +71,11 @@ struct Options {
     uint32_t rateHz = 48000;
     uint32_t toneHz = 440;
     double toneAmplitude = 0.1;
-    bool sourceArx1 = false;
+    // Sync-to-stream is the default (BUILD_PLAN.md M2.5 decision-6
+    // amendment): a cycle-timer-paced sender has exactly one clean clock
+    // topology. TEMPORARY policy -- the HAL-tier end state is device-master
+    // (Strategy B); do not propagate the host clock once HAL lands.
+    bool sourceArx1 = true;
 };
 
 void PrintUsage(const char* argv0) {
@@ -87,11 +91,14 @@ void PrintUsage(const char* argv0) {
         "  --rate R       48000 (default) or 44100\n"
         "  --tone HZ      sine frequency (default 440)\n"
         "  --amp A        linear amplitude 0..1 (default 0.1 = -20 dBFS)\n"
-        "  --source-arx1  select clock source ARX1 (sync to our stream) for the\n"
-        "                 run; restored on exit. Attempted even when the caps do\n"
-        "                 not advertise ARX1 (readback arbitrates; a refusal falls\n"
-        "                 back to the original source). Default leaves the source\n"
-        "                 untouched (Linux-faithful).\n"
+        "  --keep-source  leave the device clock SOURCE untouched (Linux snd-dice\n"
+        "                 behavior). The device may then free-run its internal\n"
+        "                 clock against our bus-locked stream and slip audibly.\n"
+        "                 DEFAULT selects ARX1 (device slaves to our stream) for\n"
+        "                 the session and restores the original source on exit;\n"
+        "                 attempted even when caps do not advertise ARX1 (readback\n"
+        "                 arbitrates, refusal falls back to the original source).\n"
+        "                 --source-arx1 is accepted for compatibility (default).\n"
         "  --help\n",
         argv0);
 }
@@ -126,7 +133,9 @@ bool ParseArgs(int argc, char** argv, Options& opts, bool& wantHelp) {
                 return false;
             }
         } else if (arg == "--source-arx1") {
-            opts.sourceArx1 = true;
+            opts.sourceArx1 = true; // compatibility: now the default
+        } else if (arg == "--keep-source") {
+            opts.sourceArx1 = false;
         } else {
             std::fprintf(stderr, "unrecognised argument: %s\n", arg.c_str());
             return false;
