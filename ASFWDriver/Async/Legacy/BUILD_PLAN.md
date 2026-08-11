@@ -132,14 +132,26 @@ M3 (SBP-2) stays queued after M2.9.
   crystal (not the Mac's), survives replug, clean over an hours-long
   soak.
 - **M2.9 — control surface (user-directed 2026-08-11: after HAL
-  works):** basic **TUI first** (curses-class, C++, builds on both
-  targets, works over SSH — the 10.6/PPC-safe choice; a minimal Cocoa
-  wrapper may follow if wanted): device list, clock/lock/slip/rate
-  status live, nickname, rate + clock-source control, daemon
-  start/stop/health, diagnostics tail (the anomaly-only counters).
-  Talks to the M2.8 daemon over its existing IPC — no new
-  device-facing surface. Bar: everything the bring-up tools print is
-  visible live, and the two controls (rate, source) round-trip.
+  works):** basic **TUI first**, built on **FTXUI** (user pick
+  2026-08-11: MIT-licensed, modern C++ in a codebase already on
+  C++23, and — the real portability win — no ncurses dependency: it
+  renders plain ANSI via termios, so it works over SSH and sidesteps
+  legacy-ncurses versioning on 10.6/PPC entirely; a minimal Cocoa
+  wrapper may still follow if wanted). FTXUI freeze items: vendor the
+  library into the tree (no package manager exists on the legacy
+  targets; keep its MIT license file + header attribution per the
+  references rule), compile-prove it on BOTH toolchains before
+  committing to it (gcc-mp/PPC and MacPorts clang/10.15 — its std
+  usage must clear the availability-inversion gate, e.g. nothing
+  std::format-shaped on the 10.15/clang path), and accept 16-color
+  fallback in 10.6's local Terminal.app (256-color arrived in 10.7;
+  moot over SSH from a modern terminal). Content: device list,
+  clock/lock/slip/rate status live, nickname, rate + clock-source
+  control, daemon start/stop/health, diagnostics tail (the
+  anomaly-only counters). Talks to the M2.8 daemon over its existing
+  IPC — no new device-facing surface. Bar: everything the bring-up
+  tools print is visible live, and the two controls (rate, source)
+  round-trip.
 
 ## Ground facts (surveyed 2026-08-08, do not re-derive)
 
