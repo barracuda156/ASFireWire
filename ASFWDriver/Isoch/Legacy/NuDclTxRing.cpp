@@ -37,6 +37,11 @@ constexpr UInt32 kHdrSyMask = 0x0000000Fu;
 constexpr UInt32 kTagCipStandard = 1; // CIP-headered stream, IEC 61883-1
 constexpr UInt32 kHeaderWord0 = kTagCipStandard << 14;
 
+// The shared buffer is carved into UInt32-sized quadlets but handed to the
+// RT path as uint32_t (see Build()); on 32-bit targets those are distinct
+// types, so the layout equality that makes the casts sound is checked here.
+static_assert(sizeof(UInt32) == sizeof(uint32_t), "UInt32 must be a 32-bit quadlet");
+
 } // namespace
 
 struct NuDclTxRing::Impl {
@@ -213,7 +218,12 @@ bool NuDclTxRing::Build(void* deviceInterface, const NuDclTxRingConfig& config,
     offset += headerBytes;
     impl_->mask = reinterpret_cast<UInt32*>(impl_->buffer + offset);
     offset += maskBytes;
-    timestamps_ = reinterpret_cast<volatile UInt32*>(impl_->buffer + offset);
+    // The mirrored stamp pointer is uint32_t* (the header stays Apple-type
+    // free), so it takes a reinterpret_cast rather than an implicit
+    // conversion: on the 32-bit targets MacTypes.h defines UInt32 as
+    // `unsigned long`, a DISTINCT type from uint32_t's `unsigned int` even
+    // though both are 32-bit unsigned (they only coincide under __LP64__).
+    timestamps_ = reinterpret_cast<volatile uint32_t*>(impl_->buffer + offset);
     offset += stampBytes;
     impl_->statuses = reinterpret_cast<volatile UInt32*>(impl_->buffer + offset);
     offset += statusBytes;
@@ -258,7 +268,9 @@ bool NuDclTxRing::Build(void* deviceInterface, const NuDclTxRingConfig& config,
         // client sets on every DCL it allocates. The {itself} update list
         // matches the fully characterized "--update-list --dcl-flags" runs.
         (*impl_->pool)->SetDCLFlags(dcl, kNuDCLDynamic | kNuDCLUpdateBeforeCallback);
-        (*impl_->pool)->SetDCLTimeStampPtr(dcl, const_cast<UInt32*>(&timestamps_[i]));
+        (*impl_->pool)
+            ->SetDCLTimeStampPtr(
+                dcl, reinterpret_cast<UInt32*>(const_cast<uint32_t*>(&timestamps_[i])));
         (*impl_->pool)->SetDCLStatusPtr(dcl, const_cast<UInt32*>(&impl_->statuses[i]));
         CFMutableSetRef set = CFSetCreateMutable(kCFAllocatorDefault, 1, nullptr);
         if (set != nullptr) {
