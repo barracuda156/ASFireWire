@@ -137,13 +137,14 @@ M3 (SBP-2) stays queued after M2.9.
   C++23, and — the real portability win — no ncurses dependency: it
   renders plain ANSI via termios, so it works over SSH and sidesteps
   legacy-ncurses versioning on 10.6/PPC entirely; a minimal Cocoa
-  wrapper may still follow if wanted). FTXUI freeze items: vendor the
-  library into the tree (no package manager exists on the legacy
-  targets; keep its MIT license file + header attribution per the
-  references rule), compile-prove it on BOTH toolchains before
-  committing to it (gcc-mp/PPC and MacPorts clang/10.15 — its std
-  usage must clear the availability-inversion gate, e.g. nothing
-  std::format-shaped on the 10.15/clang path), and accept 16-color
+  wrapper may still follow if wanted). **Already user-proven on
+  10.6/PPC (2026-08-11): FTXUI compiles and is perfectly usable there
+  — the pick is grounded on the harder target, not aspirational.**
+  Remaining freeze items: vendor the library into the tree (no package
+  manager exists on the legacy targets; keep its MIT license file +
+  header attribution per the references rule) and a routine
+  10.15/MacPorts-clang compile check (availability-inversion gate —
+  expected clean given the PPC result). Known cosmetic: 16-color
   fallback in 10.6's local Terminal.app (256-color arrived in 10.7;
   moot over SSH from a modern terminal). Content: device list,
   clock/lock/slip/rate status live, nickname, rate + clock-source
