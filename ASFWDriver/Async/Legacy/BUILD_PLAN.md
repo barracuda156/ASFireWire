@@ -45,7 +45,8 @@ runtime-verified `FireWireLibBusImpl` backend on the two legacy targets
   supporting FW enclosures is a natural part of a FireWire stack and
   worth doing — but the legacy OSes already drive SBP-2 disks natively,
   so it's a "nice to have" behind the audio work, not a value driver.
-  Ordering: M2 (DICE control) → audio streaming (isoch un-park) → M3.
+  Ordering: M2 (DICE control) → the audio chain M2.5–M2.9 (see
+  "Audio-to-IRL roadmap" below, added 2026-08-11) → M3.
 - **End goal on record (user, 2026-08-09): audio streaming.** Isoch
   transmit was parked pending a new information source; **RESOLVED
   2026-08-11** — root cause was transmit speed, not program shape (a
@@ -65,6 +66,80 @@ runtime-verified `FireWireLibBusImpl` backend on the two legacy targets
   `Diagnostics/` (M1 does not need metrics). `Audio/` is no longer
   wholesale out of scope: M2 pulls `Audio/Protocols/DICE/{Core,TCAT}`
   (control plane only — see the M2 plan's scope fence).
+
+## Audio-to-IRL roadmap — M2.6–M2.9 (added 2026-08-11, user-directed)
+
+M2.5 proves the wire path with a test tone. These four milestones take
+it to a driver usable in real life on both legacy targets: plug the
+Weiss in, system audio plays through it, the clocking is right, and a
+basic control surface exists. **Each milestone opens with its own
+plan-freeze (A-phase) session** — the M2/M2.5 precedent; what is
+recorded here is scope, ordering, known design constraints, and what
+MUST be reference-checked before implementation (wire-compat doctrine).
+Ordering is strict — each rung reuses the previous rung's proven seam.
+M3 (SBP-2) stays queued after M2.9.
+
+- **M2.6 — real audio source (`legacyaudio` file playback):** play a
+  PCM file (WAV 16/24-bit LE; AIFF 16/24-bit BE — the 10.6-native
+  flavor; freeze decides the exact set) instead of the synthesized
+  tone. No resampling: the file rate must match the session rate, else
+  refuse with a clear message. The real deliverable is the **producer
+  seam**: an RT-safe sample FIFO (producer thread reads and decodes
+  off the hot path; the RT filler consumes) — the exact seam the M2.8
+  daemon later hands to CoreAudio. Underrun policy: fill silence,
+  count, report — never stall the ring. Bar: an album side plays
+  gapless to the INT202 on both targets at 44.1 k and 48 k.
+- **M2.7 — stream resilience + full rate matrix:** (a) **bus-reset
+  recovery** — today a force-stop tears down; this rung re-arms:
+  re-validate generation, re-claim OWNER (the stale-claim reassert is
+  proven), restart the ring, re-enable, resume from the FIFO.
+  Reference-check Linux's post-reset sequence first (`dice.c` bus-reset
+  work + amdtp restart). (b) **Hot-plug** — departure = clean teardown
+  (the FW-60 lesson in miniature: no view outlives its session),
+  arrival = fresh session; the discovery backend already surfaces
+  both. (c) **88.2/96/176.4/192 k** — SYT_INTERVAL grows to 16/32
+  (`amdtp-am824.c` sfc table), ring geometry per rate, and the DICE
+  dual-wire/EVT quirk territory (`dice-stream.c:163-171`) MUST be
+  reference-checked; the INT202 caps claim all six rates. Bar:
+  yank-and-replug mid-play recovers by itself; every capped rate plays
+  clean.
+- **M2.8 — CoreAudio HAL integration (the actual driver):**
+  architecture = one persistent **streaming daemon** (launchd) owning
+  the FireWire session, DICE session, rings, and clock discipline,
+  plus thin per-OS HAL shims over shared memory + IPC:
+  `AudioServerPlugIn` on 10.15 (loads inside coreaudiod's sandbox —
+  treat direct IOFireWireLib access from the plugin as unproven; the
+  daemon split removes the question) and the classic per-process
+  `AudioHardwarePlugIn` on 10.6 (loads into every audio client — a
+  second reason only a daemon may own the device). **Clocking per the
+  decision-6 amendment: Strategy B, device master.** The host slaves
+  its pacing and its published HAL clock (zero-timestamps) to the
+  device's clock, observed via the device's TX stream SYT — which
+  requires the legacy **IR ring** (`NuDclRxRing`, the receive twin of
+  M2.5's TX ring); the same IR ring yields capture support (INT202 TX
+  carries its S/PDIF input) as a stretch goal inside this milestone,
+  not a separate one. Cadence adaptation stays blocking-mode: slew the
+  SYT machine's empty-packet placement; the occasional
+  `Notify(modify)` this needs is off the steady-state hot path and
+  runtime-proven at S400 (the AVS-replica ModifyJump engine ran clean
+  post-S8). Rate-follows-source = the proven `--toggle-rate` write +
+  live ring swap on HAL format change. Reference checks before freeze:
+  Apple CoreAudio SDK sample HAL plugins for BOTH API generations
+  (fetch into `references/`, verify licenses first — read-only rule),
+  FFADO's streaming engine for the slave-to-device clock math. Bar:
+  Music/iTunes on both targets plays to the INT202, rate follows the
+  source material, the conversion clock chain traces to the Weiss
+  crystal (not the Mac's), survives replug, clean over an hours-long
+  soak.
+- **M2.9 — control surface (user-directed 2026-08-11: after HAL
+  works):** basic **TUI first** (curses-class, C++, builds on both
+  targets, works over SSH — the 10.6/PPC-safe choice; a minimal Cocoa
+  wrapper may follow if wanted): device list, clock/lock/slip/rate
+  status live, nickname, rate + clock-source control, daemon
+  start/stop/health, diagnostics tail (the anomaly-only counters).
+  Talks to the M2.8 daemon over its existing IPC — no new
+  device-facing surface. Bar: everything the bring-up tools print is
+  visible live, and the two controls (rate, source) round-trip.
 
 ## Ground facts (surveyed 2026-08-08, do not re-derive)
 
