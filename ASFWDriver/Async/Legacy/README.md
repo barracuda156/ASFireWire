@@ -313,18 +313,24 @@ DriverKit dext build (`./build.sh` / `project.yml` / Xcode, see the top-level
 `CLAUDE.md`) and never touches `ASFWDriver.xcodeproj`:
 
 ```sh
-make                     # build libasfwlegacy.a, legacybus_probe, legacyscan, legacydice
+make                     # build libasfwlegacy.a, legacybus_probe, legacyscan, legacydice, legacyaudio
 make legacy              # just the archive
 make legacybus_probe     # just that tool (builds the archive first)
 make legacyscan          # just that tool (builds the archive first)
 make legacydice          # just that tool (builds the archive first)
-make install             # honours DESTDIR and PREFIX for all four
-make clean               # cleans all four
+make legacyaudio         # just that tool (builds the archive first)
+make install             # honours DESTDIR and PREFIX for all five
+make clean               # cleans all five
 ```
+
+`tools/legacyaudio` additionally has its own `make check` (run from that
+directory) building and running its encoder's host checks — no macOS SDK
+needed, see its README.
 
 Every tunable is `?=` and propagates from the root Makefile into each
 sub-make (`legacy/Makefile`, `tools/legacybus_probe/Makefile`,
-`tools/legacyscan/Makefile`, `tools/legacydice/Makefile`): `CXX`, `CXXSTD`
+`tools/legacyscan/Makefile`, `tools/legacydice/Makefile`,
+`tools/legacyaudio/Makefile`): `CXX`, `CXXSTD`
 (default `c++23`), `CXXFLAGS`, `CPPFLAGS`, `LDFLAGS`, `LDLIBS`, `ARCHFLAGS`,
 `PREFIX`, `DESTDIR`. MacPorts-style example (from the root Makefile's own
 header comment):
@@ -376,6 +382,21 @@ stream-coupled `DICEDuplexBringupController`/`DICERestartSession` stay
 excluded, same direct-composition precedent M1 set for `legacyscan`. Full
 scope-fence reasoning: `BUILD_PLAN.md`'s "M2-A output". Usage, the OWNER-claim
 recipe, and the runtime-verified matrix: `tools/legacydice/README.md`.
+
+**What M2.5 adds.** `tools/legacyaudio` — reuses M2's DICE control session to
+stream a host-generated AM824/CIP test tone to a device's RX stream 0 over a
+`NuDclTxRing` (`ASFWDriver/Isoch/Legacy/`, the dclprobe-proven S400 NuDCL
+design) at S400. Three new `.cpp` files appended to `legacy/sources.mk`
+(`Audio/Wire/IEC61883/{CipHeader,DbcCounter,Syt}.cpp` +
+`Isoch/Legacy/NuDclTxRing.cpp`); the AM824 encoder itself is tool-local
+(`tools/legacyaudio/amdtp_tx_encoder.*`), not part of the archive, since
+nothing else in the legacy build needs it. Runtime-verified end-to-end
+against a real Weiss INT202 on 10.15 x86_64: 48 kHz and 44.1 kHz both stream
+audibly clean once the device's clock source is synced to the incoming
+stream (`--source-arx1`, the tool's default — see its README's "Clock
+source" section for why). Full scope and design reasoning:
+`BUILD_PLAN.md`'s "M2.5 plan"; the runtime trail: its "M2.5-E output". Usage
+and flags: `tools/legacyaudio/README.md`.
 
 **The `ASFW_LEGACY_HOST` seam.** A third build mode alongside the DriverKit
 dext and the CMake-test `ASFW_HOST_TEST` mode: it defines `-DASFW_LEGACY_HOST`

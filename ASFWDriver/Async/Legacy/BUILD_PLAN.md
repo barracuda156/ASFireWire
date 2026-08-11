@@ -1108,6 +1108,115 @@ tone audible + `EXT_STATUS` lock + zero slips over a soak; then 44.1k;
 wedge-bit hygiene: record IsocHammer or repeat-run health after rounds).
 M2.5-F docs closure (tool README + trail, F1/F2 split).
 
+## M2.5-E output — runtime rounds (2026-08-11, 10.15 x86_64 mini + Weiss INT202)
+
+**D-loop build fixes** (first on-target compile+run of the M2.5 stack):
+`43a3dba` — `legacy/mockroot` (DriverKit-only symlink dir) replaces
+`-I tests/mocks` on all four legacy Makefiles, closing the mock-shadowing
+issue the M2.5 archive re-tripped (see the README's "Mock shadowing" note);
+`ea9daf7` — `legacyaudio` links `wire_math.o` alongside `rt_thread.o`
+(`MachTimebase::AbsDeltaToNanos` delegates into it; the only undefined
+symbol on the first link — everything else in the M2.5 stack resolved clean
+first try); `b98c355` — prints the decoded pre-claim `OWNER` value and the
+`kextunload` hint up front (the first mini run hit the M2-E-round-one
+classic: `WeissFirewireAudio` re-claiming ownership after a reboot).
+
+**Rung 1 (48 kHz): PASS, tone audibly confirmed clean by the user.**
+Two-controller auto-bind picked the Weiss's controller (the mini's
+two-controller lesson from dclprobe, reused via `LocalDeviceInterface()`);
+OWNER claim clean; RX layout read as 1 stream, 2 audio + 0 MIDI; ring built
+64 slots, channel 0, S400, generation 22, stable for the run; extended
+status `lock[ARX1] slip[none]` from t=2s through the end. Counters all
+on-design: refills ≈8013/s (cycle rate), callbacks ≈1252/s (ring/groupSlots
+× cycle rate, i.e. 64/6 arithmetic's 1250), `forceStops`/mismatches/overruns
+all 0; RT filler wake lateness p50 15 µs / p99 33 µs / max 190 µs against a
+750 µs budget. Clean teardown. Caveat: the time-constraint (real-time)
+thread policy was **refused** by the 10.15 kernel — best-effort scheduling
+sufficed at this cadence, but the refusal itself is an unexplained minor
+follow-up, not yet root-caused. Device clock stayed on `internal` (`0x20c`,
+source bits untouched — this predates the ARX1-default flip below) with no
+observed slip over the run.
+
+**Rung 2 (44.1 kHz): transport PASS, audibly FAILED — root-caused, fixed by
+decision-6 amendment.** Every host-side signal was clean: `status=LOCKED
+44100Hz`, `ext=lock[ARX1] slip[none]`, refills ≈8010/s, 0 mismatches/
+forceStops/overruns — yet the device produced ~3 short audible noises
+across a 30 s run, roughly 10 s apart. The TX side was exonerated by
+inspection: full-rate refills rule out lap replay, per-slot SYT is constant
+across laps (ring length ≡ 0 mod the cadence period), the filler's `& 0x1FFF`
+cycle-counter wrap is wire-invisible (8000 ≡ 8192 ≡ 0 mod 16), and the
+encoder is a verbatim host-checked port of Linux's SYT machine with nothing
+in it that has multi-second periodicity. Prime suspect: the device was
+still on `internal` clock source (select unchanged, `0x0c`, in both the 48k
+and 44.1k runs) free-running its own crystal against our bus-locked stream —
+an ARX-FIFO recenter with no slip bit raised, audible at 44.1 kHz within the
+30 s window and presumably present but sub-audible at 48 kHz over the same
+window (per-family clock-path ppm difference explains the asymmetry).
+
+Cross-checked against `references/alsa-userspace-control-protocols-impl/`
+(`protocols/dice/src/weiss/normal.rs`, `WeissInt203Protocol`): this device
+family documents ARX1 as a real clock-source capability, but the INT202's
+firmware (version `0x01000400`) reports `GLOBAL_CLOCK_CAPABILITIES =
+0x1000007e` — internal-only, under-reporting the real hardware. `626260a`
+changed the caps check from a refusal to a warning: `--source-arx1` now
+attempts the source write regardless of advertised caps, lets the readback
+arbitrate, and falls back to a rate-only select if the device actually
+refuses.
+
+**Experiment A (2026-08-11, `626260a` build): CONFIRMED.** The firmware
+accepted `source=ARX1` despite the unadvertised cap (`select -> 0x00000108`,
+`NOTIFY_CLOCK_ACCEPTED` observed, clean readback). The identical 44.1 kHz
+session with ARX1 selected ran **60 s audibly clean, zero beeps**, counters
+on-design throughout, clock-select restore accepted on exit. Rungs 1–2 both
+closed. Bonus: the DICE PLL held lock to our SYT-generated stream for the
+full 60 s — a real-device validation of the SYT machine beyond `make
+check`'s host vectors.
+
+**Verdict:** the beeps were the device free-running its internal crystal
+against a bus-locked stream (periodic ARX-FIFO recenter — no slip bit, so
+invisible to host-side monitoring); the caps register under-reports what the
+firmware actually accepts, consistent with the Linux-adjacent reference.
+Rig note: the monitoring chain is mini → INT202 (DDC, FireWire→AES) → an
+external DAC re-locking its own PLL to the INT202's output — the downstream
+DAC's re-lock behavior likely shaped the specific beep character heard, but
+the root cause is INT202-side and independent of what's downstream.
+
+**Design decision (user's call, `087ffc7`):** ARX1 sync-to-stream becomes
+`legacyaudio`'s **default**, `--keep-source` opts out. Recorded as an
+amendment to M2.5 decision 6 above — **scope TEMPORARY, tool-tier only**;
+the HAL-tier end state (M2.8) is Strategy B, device-master, and must not
+inherit this default.
+
+**Remaining, not yet run:** the 10.6/PPC (G5) rung (no target-specific code
+path exists — the flagless default is already correct there); an optional
+`--keep-source` 48 kHz soak (~300 s) to see whether the internal-clock drift
+that beeped at 44.1 kHz within 30 s eventually surfaces at 48 kHz over a
+longer window (curiosity only — ARX1 already ships as the default regardless
+of the answer).
+
+## M2.5-F output — docs closure (2026-08-11)
+
+New `tools/legacyaudio/README.md` (mirrors `tools/legacydice/README.md`'s
+structure: what it is, building — including `make check`'s host-runnable
+encoder verification, running/flags, a "Clock source" section covering the
+ARX1-default story end-to-end since it is this tool's one genuinely new
+runtime finding, reading the output, the runtime-verified matrix above
+condensed to two rows, deferred items) plus this "M2.5-E output" section
+recording the round-by-round runtime trail (D-loop build fixes, both
+rungs, Experiment A, the clock-default decision) — the M2-F precedent of
+keeping the authoritative trail out of the tool README and pointing to it
+instead. Every specific claim (flag names/defaults, status-line format,
+counter figures, commit hashes) was cross-read against `main.cpp`,
+`encoder_test.cpp`'s actual `make check` output, `DICETypes.hpp`'s
+`FormatExtStatus` (confirming `lock[ARX1]` reports the ARX1 receiver's
+frequency lock independent of clock-source selection — worth calling out
+explicitly since it reads unlike a person's first guess), and the cited
+commits' real diffs and messages before anything was written. No code
+changed; this task is docs-only. Session-directed to commit directly rather
+than the M1/M2 two-tier F1/F2 split (Sonnet drafts, Fable reviews before
+commit) — self-reviewed against the sources above in place of that second
+pass.
+
 ## Ground Rules for Sonnet sessions
 
 1. Work only tasks tagged [SONNET]; read this whole file first.
