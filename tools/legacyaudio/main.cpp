@@ -88,8 +88,10 @@ void PrintUsage(const char* argv0) {
         "  --tone HZ      sine frequency (default 440)\n"
         "  --amp A        linear amplitude 0..1 (default 0.1 = -20 dBFS)\n"
         "  --source-arx1  select clock source ARX1 (sync to our stream) for the\n"
-        "                 run when the device caps allow it; restored on exit.\n"
-        "                 Default leaves the source untouched (Linux-faithful).\n"
+        "                 run; restored on exit. Attempted even when the caps do\n"
+        "                 not advertise ARX1 (readback arbitrates; a refusal falls\n"
+        "                 back to the original source). Default leaves the source\n"
+        "                 untouched (Linux-faithful).\n"
         "  --help\n",
         argv0);
 }
@@ -410,12 +412,16 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
                             (targetRateIdx << DICE::ClockSelect::kRateShift);
     if (opts.sourceArx1) {
         if ((global.clockCaps & kClockCapSourceArx1) == 0) {
-            std::printf("  --source-arx1: caps 0x%08x lack ARX1 -- keeping source\n",
+            // This firmware does not advertise the bit, but snd-firewire-ctl-
+            // services documents arx1 as a real INT202/INT203 clock-source cap
+            // (protocols/dice/src/weiss/normal.rs, WeissInt203Protocol), so
+            // attempt the write anyway; the readback below arbitrates, and a
+            // refusal falls back to the rate-only select.
+            std::printf("  --source-arx1: caps 0x%08x do not advertise ARX1 -- attempting anyway\n",
                         global.clockCaps);
-        } else {
-            targetSelect = (targetSelect & ~DICE::ClockSelect::kSourceMask) |
-                           static_cast<uint32_t>(DICE::ClockSource::ARX1);
         }
+        targetSelect = (targetSelect & ~DICE::ClockSelect::kSourceMask) |
+                       static_cast<uint32_t>(DICE::ClockSource::ARX1);
     }
     if (targetSelect != originalSelect) {
         const unsigned acceptedBefore = notifyState.acceptedCount;
@@ -432,8 +438,20 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
             sawAccepted = notifyState.acceptedCount > acceptedBefore;
         }
         uint32_t readback = 0;
-        if (!ReadQuad(io, clockSelectAddr, readback) || readback != targetSelect) {
-            return fail("CLOCK_SELECT readback mismatch");
+        if (!ReadQuad(io, clockSelectAddr, readback)) {
+            return fail("CLOCK_SELECT readback failed");
+        }
+        if (readback != targetSelect) {
+            const uint32_t rateOnly = (originalSelect & ~DICE::ClockSelect::kRateMask) |
+                                      (targetRateIdx << DICE::ClockSelect::kRateShift);
+            if (opts.sourceArx1 && readback == rateOnly) {
+                std::printf("  device refused ARX1 source (readback 0x%08x) -- "
+                            "continuing on the original source\n",
+                            readback);
+                targetSelect = rateOnly;
+            } else {
+                return fail("CLOCK_SELECT readback mismatch");
+            }
         }
         std::printf("  clock select 0x%08x -> 0x%08x (accepted=%s)\n", originalSelect,
                     targetSelect, sawAccepted ? "yes" : "NO");
