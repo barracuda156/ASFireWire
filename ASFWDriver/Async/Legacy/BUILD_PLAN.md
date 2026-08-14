@@ -1573,6 +1573,30 @@ timed-out scan before the callback's captures go out of scope. The CIP SID
 is refreshed on recovery (node renumbering — Linux `amdtp_stream_update`
 does the same).
 
+**Adversarial review pass (same session, stand-in for the impossible local
+compile of `main.cpp`):** an agent verified every identifier/signature in
+the refactored `main.cpp` against the real headers (compile surface CLEAN
+— M2.7-D expected to get straight through), verified the dual-wire layout,
+SYT tables, memset bounds and DBC arithmetic against Linux, and confirmed
+`std::optional<ProtocolRegisterIO>` is emplace-only-safe. Fixed from its
+findings: (1) OWNER-claim leak — recovery entry cleared `claimed`
+unconditionally, so Ctrl-C aborting a `kStartFailed`-triggered recovery
+(no reset happened, claim still live) skipped the release and left a
+per-run-address claim no later run can match; now cleared only for
+reset/departure. (2) `--no-recover` reset exits now clear
+`claimed`/`selectChanged` so teardown doesn't write into the stale
+generation. (3) `NuDclTxRing::Stop()` now does TurnOffNotification + a
+0.05 s run-loop drain before releasing the channel — a queued group/
+force-stop Mach message could otherwise fire into a released channel ref
+or (per-segment rings) a dead ring object. (5) ownership match in the
+OWNER CAS is now by the low-48-bit notification address (this-run
+identity, any node id) instead of exact prior values — robust across
+multi-reset recoveries. (6) the isoch-dispatcher attach moved after
+Build's config validation. Noted, not fixed: the 10 s `RunLoopUntil`
+sync-op timeout paths leave armed completions capturing dead frames
+(pre-existing legacydice idiom, safe while IOFireWireLib's own command
+timeout is shorter; heap-latch refactor deferred).
+
 ## Ground Rules for Sonnet sessions
 
 1. Work only tasks tagged [SONNET]; read this whole file first.

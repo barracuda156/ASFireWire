@@ -174,17 +174,6 @@ bool NuDclTxRing::Build(void* deviceInterface, const NuDclTxRingConfig& config,
     impl_->device = static_cast<IOFireWireLibDeviceRef>(deviceInterface);
     impl_->slotBytes = config.slotBytes;
 
-    // The backend (FireWireLibBusImpl::Open) already installed the base
-    // callback dispatcher + TurnOnNotification on this interface. Isoch
-    // callbacks ride a separate dispatcher; attach it to the same run loop.
-    // Never removed -- it attaches once per device interface per process, so
-    // sessions that rebuild rings attach it at session setup and pass
-    // attachIsochDispatcher=false for every ring after the first.
-    if (config.attachIsochDispatcher) {
-        (*impl_->device)
-            ->AddIsochCallbackDispatcherToRunLoop(impl_->device, CFRunLoopGetCurrent());
-    }
-
     UInt32 generation = 0;
     (*impl_->device)->GetBusGeneration(impl_->device, &generation);
     startGeneration_ = static_cast<uint32_t>(generation);
@@ -198,6 +187,19 @@ bool NuDclTxRing::Build(void* deviceInterface, const NuDclTxRingConfig& config,
     if (maxBytes == 0) {
         error = "Build: every slot is zero bytes";
         return false;
+    }
+
+    // The backend (FireWireLibBusImpl::Open) already installed the base
+    // callback dispatcher + TurnOnNotification on this interface. Isoch
+    // callbacks ride a separate dispatcher; attach it to the same run loop.
+    // Never removed -- it attaches once per device interface per process, so
+    // sessions that rebuild rings attach it at session setup and pass
+    // attachIsochDispatcher=false for every ring after the first. Attached
+    // only after the config checks above, so a refused Build leaves nothing
+    // behind.
+    if (config.attachIsochDispatcher) {
+        (*impl_->device)
+            ->AddIsochCallbackDispatcherToRunLoop(impl_->device, CFRunLoopGetCurrent());
     }
     payloadStride_ = RoundUp(maxBytes, 16);
     ringSlots_ = ring;
@@ -427,6 +429,15 @@ void NuDclTxRing::Stop() {
             (*impl_->channel)->ReleaseChannel(impl_->channel);
             impl_->channelAllocated = false;
         }
+        // Stop new deliveries, then drain callbacks already sitting in the
+        // Mach queue BEFORE the refs below are released: a group or
+        // force-stop message dispatched on a later run-loop pump would
+        // otherwise fire into a released channel ref -- and, with M2.7's
+        // per-segment rings, into a dead ring object. Runs on the run-loop
+        // thread per this class's threading contract, so pumping here is
+        // legal (other clients' callbacks may interleave, as on any pump).
+        (*impl_->channel)->TurnOffNotification(impl_->channel);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
         (*impl_->channel)->Release(impl_->channel);
         impl_->channel = nullptr;
     }

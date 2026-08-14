@@ -380,17 +380,17 @@ enum class BringUp {
 /// Sections -> global state -> OWNER claim -> clock select -> RX layout: the
 /// bring-up sequence shared by session start and recovery, mirroring Linux,
 /// which runs the same start path after dice_bus_reset re-registers the
-/// owner (dice.c:235-244, dice-stream.c:382-468). On recovery,
-/// `previousOwnerValue` (the pre-reset claim, possibly carrying a stale node
-/// id) is accepted as the CAS expected value alongside NO_OWNER: the device
-/// normally forgets its owner on a bus reset (dice.c:239-240) but is not
-/// obliged to have. The owner value itself is recomputed with the CURRENT
-/// local node id, exactly as Linux does (dice-transaction.c:176-181).
+/// owner (dice.c:235-244, dice-stream.c:382-468). The owner value is
+/// recomputed with the CURRENT local node id, exactly as Linux does
+/// (dice-transaction.c:176-181); a stored owner whose low 48 bits carry THIS
+/// run's notification-space address is ours from any earlier claim this run
+/// (any node id, any number of resets) and is accepted as the CAS expected
+/// value alongside NO_OWNER -- the device normally forgets its owner on a
+/// bus reset (dice.c:239-240) but is not obliged to have.
 BringUp BringUpDevice(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& bus,
                       const Options& opts, NotifyState& notifyState,
                       const InboundAddressSpace& space, const std::string& label,
-                      bool recovery, uint64_t previousOwnerValue, DeviceState& dev,
-                      std::string& failure) {
+                      bool recovery, DeviceState& dev, std::string& failure) {
     // -- sections + global state --
     bool done = false;
     IOReturn ioStatus = kIOReturnError;
@@ -450,9 +450,13 @@ BringUp BringUpDevice(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& bus,
     const uint64_t localNodeId =
         0xFFC0ULL | (static_cast<uint64_t>(bus.GetLocalNodeID().value) & 0x3FULL);
     dev.ownerValue = (localNodeId << DICE::kOwnerNodeShift) | base48;
+    // Ours iff the low 48 bits are THIS run's kernel-chosen notification
+    // address: covers the same-run reassert AND any intermediate recovery
+    // claim under a since-renumbered node id. Other hosts and other runs
+    // carry a different address and stay foreign.
     uint64_t expectedOwner = DICE::kOwnerNoOwner;
-    if (dev.global.owner == dev.ownerValue ||
-        (recovery && previousOwnerValue != 0 && dev.global.owner == previousOwnerValue)) {
+    if (dev.global.owner != DICE::kOwnerNoOwner &&
+        (dev.global.owner & ((1ULL << DICE::kOwnerNodeShift) - 1)) == base48) {
         expectedOwner = dev.global.owner;
     }
 
@@ -1001,7 +1005,7 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
     } producerGuard = {fileMode ? &playback->producer : nullptr};
 
     do {
-        if (BringUpDevice(*io, bus, opts, notifyState, space, label, false, 0, dev, failure) !=
+        if (BringUpDevice(*io, bus, opts, notifyState, space, label, false, dev, failure) !=
             BringUp::kOk) {
             break;
         }
@@ -1105,11 +1109,18 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
                 break; // session start: fail fast, exactly the M2.5/M2.6 behavior
             }
             if (opts.noRecover) {
+                // Only reset/departure reach here (kStartFailed fails fast
+                // above, and recovery segments cannot exist w/o recovery).
+                // The reset cleared enable + owner device-side and the route
+                // is stale: skip the device-facing teardown rather than
+                // write into the old generation (decision 8).
                 if (end == SegmentEnd::kBusReset) {
                     failure = "channel force-stopped (bus reset?) -- see counters above";
                 } else if (end == SegmentEnd::kDeparted) {
                     failure = "device departed";
                 }
+                dev.claimed = false;
+                dev.selectChanged = false;
                 break;
             }
 
@@ -1121,8 +1132,15 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
                                                                : failure.c_str();
             std::printf("  RECOVERY %u (%s): re-arming per the Linux dice_bus_reset sequence\n",
                         recoveries, cause);
-            const uint64_t previousOwnerValue = dev.ownerValue;
-            dev.claimed = false; // the reset cleared it device-side (dice.c:239-240)
+            if (end == SegmentEnd::kBusReset || end == SegmentEnd::kDeparted) {
+                // The reset cleared the claim device-side (dice.c:239-240).
+                // A failed restart attempt (kStartFailed) saw NO reset: the
+                // claim is still live and must survive to teardown if this
+                // recovery is aborted -- clearing it here would leak the
+                // OWNER (per-run address, unmatchable by any later run)
+                // until a device power-cycle.
+                dev.claimed = false;
+            }
 
             bool recovered = false;
             const CFAbsoluteTime recoverStart = CFAbsoluteTimeGetCurrent();
@@ -1138,7 +1156,7 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
                 // Phases are time-bounded, attempts are not (decision 11).
                 if (RescanAndRoute(bus, registry, guid, io)) {
                     BringUp st = BringUpDevice(*io, bus, opts, notifyState, space, label, true,
-                                               previousOwnerValue, dev, failure);
+                                               dev, failure);
                     if (st == BringUp::kOk && (dev.pcmChannels != encCfg.pcmChannels ||
                                                dev.midiPorts != encCfg.midiPorts)) {
                         failure = "device stream layout changed across recovery -- not resuming";
