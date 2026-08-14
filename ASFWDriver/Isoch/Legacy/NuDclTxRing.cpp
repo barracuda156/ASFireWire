@@ -158,8 +158,12 @@ bool NuDclTxRing::Build(void* deviceInterface, const NuDclTxRingConfig& config,
         error = "Build: null device interface";
         return false;
     }
-    if (impl_->pool != nullptr) {
-        error = "Build: ring already built";
+    // One-shot enforcement: impl_->buffer survives Stop() (freed only by the
+    // destructor), so it also catches Build-after-Stop -- which would leak
+    // this buffer and dangle the RT-mirrored pointers. Recovery builds a
+    // fresh ring object instead (M2.7 plan, decision 9).
+    if (impl_->pool != nullptr || impl_->buffer != nullptr) {
+        error = "Build: ring objects are one-shot -- construct a fresh ring";
         return false;
     }
     const uint32_t ring = config.ringSlots;
@@ -173,9 +177,13 @@ bool NuDclTxRing::Build(void* deviceInterface, const NuDclTxRingConfig& config,
     // The backend (FireWireLibBusImpl::Open) already installed the base
     // callback dispatcher + TurnOnNotification on this interface. Isoch
     // callbacks ride a separate dispatcher; attach it to the same run loop.
-    // Never removed: the ring is one-shot per process (dclprobe precedent).
-    (*impl_->device)
-        ->AddIsochCallbackDispatcherToRunLoop(impl_->device, CFRunLoopGetCurrent());
+    // Never removed -- it attaches once per device interface per process, so
+    // sessions that rebuild rings attach it at session setup and pass
+    // attachIsochDispatcher=false for every ring after the first.
+    if (config.attachIsochDispatcher) {
+        (*impl_->device)
+            ->AddIsochCallbackDispatcherToRunLoop(impl_->device, CFRunLoopGetCurrent());
+    }
 
     UInt32 generation = 0;
     (*impl_->device)->GetBusGeneration(impl_->device, &generation);

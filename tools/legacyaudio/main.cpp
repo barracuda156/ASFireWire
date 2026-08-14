@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 ASFireWire Project
 //
-// main.cpp -- tools/legacyaudio: the M2.5/M2.6 composition root. Streams
+// main.cpp -- tools/legacyaudio: the M2.5/M2.6/M2.7 composition root. Streams
 // audio -- a host-generated test tone, or a WAV/AIFF playlist -- to a DICE
 // audio device's RX stream 0 over a NuDCL isochronous ring at S400, per the
-// frozen designs in ASFWDriver/Async/Legacy/BUILD_PLAN.md ("M2.5 plan" and
-// "M2.6 plan" -- read those first; every decision below is recorded there,
-// this file is wiring).
+// frozen designs in ASFWDriver/Async/Legacy/BUILD_PLAN.md ("M2.5 plan",
+// "M2.6 plan" and "M2.7 plan" -- read those first; every decision below is
+// recorded there, this file is wiring).
+//
+// M2.7 split (decision 12): RunAudioSession = session scope (route, OWNER,
+// clock select, RX layout, encoder, producer/FIFO); RunStreamSegment = one
+// ring + filler life. A bus reset or replug ends a segment, and recovery
+// (BringUpDevice with recovery=true, per the Linux dice_bus_reset sequence)
+// re-arms a fresh segment that resumes from the FIFO. Rates cover the full
+// INT202 matrix incl. DICE dual-wire above 96k.
 //
 // Composition: bus discovery + DICE control exactly as tools/legacydice
 // (ROMScanner + DeviceRegistry + audio-candidate gate + owner claim +
@@ -51,6 +58,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -108,6 +116,9 @@ struct Options {
     // topology. TEMPORARY policy -- the HAL-tier end state is device-master
     // (Strategy B); do not propagate the host clock once HAL lands.
     bool sourceArx1 = true;
+    // M2.7 decision 11: recovery on by default; this restores the fail-fast
+    // M2.5/M2.6 behavior for debugging.
+    bool noRecover = false;
 };
 
 void PrintUsage(const char* argv0) {
@@ -116,8 +127,8 @@ void PrintUsage(const char* argv0) {
         "\n"
         "Streams audio to the first DICE audio candidate on the bus (RX stream\n"
         "0) over a NuDCL isoch ring at S400: a test tone by default, or the\n"
-        "given PCM files. See ASFWDriver/Async/Legacy/BUILD_PLAN.md, \"M2.5\n"
-        "plan\" and \"M2.6 plan\".\n"
+        "given PCM files. Survives bus resets and yank/replug mid-play. See\n"
+        "ASFWDriver/Async/Legacy/BUILD_PLAN.md, \"M2.5\"/\"M2.6\"/\"M2.7 plan\".\n"
         "\n"
         "  --file PATH    add a file to the playlist (repeatable; bare paths work too)\n"
         "                 WAV PCM 16/24-bit LE, AIFF/AIFF-C 16/24-bit (NONE/twos/sowt).\n"
@@ -140,6 +151,9 @@ void PrintUsage(const char* argv0) {
         "                 attempted even when caps do not advertise ARX1 (readback\n"
         "                 arbitrates, refusal falls back to the original source).\n"
         "                 --source-arx1 is accepted for compatibility (default).\n"
+        "  --no-recover   fail fast on a bus reset or unplug (default: quiesce,\n"
+        "                 re-claim, re-arm and resume from the FIFO -- yank and\n"
+        "                 replug mid-play is expected to recover by itself)\n"
         "  --help\n",
         argv0);
 }
@@ -184,6 +198,8 @@ bool ParseArgs(int argc, char** argv, Options& opts, bool& wantHelp) {
             opts.sourceArx1 = true; // compatibility: now the default
         } else if (arg == "--keep-source") {
             opts.sourceArx1 = false;
+        } else if (arg == "--no-recover") {
+            opts.noRecover = true;
         } else if (!arg.empty() && arg[0] != '-') {
             opts.files.push_back(arg); // bare path: `legacyaudio side-a.wav`
         } else {
@@ -330,6 +346,592 @@ struct SessionResult {
     std::string failure;
 };
 
+// ---- device-scoped bring-up (M2.7 decision 12: session vs segment split) ----
+
+/// Everything the device-facing side of a session holds, refreshed by
+/// BringUpDevice() at session start and after every bus reset / replug. The
+/// four teardown flags gate the final unwind exactly like the M2.5 locals
+/// they replace: teardown mirrors what was actually achieved.
+struct DeviceState {
+    DICE::GeneralSections sections{};
+    DICE::GlobalState global{};
+    ASFW::Async::FWAddress ownerAddress{};
+    ASFW::Async::FWAddress clockSelectAddr{};
+    ASFW::Async::FWAddress enableAddr{};
+    ASFW::Async::FWAddress rxIsochAddr{};
+    ASFW::Async::FWAddress statusAddr{};
+    ASFW::Async::FWAddress extStatusAddr{};
+    uint64_t ownerValue{0};
+    uint32_t originalSelect{0}; ///< pre-session device value; set once, survives recovery
+    uint32_t pcmChannels{0};
+    uint32_t midiPorts{0};
+    bool claimed{false};
+    bool selectChanged{false};
+    bool deviceEnabled{false};
+    bool rxChannelSet{false};
+};
+
+enum class BringUp {
+    kOk,
+    kRetry, ///< transient (device still waking after a reset) -- try again
+    kFatal, ///< foreign owner, refused rate, implausible layout -- stop
+};
+
+/// Sections -> global state -> OWNER claim -> clock select -> RX layout: the
+/// bring-up sequence shared by session start and recovery, mirroring Linux,
+/// which runs the same start path after dice_bus_reset re-registers the
+/// owner (dice.c:235-244, dice-stream.c:382-468). On recovery,
+/// `previousOwnerValue` (the pre-reset claim, possibly carrying a stale node
+/// id) is accepted as the CAS expected value alongside NO_OWNER: the device
+/// normally forgets its owner on a bus reset (dice.c:239-240) but is not
+/// obliged to have. The owner value itself is recomputed with the CURRENT
+/// local node id, exactly as Linux does (dice-transaction.c:176-181).
+BringUp BringUpDevice(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& bus,
+                      const Options& opts, NotifyState& notifyState,
+                      const InboundAddressSpace& space, const std::string& label,
+                      bool recovery, uint64_t previousOwnerValue, DeviceState& dev,
+                      std::string& failure) {
+    // -- sections + global state --
+    bool done = false;
+    IOReturn ioStatus = kIOReturnError;
+    DICE::DICETransaction dice(io);
+    dice.ReadGeneralSections([&](IOReturn status, DICE::GeneralSections s) {
+        ioStatus = status;
+        dev.sections = s;
+        done = true;
+    });
+    if (!RunLoopUntil(done, 10.0) || ioStatus != kIOReturnSuccess) {
+        failure = "ReadGeneralSections failed";
+        return BringUp::kRetry;
+    }
+
+    done = false;
+    ioStatus = kIOReturnError;
+    dice.ReadGlobalState(dev.sections, [&](IOReturn status, DICE::GlobalState g) {
+        ioStatus = status;
+        dev.global = g;
+        done = true;
+    });
+    if (!RunLoopUntil(done, 10.0) || ioStatus != kIOReturnSuccess) {
+        failure = "ReadGlobalState failed";
+        return BringUp::kRetry;
+    }
+
+    char capsBuf[128];
+    std::printf("  %s %s: owner=0x%016llx rate=%u Hz select=0x%08x caps=0x%08x ext=%s\n",
+                label.c_str(), recovery ? "re-claim" : "pre-claim",
+                static_cast<unsigned long long>(dev.global.owner), dev.global.sampleRate,
+                dev.global.clockSelect, dev.global.clockCaps,
+                DICE::FormatExtStatus(dev.global.extStatus, capsBuf, sizeof(capsBuf)));
+    if (!recovery && dev.global.owner != DICE::kOwnerNoOwner) {
+        // The M2-E round-one lesson: a pre-claimed OWNER on a legacy Mac is
+        // almost always the vendor kext (WeissFirewireAudio,
+        // tc.tctechnologies.driver.WeissFirewire), which re-loads on boot and
+        // makes the CAS below fail lock_compare_fail. Say so up front.
+        std::printf("  NOTE: OWNER is already claimed. If the claim below fails, unload the\n"
+                    "  vendor driver first: sudo kextunload -b tc.tctechnologies.driver.WeissFirewire\n");
+    }
+
+    dev.ownerAddress =
+        DICE::MakeDICEAddress(dev.sections.global.offset + DICE::GlobalOffset::kOwnerHi);
+    dev.clockSelectAddr =
+        DICE::MakeDICEAddress(dev.sections.global.offset + DICE::GlobalOffset::kClockSelect);
+    dev.enableAddr =
+        DICE::MakeDICEAddress(dev.sections.global.offset + DICE::GlobalOffset::kEnable);
+    dev.statusAddr =
+        DICE::MakeDICEAddress(dev.sections.global.offset + DICE::GlobalOffset::kStatus);
+    dev.extStatusAddr =
+        DICE::MakeDICEAddress(dev.sections.global.offset + DICE::GlobalOffset::kExtStatus);
+
+    // -- OWNER claim (legacydice recipe; the stale-claim reassert generalized
+    //    to the recovery case, M2.7 decision 8) --
+    const uint64_t base48 =
+        (static_cast<uint64_t>(space.address.addressHi) << 32) | space.address.addressLo;
+    const uint64_t localNodeId =
+        0xFFC0ULL | (static_cast<uint64_t>(bus.GetLocalNodeID().value) & 0x3FULL);
+    dev.ownerValue = (localNodeId << DICE::kOwnerNodeShift) | base48;
+    uint64_t expectedOwner = DICE::kOwnerNoOwner;
+    if (dev.global.owner == dev.ownerValue ||
+        (recovery && previousOwnerValue != 0 && dev.global.owner == previousOwnerValue)) {
+        expectedOwner = dev.global.owner;
+    }
+
+    done = false;
+    ASFW::Async::AsyncStatus casStatus{};
+    uint64_t previousOwner = 0;
+    (void)io.CompareSwap64BE(dev.ownerAddress, expectedOwner, dev.ownerValue,
+                             [&](ASFW::Async::AsyncStatus status, uint64_t previous) {
+                                 casStatus = status;
+                                 previousOwner = previous;
+                                 done = true;
+                             });
+    if (!RunLoopUntil(done, 10.0) || casStatus != ASFW::Async::AsyncStatus::kSuccess) {
+        failure = std::string("OWNER CompareSwap64BE failed (") +
+                  ASFW::Async::ToString(casStatus) + ")";
+        return BringUp::kRetry;
+    }
+    if (previousOwner != expectedOwner && previousOwner != dev.ownerValue) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "OWNER held by 0x%016llx -- not claiming",
+                      static_cast<unsigned long long>(previousOwner));
+        failure = buf;
+        return BringUp::kFatal;
+    }
+    dev.claimed = true;
+    if (!recovery) {
+        std::printf("  OWNER claimed (notification space 0x%04x:%08x)\n",
+                    space.address.addressHi, space.address.addressLo);
+    } else {
+        std::printf("  OWNER re-claimed at node %u (device held 0x%016llx)\n",
+                    static_cast<unsigned>(bus.GetLocalNodeID().value & 0x3F),
+                    static_cast<unsigned long long>(previousOwner));
+    }
+
+    // -- clock select: rate (and optionally source), Linux select_clock --
+    uint32_t targetRateIdx = 0;
+    {
+        bool inTable = false;
+        for (const auto& entry : DICE::kDiceRateTable) {
+            if (entry.hz == opts.rateHz) {
+                targetRateIdx = entry.rateIndex;
+                inTable = true;
+                break;
+            }
+        }
+        if (!inTable) {
+            failure = "rate not in the DICE rate table";
+            return BringUp::kFatal;
+        }
+    }
+    if (!DICE::DiceClockCapsSupportRate(dev.global.clockCaps, opts.rateHz)) {
+        failure = "device caps lack the requested rate";
+        return BringUp::kFatal;
+    }
+    if (!recovery) {
+        // The restore target for teardown. On recovery the device usually
+        // kept our select across the reset (only streaming and the owner are
+        // cleared, dice-stream.c:592-599) -- the pre-session value must not
+        // be overwritten with our own setting.
+        dev.originalSelect = dev.global.clockSelect;
+    }
+    const uint32_t currentSelect = dev.global.clockSelect;
+    uint32_t targetSelect = (currentSelect & ~DICE::ClockSelect::kRateMask) |
+                            (targetRateIdx << DICE::ClockSelect::kRateShift);
+    if (opts.sourceArx1) {
+        if (!recovery && (dev.global.clockCaps & kClockCapSourceArx1) == 0) {
+            // This firmware does not advertise the bit, but snd-firewire-ctl-
+            // services documents arx1 as a real INT202/INT203 clock-source cap
+            // (protocols/dice/src/weiss/normal.rs, WeissInt203Protocol), so
+            // attempt the write anyway; the readback below arbitrates, and a
+            // refusal falls back to the rate-only select.
+            std::printf("  --source-arx1: caps 0x%08x do not advertise ARX1 -- attempting anyway\n",
+                        dev.global.clockCaps);
+        }
+        targetSelect = (targetSelect & ~DICE::ClockSelect::kSourceMask) |
+                       static_cast<uint32_t>(DICE::ClockSource::ARX1);
+    }
+    if (targetSelect != currentSelect) {
+        const unsigned acceptedBefore = notifyState.acceptedCount;
+        if (!WriteQuad(io, dev.clockSelectAddr, targetSelect)) {
+            failure = "CLOCK_SELECT write failed";
+            return BringUp::kRetry;
+        }
+        // Linux waits NOTIFICATION_TIMEOUT_MS=100 for NOTIFY_CLOCK_ACCEPTED
+        // and treats a value-unchanged write's missing notification as
+        // success (dice-stream.c:92-96); generous 2 s here.
+        bool sawAccepted = false;
+        for (int i = 0; i < 20 && !sawAccepted; ++i) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, true);
+            sawAccepted = notifyState.acceptedCount > acceptedBefore;
+        }
+        uint32_t readback = 0;
+        if (!ReadQuad(io, dev.clockSelectAddr, readback)) {
+            failure = "CLOCK_SELECT readback failed";
+            return BringUp::kRetry;
+        }
+        if (readback != targetSelect) {
+            const uint32_t rateOnly = (currentSelect & ~DICE::ClockSelect::kRateMask) |
+                                      (targetRateIdx << DICE::ClockSelect::kRateShift);
+            if (opts.sourceArx1 && readback == rateOnly) {
+                std::printf("  device refused ARX1 source (readback 0x%08x) -- "
+                            "continuing on the original source\n",
+                            readback);
+                targetSelect = rateOnly;
+            } else {
+                failure = "CLOCK_SELECT readback mismatch";
+                return BringUp::kFatal;
+            }
+        }
+        std::printf("  clock select 0x%08x -> 0x%08x (accepted=%s)\n", currentSelect,
+                    targetSelect, sawAccepted ? "yes" : "NO");
+    }
+    dev.selectChanged = (targetSelect != dev.originalSelect);
+
+    // -- RX stream 0 parameters (dice-stream.c get_register_params). Re-read
+    //    on EVERY bring-up: the layout registers can change with the rate
+    //    (dice-stream.c:298-302) --
+    const uint32_t rxBase = dev.sections.rxStreamFormat.offset;
+    uint32_t rxCount = 0;
+    uint32_t rxSizeQuads = 0;
+    if (!ReadQuad(io, DICE::MakeDICEAddress(rxBase + DICE::RxOffset::kNumber), rxCount) ||
+        !ReadQuad(io, DICE::MakeDICEAddress(rxBase + DICE::RxOffset::kSize), rxSizeQuads)) {
+        failure = "RX_NUMBER/RX_SIZE read failed";
+        return BringUp::kRetry;
+    }
+    if (rxCount == 0) {
+        failure = "device reports zero RX streams";
+        return BringUp::kRetry;
+    }
+    uint32_t pcmChannels = 0;
+    uint32_t midiPorts = 0;
+    if (!ReadQuad(io, DICE::MakeDICEAddress(rxBase + DICE::RxOffset::kNumberAudio),
+                  pcmChannels) ||
+        !ReadQuad(io, DICE::MakeDICEAddress(rxBase + DICE::RxOffset::kNumberMidi), midiPorts)) {
+        failure = "RX stream 0 audio/midi count read failed";
+        return BringUp::kRetry;
+    }
+    dev.rxIsochAddr = DICE::MakeDICEAddress(rxBase + DICE::RxOffset::kIsochronous);
+    std::printf("  RX: %u stream(s) (stride %u quadlets), stream 0: %u audio + %u MIDI\n",
+                rxCount, rxSizeQuads, pcmChannels, midiPorts);
+    if (pcmChannels == 0 || pcmChannels > 16) {
+        failure = "implausible RX PCM channel count";
+        return BringUp::kFatal;
+    }
+    dev.pcmChannels = pcmChannels;
+    dev.midiPorts = midiPorts;
+    return BringUp::kOk;
+}
+
+/// Refresh discovery after a bus reset / replug: the pre-reset
+/// DeviceRouteToken is permanently stale once the generation bumps, so
+/// recovery re-scans and re-routes by GUID (M2.7 decision 8), rebinding `io`
+/// on success. Linux's equivalent is fw_iso_resources_update plus the core's
+/// re-enumeration; here the ROM scan + registry upsert carry that weight.
+bool RescanAndRoute(FireWireLibBusImpl& bus, Discovery::DeviceRegistry& registry,
+                    Discovery::Guid64 guid,
+                    std::optional<Ports::ProtocolRegisterIO>& io) {
+    const std::vector<uint8_t> nodes = bus.DiscoveredRemoteNodes();
+    if (nodes.empty()) {
+        return false;
+    }
+    Discovery::SpeedPolicy speedPolicy;
+    const Discovery::ROMScannerParams params;
+    Discovery::ROMScanner scanner(bus, speedPolicy, params);
+    Discovery::ROMScanRequest request;
+    request.gen = bus.GetGeneration();
+    request.localNodeId = bus.GetLocalNodeID().value;
+    request.targetNodes = nodes;
+    bool scanDone = false;
+    std::vector<Discovery::ConfigROM> roms;
+    if (!scanner.Start(request,
+                       [&](Discovery::Generation, std::vector<Discovery::ConfigROM> r, bool) {
+                           roms = std::move(r);
+                           scanDone = true;
+                       })) {
+        return false;
+    }
+    if (!RunLoopUntil(scanDone, 10.0)) {
+        scanner.Abort(request.gen); // the callback captures locals -- never leave it armed
+        return false;
+    }
+    for (const auto& rom : roms) {
+        (void)registry.UpsertFromROM(rom,
+                                     speedPolicy.ForNode(static_cast<uint8_t>(rom.nodeId)));
+    }
+    const auto routeOpt = registry.CurrentRoute(guid);
+    if (!routeOpt || !*routeOpt) {
+        return false;
+    }
+    io.emplace(bus, bus, registry, *routeOpt);
+    return true;
+}
+
+// ---- one streaming segment: ring build -> enable -> monitor -> quiesce ----
+
+enum class SegmentEnd {
+    kStartFailed, ///< before the device was enabled -- retriable after recovery
+    kFatal,       ///< encoder/ring drift or source binding -- never retried
+    kInterrupted,
+    kPlaylistDone,
+    kTimeLimit,
+    kBusReset, ///< force-stop or generation bump -- recovery re-arms
+    kDeparted, ///< device left the bus -- recovery waits for it
+};
+
+struct SegmentStats {
+    uint32_t refills{0};
+    uint32_t callbacks{0};
+    uint32_t forceStops{0};
+    uint32_t mismatches{0};
+    double seconds{0.0}; ///< wall time from enable to quiesce
+};
+
+SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& bus,
+                            const Options& opts, DeviceState& dev,
+                            legacyaudio::AmdtpTxEncoder& encoder, FilePlayback* playback,
+                            const NuDclTxRingConfig& ringCfgBase, bool attachDispatcher,
+                            double remainingSeconds, const bool& departed,
+                            SegmentStats& stats, std::string& failure) {
+    const bool fileMode = (playback != nullptr);
+    std::string error;
+
+    // File mode: silence through prefill and the sync lap; the FIFO is
+    // reattached exactly at GLOBAL_ENABLE (M2.6 decision 7). On a recovery
+    // segment this is also what keeps the not-yet-played audio waiting in
+    // the FIFO instead of draining into a ring the device cannot hear.
+    if (fileMode && !encoder.SetSource(nullptr, error)) {
+        failure = "silencing the source: " + error;
+        return SegmentEnd::kFatal;
+    }
+
+    NuDclTxRingConfig ringCfg = ringCfgBase;
+    ringCfg.attachIsochDispatcher = attachDispatcher;
+    const uint32_t ringSlots = ringCfg.ringSlots;
+
+    // A fresh ring object per segment: NuDclTxRing is one-shot by contract
+    // (M2.7 decision 9).
+    NuDclTxRing ring;
+    if (!ring.Build(bus.LocalDeviceInterface(), ringCfg, error)) {
+        failure = "ring Build: " + error;
+        return SegmentEnd::kStartFailed;
+    }
+
+    // Prefill lap 0: real stream shape, SYT_NO_INFO (cycle unknown until
+    // stamps flow; the device is not enabled yet and never sees this lap).
+    encoder.ResetStream();
+    for (uint32_t i = 0; i < ringSlots; ++i) {
+        const uint32_t bytes = encoder.EncodeNextCycle(
+            ring.SlotPayload(i), legacyaudio::AmdtpTxEncoder::kCycleUnknown);
+        if (bytes != ring.SlotBytes(i)) {
+            failure = "prefill size mismatch -- encoder/ring drift";
+            return SegmentEnd::kFatal;
+        }
+    }
+
+    if (!ring.Start(error)) {
+        failure = "ring Start: " + error;
+        return SegmentEnd::kStartFailed;
+    }
+    std::printf("  ring started: %u slots, channel %u at speed S%s (generation %u)\n",
+                ringSlots, ring.AllocatedChannel(),
+                ring.NegotiatedSpeed() == 0   ? "100"
+                : ring.NegotiatedSpeed() == 1 ? "200"
+                : ring.NegotiatedSpeed() == 2 ? "400"
+                : ring.NegotiatedSpeed() == 3 ? "800"
+                                              : "?",
+                ring.StartGeneration());
+    if (ring.NegotiatedSpeed() != 2) {
+        // The S8 lesson: never let a non-S400 negotiation stand.
+        ring.Stop();
+        failure = "negotiated speed is not S400 -- refusing to stream";
+        return SegmentEnd::kStartFailed;
+    }
+
+    // -- wait for timestamps (cycle lock) --
+    bool stamped = false;
+    for (int i = 0; i < 100 && !stamped; ++i) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+        for (uint32_t s = 0; s < ringSlots && !stamped; ++s) {
+            stamped = ring.TimestampAt(s) != 0;
+        }
+    }
+    if (!stamped) {
+        ring.Stop();
+        failure = "no timestamps within 1 s -- ring did not execute";
+        return SegmentEnd::kStartFailed;
+    }
+
+    // -- RT filler: rewrite every slot with cycle-accurate SYT --
+    dclprobe::MachTimebase timebase;
+    const uint64_t periodNs = 750000ULL;
+    dclprobe::TimeConstraintThread rt(timebase, periodNs, periodNs / 4, periodNs);
+    FillerContext filler;
+    filler.ring = &ring;
+    filler.encoder = &encoder;
+    filler.lastStamp.assign(ringSlots, 0);
+    if (!rt.Start(&FillerTick, &filler)) {
+        ring.Stop();
+        failure = "RT filler thread failed to start";
+        return SegmentEnd::kStartFailed;
+    }
+    std::printf("  RT filler: time-constraint policy %s\n",
+                rt.PolicyApplied() ? "GRANTED" : "REFUSED (running best-effort)");
+
+    // One full valid lap before the device may listen.
+    const CFAbsoluteTime lapDeadline = CFAbsoluteTimeGetCurrent() + 2.0;
+    while (filler.refills < ringSlots && CFAbsoluteTimeGetCurrent() < lapDeadline) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+    }
+    if (filler.refills < ringSlots) {
+        filler.stopFlag = 1;
+        rt.RequestStop();
+        rt.Join();
+        ring.Stop();
+        failure = "filler did not complete a lap -- stamps stalled?";
+        return SegmentEnd::kStartFailed;
+    }
+
+    // -- point the device at the channel and enable (dice-stream.c order) --
+    if (!WriteQuad(io, dev.rxIsochAddr, ring.AllocatedChannel())) {
+        filler.stopFlag = 1;
+        rt.RequestStop();
+        rt.Join();
+        ring.Stop();
+        failure = "RX_ISOCHRONOUS write failed";
+        return SegmentEnd::kStartFailed;
+    }
+    dev.rxChannelSet = true;
+    if (!WriteQuad(io, dev.enableAddr, 1)) {
+        filler.stopFlag = 1;
+        rt.RequestStop();
+        rt.Join();
+        ring.Stop();
+        failure = "GLOBAL_ENABLE write failed";
+        return SegmentEnd::kStartFailed;
+    }
+    dev.deviceEnabled = true;
+    if (fileMode) {
+        // The device is listening now: hand the encoder the real audio (M2.6
+        // decision 7). The FIFO has been filling since StartThread() -- and
+        // across a recovery it holds exactly where playback left off.
+        if (!encoder.SetSource(&playback->source, error)) {
+            filler.stopFlag = 1;
+            rt.RequestStop();
+            rt.Join();
+            ring.Stop();
+            failure = "binding the file source: " + error;
+            return SegmentEnd::kFatal;
+        }
+        std::printf("  device enabled -- playing %u file(s) at %u Hz\n",
+                    static_cast<unsigned>(playback->producer.Entries().size()), opts.rateHz);
+    } else {
+        std::printf("  device enabled -- streaming %u s of %u Hz tone at %u Hz sample rate\n",
+                    opts.runSeconds, opts.toneHz, opts.rateHz);
+    }
+
+    // -- run + monitor --
+    const CFAbsoluteTime startTime = CFAbsoluteTimeGetCurrent();
+    double lastReport = 0.0;
+    bool playlistDone = false;
+    SegmentEnd end = SegmentEnd::kInterrupted;
+    for (;;) {
+        // File mode polls finer so the end of the playlist is noticed promptly;
+        // the heartbeat below still prints every 2 s either way.
+        PumpRunLoop(fileMode ? 0.25 : 2.0);
+        const double elapsed = CFAbsoluteTimeGetCurrent() - startTime;
+
+        if (gInterrupted != 0) {
+            std::printf("  interrupted -- stopping and tearing down cleanly\n");
+            end = SegmentEnd::kInterrupted;
+            break;
+        }
+        if (filler.sizeMismatches != 0) {
+            failure = "encoder/ring drift detected on the hot path";
+            end = SegmentEnd::kFatal;
+            break;
+        }
+        if (ring.ForceStopCount() != 0) {
+            end = SegmentEnd::kBusReset;
+            break;
+        }
+        if (departed) {
+            end = SegmentEnd::kDeparted;
+            break;
+        }
+        if (ring.CurrentGeneration() != ring.StartGeneration()) {
+            // Belt over the force-stop braces: a reset whose force-stop
+            // callback was somehow missed must still not keep streaming
+            // into the new generation.
+            end = SegmentEnd::kBusReset;
+            break;
+        }
+
+        if (elapsed - lastReport >= 2.0) {
+            lastReport = elapsed;
+            uint32_t status = 0;
+            uint32_t extStatus = 0;
+            char statusBuf[40];
+            char extBuf[128];
+            char fileBuf[64];
+            fileBuf[0] = '\0';
+            if (fileMode) {
+                std::snprintf(fileBuf, sizeof(fileBuf), " fifo=%u/%u under=%u",
+                              playback->fifo.ReadableFrames(), playback->fifo.CapacityFrames(),
+                              playback->source.UnderrunFrames());
+            }
+            const bool statusOk = ReadQuad(io, dev.statusAddr, status) &&
+                                  ReadQuad(io, dev.extStatusAddr, extStatus);
+            std::printf(
+                "  t=%3us refills=%u callbacks=%u forceStops=%u gen=%u status=%s ext=%s%s\n",
+                static_cast<unsigned>(elapsed + 0.5), filler.refills, ring.CallbackCount(),
+                ring.ForceStopCount(), ring.CurrentGeneration(),
+                statusOk ? DICE::FormatGlobalStatus(status, statusBuf, sizeof(statusBuf))
+                         : "(read failed)",
+                statusOk ? DICE::FormatExtStatus(extStatus, extBuf, sizeof(extBuf)) : "",
+                fileBuf);
+        }
+
+        if (fileMode && playback->fifo.Drained()) {
+            playlistDone = true;
+            end = SegmentEnd::kPlaylistDone;
+            break;
+        }
+        if (remainingSeconds > 0.0 && elapsed >= remainingSeconds) {
+            end = SegmentEnd::kTimeLimit;
+            break;
+        }
+    }
+    stats.seconds = CFAbsoluteTimeGetCurrent() - startTime;
+
+    if (playlistDone) {
+        // The filler writes each slot a full lap ahead of its transmission, so
+        // the last real frames are still in the ring at this point. Let them
+        // leave before anything is torn down.
+        PumpRunLoop(2.0 * static_cast<double>(ringSlots) / 8000.0 + 0.05);
+        std::printf("  playlist finished\n");
+    }
+
+    // -- segment quiesce (M2.5 decision 7 order; the producer is
+    //    session-scoped and survives segments) --
+    filler.stopFlag = 1;
+    rt.RequestStop();
+    rt.Join();
+    if (end == SegmentEnd::kBusReset || end == SegmentEnd::kDeparted) {
+        // The device disabled itself and dropped the owner on the reset
+        // (dice.c:239-240, dice-stream.c:592-599) and our route is stale:
+        // no writes into a stale generation (M2.7 decision 8). Recovery
+        // re-establishes both on the fresh route.
+        dev.rxChannelSet = false;
+        dev.deviceEnabled = false;
+        std::printf("  %s -- quiesced (filler + ring stopped; the FIFO holds position)\n",
+                    end == SegmentEnd::kBusReset ? "bus reset" : "device departed");
+    } else {
+        if (dev.rxChannelSet) {
+            (void)WriteQuad(io, dev.rxIsochAddr, 0xFFFFFFFFu);
+            dev.rxChannelSet = false;
+        }
+        if (dev.deviceEnabled) {
+            (void)WriteQuad(io, dev.enableAddr, 0);
+            dev.deviceEnabled = false;
+        }
+    }
+    ring.Stop();
+
+    // Scheduling report (dclprobe format, abbreviated) -- per segment, since
+    // the RT thread's life is the segment's.
+    const auto lateness = rt.Lateness().Summarize();
+    std::printf("  RT: ticks=%llu overruns=%llu wake lateness p50=%lld p99=%lld max=%lld ns\n",
+                static_cast<unsigned long long>(rt.Ticks()),
+                static_cast<unsigned long long>(rt.Overruns()),
+                static_cast<long long>(lateness.p50), static_cast<long long>(lateness.p99),
+                static_cast<long long>(lateness.max));
+    stats.refills = filler.refills;
+    stats.callbacks = ring.CallbackCount();
+    stats.forceStops = ring.ForceStopCount();
+    stats.mismatches = filler.sizeMismatches;
+    return end;
+}
+
 SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry& registry,
                               Discovery::Guid64 guid, const std::string& label,
                               const Options& opts, FilePlayback* playback) {
@@ -339,8 +941,10 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
         result.failure = "no live route";
         return result;
     }
-    Ports::ProtocolRegisterIO io(bus, bus, registry, *routeOpt);
-    DICE::DICETransaction dice(io);
+    // Rebound by RescanAndRoute after every bus reset / replug: the route
+    // token is permanently stale once the generation bumps.
+    std::optional<Ports::ProtocolRegisterIO> io;
+    io.emplace(bus, bus, registry, *routeOpt);
 
     DICE::NotificationMailbox::Reset();
     NotifyState notifyState;
@@ -359,253 +963,33 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
         return result;
     }
 
-    // Everything below funnels through this cleanup path; state accumulates
-    // so teardown mirrors exactly what was set up (BUILD_PLAN.md M2.5
-    // decision 7 ordering).
-    bool claimed = false;
-    bool selectChanged = false;
-    bool deviceEnabled = false;
-    bool rxChannelSet = false;
-    uint32_t originalSelect = 0;
-    uint64_t ownerValue = 0;
-    DICE::GeneralSections sections{};
-    ASFW::Async::FWAddress ownerAddress{};
-    ASFW::Async::FWAddress clockSelectAddr{};
-    ASFW::Async::FWAddress enableAddr{};
-    ASFW::Async::FWAddress rxIsochAddr{};
+    // Hot-plug edges (M2.7 decision 7): forwarded from the backend's IOKit
+    // matching thunks, so they fire on this thread inside the run-loop
+    // pumps. `departed` fires for ANY tracked device on the bound bus -- a
+    // false positive just costs one quiesce + rescan + re-arm.
+    bool departed = false;
+    bus.SetBusEventObserver(
+        []() { std::printf("  [bus] device arrival\n"); },
+        [&departed]() {
+            std::printf("  [bus] device departure\n");
+            departed = true;
+        });
 
-    auto fail = [&](const std::string& why) -> SessionResult {
-        result.failure = why;
-        if (rxChannelSet) {
-            (void)WriteQuad(io, rxIsochAddr, 0xFFFFFFFFu);
-        }
-        if (deviceEnabled) {
-            (void)WriteQuad(io, enableAddr, 0);
-        }
-        if (selectChanged) {
-            (void)WriteQuad(io, clockSelectAddr, originalSelect);
-            PumpRunLoop(0.5);
-        }
-        if (claimed) {
-            bool done = false;
-            (void)io.CompareSwap64BE(ownerAddress, ownerValue, DICE::kOwnerNoOwner,
-                                     [&](ASFW::Async::AsyncStatus, uint64_t) { done = true; });
-            RunLoopUntil(done, 10.0);
-        }
-        bus.UnregisterInboundAddressSpace(space.handle);
-        DICE::NotificationMailbox::ClearObserver(&notifyState);
-        return result;
-    };
-
-    // -- sections + global state --
-    bool done = false;
-    IOReturn ioStatus = kIOReturnError;
-    dice.ReadGeneralSections([&](IOReturn status, DICE::GeneralSections s) {
-        ioStatus = status;
-        sections = s;
-        done = true;
-    });
-    if (!RunLoopUntil(done, 10.0) || ioStatus != kIOReturnSuccess) {
-        return fail("ReadGeneralSections failed");
-    }
-
-    done = false;
-    ioStatus = kIOReturnError;
-    DICE::GlobalState global{};
-    dice.ReadGlobalState(sections, [&](IOReturn status, DICE::GlobalState g) {
-        ioStatus = status;
-        global = g;
-        done = true;
-    });
-    if (!RunLoopUntil(done, 10.0) || ioStatus != kIOReturnSuccess) {
-        return fail("ReadGlobalState failed");
-    }
-
-    char capsBuf[128];
-    std::printf("  %s pre-claim: owner=0x%016llx rate=%u Hz select=0x%08x caps=0x%08x ext=%s\n",
-                label.c_str(), static_cast<unsigned long long>(global.owner),
-                global.sampleRate, global.clockSelect, global.clockCaps,
-                DICE::FormatExtStatus(global.extStatus, capsBuf, sizeof(capsBuf)));
-    if (global.owner != DICE::kOwnerNoOwner) {
-        // The M2-E round-one lesson: a pre-claimed OWNER on a legacy Mac is
-        // almost always the vendor kext (WeissFirewireAudio,
-        // tc.tctechnologies.driver.WeissFirewire), which re-loads on boot and
-        // makes the CAS below fail lock_compare_fail. Say so up front.
-        std::printf("  NOTE: OWNER is already claimed. If the claim below fails, unload the\n"
-                    "  vendor driver first: sudo kextunload -b tc.tctechnologies.driver.WeissFirewire\n");
-    }
-
-    ownerAddress = DICE::MakeDICEAddress(sections.global.offset + DICE::GlobalOffset::kOwnerHi);
-    clockSelectAddr =
-        DICE::MakeDICEAddress(sections.global.offset + DICE::GlobalOffset::kClockSelect);
-    enableAddr = DICE::MakeDICEAddress(sections.global.offset + DICE::GlobalOffset::kEnable);
-
-    // -- OWNER claim (legacydice recipe, incl. the stale-claim reassert) --
-    const uint64_t base48 =
-        (static_cast<uint64_t>(space.address.addressHi) << 32) | space.address.addressLo;
-    const uint64_t localNodeId =
-        0xFFC0ULL | (static_cast<uint64_t>(bus.GetLocalNodeID().value) & 0x3FULL);
-    ownerValue = (localNodeId << DICE::kOwnerNodeShift) | base48;
-    const uint64_t expectedOwner =
-        (global.owner == ownerValue) ? ownerValue : DICE::kOwnerNoOwner;
-
-    done = false;
-    ASFW::Async::AsyncStatus casStatus{};
-    uint64_t previousOwner = 0;
-    (void)io.CompareSwap64BE(ownerAddress, expectedOwner, ownerValue,
-                             [&](ASFW::Async::AsyncStatus status, uint64_t previous) {
-                                 casStatus = status;
-                                 previousOwner = previous;
-                                 done = true;
-                             });
-    if (!RunLoopUntil(done, 10.0) || casStatus != ASFW::Async::AsyncStatus::kSuccess) {
-        return fail(std::string("OWNER CompareSwap64BE failed (") +
-                    ASFW::Async::ToString(casStatus) + ")");
-    }
-    if (previousOwner != DICE::kOwnerNoOwner && previousOwner != ownerValue) {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "OWNER held by 0x%016llx -- not claiming",
-                      static_cast<unsigned long long>(previousOwner));
-        return fail(buf);
-    }
-    claimed = true;
-    std::printf("  OWNER claimed (notification space 0x%04x:%08x)\n", space.address.addressHi,
-                space.address.addressLo);
-
-    // -- clock select: rate (and optionally source), Linux select_clock --
-    uint32_t targetRateIdx = 0;
-    {
-        bool inTable = false;
-        for (const auto& entry : DICE::kDiceRateTable) {
-            if (entry.hz == opts.rateHz) {
-                targetRateIdx = entry.rateIndex;
-                inTable = true;
-                break;
-            }
-        }
-        if (!inTable) {
-            return fail("rate not in the DICE rate table");
-        }
-    }
-    if (!DICE::DiceClockCapsSupportRate(global.clockCaps, opts.rateHz)) {
-        return fail("device caps lack the requested rate");
-    }
-    originalSelect = global.clockSelect;
-    uint32_t targetSelect = (originalSelect & ~DICE::ClockSelect::kRateMask) |
-                            (targetRateIdx << DICE::ClockSelect::kRateShift);
-    if (opts.sourceArx1) {
-        if ((global.clockCaps & kClockCapSourceArx1) == 0) {
-            // This firmware does not advertise the bit, but snd-firewire-ctl-
-            // services documents arx1 as a real INT202/INT203 clock-source cap
-            // (protocols/dice/src/weiss/normal.rs, WeissInt203Protocol), so
-            // attempt the write anyway; the readback below arbitrates, and a
-            // refusal falls back to the rate-only select.
-            std::printf("  --source-arx1: caps 0x%08x do not advertise ARX1 -- attempting anyway\n",
-                        global.clockCaps);
-        }
-        targetSelect = (targetSelect & ~DICE::ClockSelect::kSourceMask) |
-                       static_cast<uint32_t>(DICE::ClockSource::ARX1);
-    }
-    if (targetSelect != originalSelect) {
-        const unsigned acceptedBefore = notifyState.acceptedCount;
-        if (!WriteQuad(io, clockSelectAddr, targetSelect)) {
-            return fail("CLOCK_SELECT write failed");
-        }
-        selectChanged = true;
-        // Linux waits NOTIFICATION_TIMEOUT_MS=100 for NOTIFY_CLOCK_ACCEPTED
-        // and treats a value-unchanged write's missing notification as
-        // success (dice-stream.c:92-96); generous 2 s here.
-        bool sawAccepted = false;
-        for (int i = 0; i < 20 && !sawAccepted; ++i) {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, true);
-            sawAccepted = notifyState.acceptedCount > acceptedBefore;
-        }
-        uint32_t readback = 0;
-        if (!ReadQuad(io, clockSelectAddr, readback)) {
-            return fail("CLOCK_SELECT readback failed");
-        }
-        if (readback != targetSelect) {
-            const uint32_t rateOnly = (originalSelect & ~DICE::ClockSelect::kRateMask) |
-                                      (targetRateIdx << DICE::ClockSelect::kRateShift);
-            if (opts.sourceArx1 && readback == rateOnly) {
-                std::printf("  device refused ARX1 source (readback 0x%08x) -- "
-                            "continuing on the original source\n",
-                            readback);
-                targetSelect = rateOnly;
-            } else {
-                return fail("CLOCK_SELECT readback mismatch");
-            }
-        }
-        std::printf("  clock select 0x%08x -> 0x%08x (accepted=%s)\n", originalSelect,
-                    targetSelect, sawAccepted ? "yes" : "NO");
-    }
-
-    // -- RX stream 0 parameters (dice-stream.c get_register_params) --
-    const uint32_t rxBase = sections.rxStreamFormat.offset;
-    uint32_t rxCount = 0;
-    uint32_t rxSizeQuads = 0;
-    if (!ReadQuad(io, DICE::MakeDICEAddress(rxBase + DICE::RxOffset::kNumber), rxCount) ||
-        !ReadQuad(io, DICE::MakeDICEAddress(rxBase + DICE::RxOffset::kSize), rxSizeQuads)) {
-        return fail("RX_NUMBER/RX_SIZE read failed");
-    }
-    if (rxCount == 0) {
-        return fail("device reports zero RX streams");
-    }
-    uint32_t pcmChannels = 0;
-    uint32_t midiPorts = 0;
-    if (!ReadQuad(io, DICE::MakeDICEAddress(rxBase + DICE::RxOffset::kNumberAudio),
-                  pcmChannels) ||
-        !ReadQuad(io, DICE::MakeDICEAddress(rxBase + DICE::RxOffset::kNumberMidi), midiPorts)) {
-        return fail("RX stream 0 audio/midi count read failed");
-    }
-    rxIsochAddr = DICE::MakeDICEAddress(rxBase + DICE::RxOffset::kIsochronous);
-    std::printf("  RX: %u stream(s) (stride %u quadlets), stream 0: %u audio + %u MIDI\n",
-                rxCount, rxSizeQuads, pcmChannels, midiPorts);
-    if (pcmChannels == 0 || pcmChannels > 16) {
-        return fail("implausible RX PCM channel count");
-    }
-
-    // -- encoder + sample source --
-    legacyaudio::AmdtpTxEncoder encoder;
-    legacyaudio::EncoderConfig encCfg;
-    encCfg.rateHz = opts.rateHz;
-    encCfg.pcmChannels = pcmChannels;
-    encCfg.midiPorts = midiPorts;
-    encCfg.sid = static_cast<uint8_t>(bus.GetLocalNodeID().value & 0x3F);
+    DeviceState dev;
+    std::string failure;
     std::string error;
-    if (!encoder.Configure(encCfg, error)) {
-        return fail("encoder Configure: " + error);
-    }
+    uint32_t recoveries = 0;
+    SegmentStats totals{};
+    bool sessionOk = false;
 
     const bool fileMode = (playback != nullptr);
+    legacyaudio::AmdtpTxEncoder encoder;
+    legacyaudio::EncoderConfig encCfg;
     legacyaudio::ToneSource tone;
-    if (!fileMode) {
-        // Tone mode is the M2.5 bring-up path verbatim: the tone is bound
-        // before prefill, so what the ring carries from the first cycle is
-        // exactly what M2.5 proved on both targets.
-        if (!tone.Configure(pcmChannels, opts.rateHz, opts.toneHz, opts.toneAmplitude, error)) {
-            return fail("tone source: " + error);
-        }
-        if (!encoder.SetSource(&tone, error)) {
-            return fail("tone source: " + error);
-        }
-    } else {
-        const uint32_t fifoFrames = static_cast<uint32_t>(
-            (static_cast<uint64_t>(opts.rateHz) * opts.fifoMs) / 1000ull);
-        if (!playback->fifo.Configure(pcmChannels, fifoFrames, error)) {
-            return fail("sample FIFO: " + error);
-        }
-        if (!playback->producer.Bind(playback->fifo, pcmChannels, error)) {
-            return fail(error);
-        }
-        std::printf("  producer FIFO: %u frames (%.0f ms) for %u channel(s)\n",
-                    playback->fifo.CapacityFrames(),
-                    1000.0 * playback->fifo.CapacityFrames() / opts.rateHz, pcmChannels);
-        // The encoder stays on silence until GLOBAL_ENABLE (M2.6 decision 7).
-    }
+    NuDclTxRingConfig ringCfg;
 
-    // Stops and joins the decoding thread on every exit path below, including
-    // the `return fail(...)`s -- it must never outlive this scope.
+    // Stops and joins the decoding thread on every exit path below -- it
+    // must never outlive this scope (the M2.6 lifetime rule).
     struct ProducerGuard {
         legacyaudio::FileProducer* producer;
         ~ProducerGuard() {
@@ -616,251 +1000,244 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
         }
     } producerGuard = {fileMode ? &playback->producer : nullptr};
 
-    if (fileMode && !playback->producer.StartThread(error)) {
-        return fail("decoding thread: " + error);
-    }
-
-    // Ring geometry: both wire-proven on both targets (48k: 64 DCLs = 8 ms;
-    // 44.1k: 640 DCLs = 80 ms -- the cadence closure forces the big ring).
-    // Ring length is a wire-family property (M2.7 plan, "rate-matrix gift"):
-    // the 44.1k family (44.1/88.2/176.4k) closes only at 640 cycles, the 48k
-    // family (48/96/192k) every 4 (64 = 16 periods, the proven length).
-    const uint32_t ringSlots = (opts.rateHz % 44100u == 0) ? 640u : 64u;
-    NuDclTxRingConfig ringCfg;
-    ringCfg.ringSlots = ringSlots;
-    ringCfg.groupSlots = 6; // dclprobe's proven liveness-callback granularity
-    if (!encoder.BuildSlotPattern(ringSlots, ringCfg.slotBytes, error)) {
-        return fail("BuildSlotPattern: " + error);
-    }
-
-    NuDclTxRing ring;
-    if (!ring.Build(bus.LocalDeviceInterface(), ringCfg, error)) {
-        return fail("ring Build: " + error);
-    }
-
-    // Prefill lap 0: real stream shape, SYT_NO_INFO (cycle unknown until
-    // stamps flow; the device is not enabled yet and never sees this lap).
-    encoder.ResetStream();
-    for (uint32_t i = 0; i < ringSlots; ++i) {
-        const uint32_t bytes =
-            encoder.EncodeNextCycle(ring.SlotPayload(i), legacyaudio::AmdtpTxEncoder::kCycleUnknown);
-        if (bytes != ring.SlotBytes(i)) {
-            return fail("prefill size mismatch -- encoder/ring drift");
-        }
-    }
-
-    if (!ring.Start(error)) {
-        return fail("ring Start: " + error);
-    }
-    std::printf("  ring started: %u slots, channel %u at speed S%s (generation %u)\n",
-                ringSlots, ring.AllocatedChannel(),
-                ring.NegotiatedSpeed() == 0   ? "100"
-                : ring.NegotiatedSpeed() == 1 ? "200"
-                : ring.NegotiatedSpeed() == 2 ? "400"
-                : ring.NegotiatedSpeed() == 3 ? "800"
-                                              : "?",
-                ring.StartGeneration());
-    if (ring.NegotiatedSpeed() != 2) {
-        // The S8 lesson: never let a non-S400 negotiation stand.
-        ring.Stop();
-        return fail("negotiated speed is not S400 -- refusing to stream");
-    }
-
-    // -- wait for timestamps (cycle lock) --
-    bool stamped = false;
-    for (int i = 0; i < 100 && !stamped; ++i) {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
-        for (uint32_t s = 0; s < ringSlots && !stamped; ++s) {
-            stamped = ring.TimestampAt(s) != 0;
-        }
-    }
-    if (!stamped) {
-        ring.Stop();
-        return fail("no timestamps within 1 s -- ring did not execute");
-    }
-
-    // -- RT filler: rewrite every slot with cycle-accurate SYT --
-    dclprobe::MachTimebase timebase;
-    const uint64_t periodNs = 750000ULL;
-    dclprobe::TimeConstraintThread rt(timebase, periodNs, periodNs / 4, periodNs);
-    FillerContext filler;
-    filler.ring = &ring;
-    filler.encoder = &encoder;
-    filler.lastStamp.assign(ringSlots, 0);
-    if (!rt.Start(&FillerTick, &filler)) {
-        ring.Stop();
-        return fail("RT filler thread failed to start");
-    }
-    std::printf("  RT filler: time-constraint policy %s\n",
-                rt.PolicyApplied() ? "GRANTED" : "REFUSED (running best-effort)");
-
-    // One full valid lap before the device may listen.
-    const CFAbsoluteTime lapDeadline = CFAbsoluteTimeGetCurrent() + 2.0;
-    while (filler.refills < ringSlots && CFAbsoluteTimeGetCurrent() < lapDeadline) {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
-    }
-    if (filler.refills < ringSlots) {
-        filler.stopFlag = 1;
-        rt.RequestStop();
-        rt.Join();
-        ring.Stop();
-        return fail("filler did not complete a lap -- stamps stalled?");
-    }
-
-    // -- point the device at the channel and enable (dice-stream.c order) --
-    if (!WriteQuad(io, rxIsochAddr, ring.AllocatedChannel())) {
-        filler.stopFlag = 1;
-        rt.RequestStop();
-        rt.Join();
-        ring.Stop();
-        return fail("RX_ISOCHRONOUS write failed");
-    }
-    rxChannelSet = true;
-    if (!WriteQuad(io, enableAddr, 1)) {
-        filler.stopFlag = 1;
-        rt.RequestStop();
-        rt.Join();
-        ring.Stop();
-        return fail("GLOBAL_ENABLE write failed");
-    }
-    deviceEnabled = true;
-    if (fileMode) {
-        // The device is listening now: hand the encoder the real audio (M2.6
-        // decision 7). The FIFO has been filling since StartThread(), so the
-        // first pull is already served from a full buffer.
-        if (!encoder.SetSource(&playback->source, error)) {
-            filler.stopFlag = 1;
-            rt.RequestStop();
-            rt.Join();
-            ring.Stop();
-            return fail("binding the file source: " + error);
-        }
-        std::printf("  device enabled -- playing %u file(s) at %u Hz\n",
-                    static_cast<unsigned>(playback->producer.Entries().size()), opts.rateHz);
-    } else {
-        std::printf("  device enabled -- streaming %u s of %u Hz tone at %u Hz sample rate\n",
-                    opts.runSeconds, opts.toneHz, opts.rateHz);
-    }
-
-    // -- run + monitor --
-    const ASFW::Async::FWAddress statusAddr =
-        DICE::MakeDICEAddress(sections.global.offset + DICE::GlobalOffset::kStatus);
-    const ASFW::Async::FWAddress extStatusAddr =
-        DICE::MakeDICEAddress(sections.global.offset + DICE::GlobalOffset::kExtStatus);
-    // A playlist ends when it ends; --seconds only ever shortens it, and the
-    // tone (which never ends by itself) keeps its M2.5 default (decision 9).
-    const double limitSeconds = (opts.runSeconds == 0 || (fileMode && !opts.secondsGiven))
-                                    ? 0.0
-                                    : static_cast<double>(opts.runSeconds);
-    const CFAbsoluteTime startTime = CFAbsoluteTimeGetCurrent();
-    double lastReport = 0.0;
-    bool streamHealthy = true;
-    bool playlistDone = false;
-    for (;;) {
-        // File mode polls finer so the end of the playlist is noticed promptly;
-        // the heartbeat below still prints every 2 s either way.
-        PumpRunLoop(fileMode ? 0.25 : 2.0);
-        const double elapsed = CFAbsoluteTimeGetCurrent() - startTime;
-
-        if (gInterrupted != 0) {
-            std::printf("  interrupted -- stopping and tearing down cleanly\n");
-            break;
-        }
-        if (filler.sizeMismatches != 0) {
-            streamHealthy = false;
-            result.failure = "encoder/ring drift detected on the hot path";
-            break;
-        }
-        if (ring.ForceStopCount() != 0) {
-            streamHealthy = false;
-            result.failure = "channel force-stopped (bus reset?) -- see counters above";
+    do {
+        if (BringUpDevice(*io, bus, opts, notifyState, space, label, false, 0, dev, failure) !=
+            BringUp::kOk) {
             break;
         }
 
-        if (elapsed - lastReport >= 2.0) {
-            lastReport = elapsed;
-            uint32_t status = 0;
-            uint32_t extStatus = 0;
-            char statusBuf[40];
-            char extBuf[128];
-            char fileBuf[64];
-            fileBuf[0] = '\0';
-            if (fileMode) {
-                std::snprintf(fileBuf, sizeof(fileBuf), " fifo=%u/%u under=%u",
-                              playback->fifo.ReadableFrames(), playback->fifo.CapacityFrames(),
-                              playback->source.UnderrunFrames());
+        // -- encoder + sample source --
+        encCfg.rateHz = opts.rateHz;
+        encCfg.pcmChannels = dev.pcmChannels;
+        encCfg.midiPorts = dev.midiPorts;
+        encCfg.sid = static_cast<uint8_t>(bus.GetLocalNodeID().value & 0x3F);
+        if (!encoder.Configure(encCfg, error)) {
+            failure = "encoder Configure: " + error;
+            break;
+        }
+
+        if (!fileMode) {
+            // Tone mode is the M2.5 bring-up path verbatim: the tone is bound
+            // before prefill, so what the ring carries from the first cycle is
+            // exactly what M2.5 proved on both targets.
+            if (!tone.Configure(dev.pcmChannels, opts.rateHz, opts.toneHz, opts.toneAmplitude,
+                                error)) {
+                failure = "tone source: " + error;
+                break;
             }
-            const bool statusOk =
-                ReadQuad(io, statusAddr, status) && ReadQuad(io, extStatusAddr, extStatus);
-            std::printf(
-                "  t=%3us refills=%u callbacks=%u forceStops=%u gen=%u status=%s ext=%s%s\n",
-                static_cast<unsigned>(elapsed + 0.5), filler.refills, ring.CallbackCount(),
-                ring.ForceStopCount(), ring.CurrentGeneration(),
-                statusOk ? DICE::FormatGlobalStatus(status, statusBuf, sizeof(statusBuf))
-                         : "(read failed)",
-                statusOk ? DICE::FormatExtStatus(extStatus, extBuf, sizeof(extBuf)) : "",
-                fileBuf);
+            if (!encoder.SetSource(&tone, error)) {
+                failure = "tone source: " + error;
+                break;
+            }
+        } else {
+            const uint32_t fifoFrames = static_cast<uint32_t>(
+                (static_cast<uint64_t>(opts.rateHz) * opts.fifoMs) / 1000ull);
+            if (!playback->fifo.Configure(dev.pcmChannels, fifoFrames, error)) {
+                failure = "sample FIFO: " + error;
+                break;
+            }
+            if (!playback->producer.Bind(playback->fifo, dev.pcmChannels, error)) {
+                failure = error;
+                break;
+            }
+            std::printf("  producer FIFO: %u frames (%.0f ms) for %u channel(s)\n",
+                        playback->fifo.CapacityFrames(),
+                        1000.0 * playback->fifo.CapacityFrames() / opts.rateHz,
+                        dev.pcmChannels);
+            // The encoder stays on silence until GLOBAL_ENABLE (M2.6 decision 7).
         }
 
-        if (fileMode && playback->fifo.Drained()) {
-            playlistDone = true;
+        if (fileMode && !playback->producer.StartThread(error)) {
+            failure = "decoding thread: " + error;
             break;
         }
-        if (limitSeconds > 0.0 && elapsed >= limitSeconds) {
+
+        // Ring geometry: wire-family property (M2.7 plan, "rate-matrix
+        // gift") -- the 44.1k family (44.1/88.2/176.4k) closes only at 640
+        // cycles, the 48k family (48/96/192k) every 4 (64 = 16 periods, the
+        // proven length). Built once: the slot pattern is rate-scoped and
+        // survives recovery; only the ring objects are per-segment.
+        ringCfg.ringSlots = (opts.rateHz % 44100u == 0) ? 640u : 64u;
+        ringCfg.groupSlots = 6; // dclprobe's proven liveness-callback granularity
+        if (!encoder.BuildSlotPattern(ringCfg.ringSlots, ringCfg.slotBytes, error)) {
+            failure = "BuildSlotPattern: " + error;
             break;
         }
-    }
 
-    if (playlistDone) {
-        // The filler writes each slot a full lap ahead of its transmission, so
-        // the last real frames are still in the ring at this point. Let them
-        // leave before anything is torn down.
-        PumpRunLoop(2.0 * static_cast<double>(ringSlots) / 8000.0 + 0.05);
-        std::printf("  playlist finished\n");
-    }
+        // A playlist ends when it ends; --seconds only ever shortens it, and
+        // the tone (which never ends by itself) keeps its M2.5 default
+        // (decision 9). Counts time actually streamed, not time spent in
+        // recovery.
+        const double limitSeconds = (opts.runSeconds == 0 || (fileMode && !opts.secondsGiven))
+                                        ? 0.0
+                                        : static_cast<double>(opts.runSeconds);
+        double streamedSeconds = 0.0;
+        bool attachDispatcher = true; // once per process; false for recovery rings
+        bool recoverySegment = false;
 
-    // -- teardown (M2.5 decision 7 order) --
-    filler.stopFlag = 1;
-    rt.RequestStop();
-    rt.Join();
+        for (;;) {
+            if (limitSeconds > 0.0 && streamedSeconds >= limitSeconds) {
+                sessionOk = true;
+                break;
+            }
+            departed = false; // consume any stale edge before arming the segment
+            SegmentStats stats;
+            const double remaining = limitSeconds > 0.0 ? limitSeconds - streamedSeconds : 0.0;
+            const SegmentEnd end =
+                RunStreamSegment(*io, bus, opts, dev, encoder, playback, ringCfg,
+                                 attachDispatcher, remaining, departed, stats, failure);
+            attachDispatcher = false;
+            totals.refills += stats.refills;
+            totals.callbacks += stats.callbacks;
+            totals.forceStops += stats.forceStops;
+            totals.mismatches += stats.mismatches;
+            streamedSeconds += stats.seconds;
+
+            if (end == SegmentEnd::kPlaylistDone || end == SegmentEnd::kTimeLimit ||
+                end == SegmentEnd::kInterrupted) {
+                sessionOk = true;
+                break;
+            }
+            if (end == SegmentEnd::kFatal) {
+                break;
+            }
+            if (end == SegmentEnd::kStartFailed && !recoverySegment) {
+                break; // session start: fail fast, exactly the M2.5/M2.6 behavior
+            }
+            if (opts.noRecover) {
+                if (end == SegmentEnd::kBusReset) {
+                    failure = "channel force-stopped (bus reset?) -- see counters above";
+                } else if (end == SegmentEnd::kDeparted) {
+                    failure = "device departed";
+                }
+                break;
+            }
+
+            // -- recovery (M2.7 decisions 7/8): one path for bus reset,
+            //    replug, and a failed restart attempt --
+            ++recoveries;
+            const char* cause = end == SegmentEnd::kBusReset   ? "bus reset"
+                                : end == SegmentEnd::kDeparted ? "device departed"
+                                                               : failure.c_str();
+            std::printf("  RECOVERY %u (%s): re-arming per the Linux dice_bus_reset sequence\n",
+                        recoveries, cause);
+            const uint64_t previousOwnerValue = dev.ownerValue;
+            dev.claimed = false; // the reset cleared it device-side (dice.c:239-240)
+
+            bool recovered = false;
+            const CFAbsoluteTime recoverStart = CFAbsoluteTimeGetCurrent();
+            double nextNote = 5.0;
+            for (;;) {
+                if (gInterrupted != 0) {
+                    failure = "interrupted during recovery";
+                    break;
+                }
+                // The firmware contemplates its navel for hundreds of ms
+                // after a reset (dice-stream.c:592-596), and a replug takes
+                // as long as the user takes: both look like scan misses.
+                // Phases are time-bounded, attempts are not (decision 11).
+                if (RescanAndRoute(bus, registry, guid, io)) {
+                    BringUp st = BringUpDevice(*io, bus, opts, notifyState, space, label, true,
+                                               previousOwnerValue, dev, failure);
+                    if (st == BringUp::kOk && (dev.pcmChannels != encCfg.pcmChannels ||
+                                               dev.midiPorts != encCfg.midiPorts)) {
+                        failure = "device stream layout changed across recovery -- not resuming";
+                        st = BringUp::kFatal;
+                    }
+                    if (st == BringUp::kOk) {
+                        // The CIP SID is the local node number, which the
+                        // reset may have renumbered -- refresh it (Linux
+                        // does the same in amdtp_stream_update). Configure
+                        // also resets the SYT/DBC machines for the fresh
+                        // segment; the bound source is untouched.
+                        encCfg.sid = static_cast<uint8_t>(bus.GetLocalNodeID().value & 0x3F);
+                        if (!encoder.Configure(encCfg, error)) {
+                            failure = "encoder reconfigure: " + error;
+                            st = BringUp::kFatal;
+                        } else if (!fileMode && !encoder.SetSource(&tone, error)) {
+                            failure = "tone source: " + error;
+                            st = BringUp::kFatal;
+                        }
+                    }
+                    if (st == BringUp::kOk) {
+                        recovered = true;
+                        break;
+                    }
+                    if (st == BringUp::kFatal) {
+                        break;
+                    }
+                }
+                const double waited = CFAbsoluteTimeGetCurrent() - recoverStart;
+                if (waited >= nextNote) {
+                    nextNote += 5.0;
+                    std::printf(
+                        "  waiting for the device (%.0f s) -- replug is fine, Ctrl-C aborts\n",
+                        waited);
+                }
+                PumpRunLoop(0.25);
+            }
+            if (!recovered) {
+                const auto liveRoute = registry.CurrentRoute(guid);
+                if (!liveRoute || !*liveRoute) {
+                    // The device never came back: device-facing teardown
+                    // would only time out against a dead route, and the
+                    // reset already cleared enable + owner device-side.
+                    dev.claimed = false;
+                    dev.selectChanged = false;
+                }
+                break;
+            }
+            std::printf("  recovered (attempt %u, %.1f s) -- restarting the stream\n",
+                        recoveries, CFAbsoluteTimeGetCurrent() - recoverStart);
+            recoverySegment = true;
+        }
+    } while (false);
+
+    // -- session teardown (M2.5 decision 7 order; each step gated on what
+    //    was actually achieved -- the fail() unwind and the clean path are
+    //    now one path, M2.7 decision 12) --
     if (fileMode) {
         playback->producer.RequestStop();
         playback->producer.Join();
     }
-    (void)WriteQuad(io, rxIsochAddr, 0xFFFFFFFFu);
-    rxChannelSet = false;
-    (void)WriteQuad(io, enableAddr, 0);
-    deviceEnabled = false;
-    ring.Stop();
-    if (selectChanged) {
-        (void)WriteQuad(io, clockSelectAddr, originalSelect);
-        PumpRunLoop(0.5);
-        selectChanged = false;
+    if (io) {
+        if (dev.rxChannelSet) {
+            (void)WriteQuad(*io, dev.rxIsochAddr, 0xFFFFFFFFu);
+            dev.rxChannelSet = false;
+        }
+        if (dev.deviceEnabled) {
+            (void)WriteQuad(*io, dev.enableAddr, 0);
+            dev.deviceEnabled = false;
+        }
+        if (dev.selectChanged) {
+            (void)WriteQuad(*io, dev.clockSelectAddr, dev.originalSelect);
+            PumpRunLoop(0.5);
+            dev.selectChanged = false;
+        }
+        if (dev.claimed) {
+            bool done = false;
+            (void)io->CompareSwap64BE(dev.ownerAddress, dev.ownerValue, DICE::kOwnerNoOwner,
+                                      [&](ASFW::Async::AsyncStatus status, uint64_t) {
+                                          if (status != ASFW::Async::AsyncStatus::kSuccess) {
+                                              std::fprintf(stderr,
+                                                           "  OWNER release failed (%s)\n",
+                                                           ASFW::Async::ToString(status));
+                                          }
+                                          done = true;
+                                      });
+            RunLoopUntil(done, 10.0);
+            dev.claimed = false;
+        }
     }
-    done = false;
-    (void)io.CompareSwap64BE(ownerAddress, ownerValue, DICE::kOwnerNoOwner,
-                             [&](ASFW::Async::AsyncStatus status, uint64_t) {
-                                 if (status != ASFW::Async::AsyncStatus::kSuccess) {
-                                     std::fprintf(stderr, "  OWNER release failed (%s)\n",
-                                                  ASFW::Async::ToString(status));
-                                 }
-                                 done = true;
-                             });
-    RunLoopUntil(done, 10.0);
-    claimed = false;
     bus.UnregisterInboundAddressSpace(space.handle);
+    bus.SetBusEventObserver(nullptr, nullptr);
     DICE::NotificationMailbox::ClearObserver(&notifyState);
 
-    // Scheduling report (dclprobe format, abbreviated).
-    const auto lateness = rt.Lateness().Summarize();
-    std::printf("  RT: ticks=%llu overruns=%llu wake lateness p50=%lld p99=%lld max=%lld ns\n",
-                static_cast<unsigned long long>(rt.Ticks()),
-                static_cast<unsigned long long>(rt.Overruns()),
-                static_cast<long long>(lateness.p50), static_cast<long long>(lateness.p99),
-                static_cast<long long>(lateness.max));
-    std::printf("  totals: refills=%u callbacks=%u forceStops=%u mismatches=%u\n",
-                filler.refills, ring.CallbackCount(), ring.ForceStopCount(),
-                filler.sizeMismatches);
+    std::printf("  totals: refills=%u callbacks=%u forceStops=%u mismatches=%u recoveries=%u\n",
+                totals.refills, totals.callbacks, totals.forceStops, totals.mismatches,
+                recoveries);
+    bool streamHealthy = sessionOk;
+    result.failure = failure;
     if (fileMode) {
         std::printf("  source: decoded=%u frames played=%u underruns=%u frames in %u event(s) "
                     "tail=%u files=%u\n",
@@ -873,7 +1250,9 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
         }
         if (playback->source.UnderrunFrames() != 0 && streamHealthy) {
             // The milestone bar is gapless playback, and every underrun frame
-            // is silence the device actually received. Not a warning.
+            // is silence the device actually received. Not a warning. (A
+            // recovery gap is NOT an underrun: the filler is stopped while
+            // recovering, so nothing is pulled from the FIFO.)
             char buf[128];
             std::snprintf(buf, sizeof(buf),
                           "producer underran: %u frames of silence in %u event(s) -- playback "
@@ -918,7 +1297,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    std::printf("legacyaudio -- AMDTP audio streamer (M2.5/M2.6)\n");
+    std::printf("legacyaudio -- AMDTP audio streamer (M2.5/M2.6/M2.7)\n");
     (void)std::signal(SIGINT, &OnInterrupt);
 
     // Playlist pre-flight BEFORE the bus is opened (M2.6 decision 10): a typo'd

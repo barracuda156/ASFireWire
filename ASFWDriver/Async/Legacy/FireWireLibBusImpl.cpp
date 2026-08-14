@@ -350,6 +350,12 @@ struct FireWireLibBusImpl::Impl {
 
     CFRunLoopRef runLoop{nullptr};
 
+    /// M2.7 bus-event observer -- see SetBusEventObserver's header contract.
+    /// Written under `mutex`; the thunks copy under `mutex` and invoke the
+    /// copy outside it (an observer may call back into the backend).
+    std::function<void()> onDeviceArrived;
+    std::function<void()> onDeviceDeparted;
+
     std::mutex mutex;
     std::atomic<uint32_t> nextHandle{1}; // ReadBlock/WriteBlock/Lock may be called
                                          // concurrently ("safe from any context"
@@ -565,6 +571,7 @@ struct FireWireLibBusImpl::Impl {
     static void DeviceAddedThunk(void* refcon, io_iterator_t iterator) {
         auto* self = static_cast<Impl*>(refcon);
         io_service_t service = IO_OBJECT_NULL;
+        bool anyArrival = false;
         while ((service = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
             uint8_t node6 = 0;
             if (!ReadNodeNumber(service, node6)) {
@@ -588,7 +595,9 @@ struct FireWireLibBusImpl::Impl {
                     if (session.Open(service, self->runLoop, error)) {
                         std::lock_guard<std::mutex> lock(self->mutex);
                         self->remotes.insert_or_assign(node6, std::move(session));
+                        anyArrival = true;
                     } else if (self->NoteUnopenable(service)) {
+                        anyArrival = true;
                         // Typical cause: an in-kernel driver (e.g. the OS's
                         // own SBP-2 storage stack) holds the device, so our
                         // exclusive open is refused. Still discoverable and
@@ -602,11 +611,22 @@ struct FireWireLibBusImpl::Impl {
             }
             IOObjectRelease(service);
         }
+        if (anyArrival) {
+            std::function<void()> observer;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex);
+                observer = self->onDeviceArrived;
+            }
+            if (observer) {
+                observer();
+            }
+        }
     }
 
     static void DeviceRemovedThunk(void* refcon, io_iterator_t iterator) {
         auto* self = static_cast<Impl*>(refcon);
         io_service_t service = IO_OBJECT_NULL;
+        bool anyDeparture = false;
         while ((service = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
             // Match by service identity, not node number: a terminating
             // device on *another* controller can share our node numbers
@@ -619,6 +639,7 @@ struct FireWireLibBusImpl::Impl {
                 if (it->second.service != IO_OBJECT_NULL &&
                     IOObjectIsEqualTo(it->second.service, service)) {
                     self->remotes.erase(it);
+                    anyDeparture = true;
                     break;
                 }
             }
@@ -627,10 +648,21 @@ struct FireWireLibBusImpl::Impl {
                 if (IOObjectIsEqualTo(*it, service)) {
                     IOObjectRelease(*it);
                     self->unopenedDevices.erase(it);
+                    anyDeparture = true;
                     break;
                 }
             }
             IOObjectRelease(service);
+        }
+        if (anyDeparture) {
+            std::function<void()> observer;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex);
+                observer = self->onDeviceDeparted;
+            }
+            if (observer) {
+                observer();
+            }
         }
     }
 };
@@ -1063,7 +1095,22 @@ bool FireWireLibBusImpl::Open(std::string& error) {
     return true;
 }
 
+void FireWireLibBusImpl::SetBusEventObserver(std::function<void()> onArrival,
+                                             std::function<void()> onDeparture) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->onDeviceArrived = std::move(onArrival);
+    impl_->onDeviceDeparted = std::move(onDeparture);
+}
+
 void FireWireLibBusImpl::Close() {
+    {
+        // Observers first: the iterator/port teardown below can no longer
+        // fire the thunks after this, but an observer must never outlive
+        // whatever session state it captured.
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->onDeviceArrived = nullptr;
+        impl_->onDeviceDeparted = nullptr;
+    }
     if (impl_->addedIter != IO_OBJECT_NULL) {
         IOObjectRelease(impl_->addedIter);
         impl_->addedIter = IO_OBJECT_NULL;

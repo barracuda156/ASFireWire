@@ -3,6 +3,7 @@
 #include "../Interfaces/IInboundAddressSpacePort.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -57,6 +58,17 @@ class FireWireLibBusImpl final : public IFireWireBus, public IInboundAddressSpac
     /// Cancels in-flight operations, closes every node session, and stops
     /// watching for device matches. Safe to call from Close-only state.
     void Close();
+
+    /// Observe device arrival/departure on the bound bus (M2.7 bus-reset
+    /// recovery / hot-plug). Forwarded from the existing IOKit matching
+    /// notifications, so callbacks fire on the Open() run-loop thread and
+    /// outside the backend's lock; either may be empty. An "arrival" fires
+    /// when a matched device gained a session (or was noted unopenable), a
+    /// "departure" when a tracked device terminated. Carries no payload:
+    /// consumers re-scan (the registry route is stale after any generation
+    /// bump regardless). Cleared by Close().
+    void SetBusEventObserver(std::function<void()> onArrival,
+                             std::function<void()> onDeparture);
 
     /// Current node numbers of every remote device discovered on the bound
     /// bus (and only that bus -- discovery is scoped to the controller

@@ -1517,6 +1517,62 @@ PCM rates collapse onto the two proven wire families:
 **Phases:** M2.7-A freeze (this section) → M2.7-B/C/D implementation
 (compose-directly precedent) → M2.7-E hardware rungs → M2.7-F docs closure.
 
+## M2.7-B/C output — rate matrix + recovery, implemented (2026-08-14)
+
+Same session as the freeze (compose-directly precedent). All host checks
+green on Linux/g++ 13; `main.cpp`, `NuDclTxRing.cpp` and
+`FireWireLibBusImpl.cpp` compile for the first time on target (M2.7-D, the
+usual D-loop).
+
+**B — rate matrix.** `amdtp_tx_encoder` now derives wire rate / dual-wire /
+SYT_INTERVAL / FDF from the PCM rate (decisions 2–4); `SytSequence` gained
+only the 88.2k→44.1k-machine and 96k→48k-machine mappings — Linux's own
+initial-state table confirms the family constants are shared
+(`amdtp-stream.c:1746-1757`: `SFC_96000 → {·,1024}`, `SFC_88200 → {·,67}`).
+Dual-wire payload layout is channel-major frame pairs per
+`dice-stream.c:185-189`. `encoder_test` grew five suites: derived-parameter
+table, family-pattern identity (the new rates' cadences are asserted
+*identical* to the proven 44.1/48 patterns), 96k stream (4096-tick deltas,
+DBC +16), 88.2k stream (4458/4459 ladder, exact 640-lap tiling), and
+byte-exact dual-wire layout incl. a mid-packet dry source keeping the pair
+structure.
+
+**C — recovery + hot-plug.** Three layers changed:
+
+- `NuDclTxRing`: enforced one-shot (second `Build` refused — it would have
+  leaked the ring buffer and dangled the RT-mirrored pointers), and the
+  isoch-dispatcher attach moved behind `attachIsochDispatcher` (default
+  true; recovery rings pass false — the dispatcher is once-per-process).
+- `FireWireLibBusImpl`: new `SetBusEventObserver(onArrival, onDeparture)` —
+  forwarded from the existing IOKit matching thunks, fired on the Open()
+  run-loop thread outside the lock, cleared by `Close()`. No payload:
+  consumers re-scan regardless.
+- `legacyaudio/main.cpp`: the decision-12 split. `BringUpDevice()` =
+  sections → global → OWNER claim → clock select → RX layout (one code path
+  for start and recovery; on recovery the CAS accepts NO_OWNER, the old
+  claim, or the new claim, recomputes the owner value with the current node
+  id, keeps the session's `originalSelect` restore target, and re-reads the
+  layout per the rate-change rule). `RunStreamSegment()` = one ring+filler
+  life: build → prefill → start → S400 gate → stamps → lap → RX_ISO →
+  ENABLE → FIFO swap → monitor (force-stop, departure, generation poll as
+  belt-and-braces) → quiesce, with **no writes into a stale generation** on
+  a reset/departure exit. `RunAudioSession` loops segments with the
+  unbounded/phase-bounded recovery loop (rescan → re-route → re-claim →
+  re-arm; 5 s status heartbeat; Ctrl-C aborts), accumulates totals
+  (`recoveries=N` in the final report), and keeps one flag-gated teardown
+  path (the old `fail()` unwind and the clean path are now the same code).
+  The producer + FIFO survive segments: playback resumes exactly where the
+  wire stopped, and recovery cannot pollute the underrun counters (the
+  filler is stopped, so nothing pulls). `--no-recover` restores fail-fast.
+
+**Known non-goals / notes for E:** up to one ring lap of already-encoded
+audio (8 ms / 80 ms) dies with the old ring on a reset — accepted, a reset
+glitches audio anyway; the departure edge fires for ANY device on the bound
+bus (false positive = one harmless re-arm); `RescanAndRoute` aborts a
+timed-out scan before the callback's captures go out of scope. The CIP SID
+is refreshed on recovery (node renumbering — Linux `amdtp_stream_update`
+does the same).
+
 ## Ground Rules for Sonnet sessions
 
 1. Work only tasks tagged [SONNET]; read this whole file first.

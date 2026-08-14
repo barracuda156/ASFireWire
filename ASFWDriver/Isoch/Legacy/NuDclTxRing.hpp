@@ -49,6 +49,13 @@ struct NuDclTxRingConfig {
     /// allocated at a common stride (max length rounded up); the DCL send
     /// range of slot i covers exactly slotBytes[i] bytes.
     std::vector<uint32_t> slotBytes;
+
+    /// Attach the isoch callback dispatcher to the current run loop during
+    /// Build (default: the original single-session behavior). A dispatcher
+    /// attaches once per device interface per process; sessions that rebuild
+    /// rings (M2.7 bus-reset recovery) attach it once at session setup and
+    /// pass false for every ring after the first.
+    bool attachIsochDispatcher{true};
 };
 
 /// One NuDCL transmit ring on one IOFireWireLib device interface.
@@ -58,6 +65,12 @@ struct NuDclTxRingConfig {
 /// that called FireWireLibBusImpl::Open()). SlotPayload/TimestampAt/
 /// CallbackCount are safe from a real-time thread while the ring runs --
 /// they touch only mirrored pointers, never the CF plugin interfaces.
+///
+/// Lifecycle: a ring object is ONE-SHOT -- Build once, Start once, Stop (or
+/// destroy). Build refuses a second call: rebuilding in place would leak the
+/// ring buffer and dangle the RT-mirrored pointers under a live filler.
+/// Recovery after a bus reset constructs a fresh ring object (M2.7 plan,
+/// decision 9).
 class NuDclTxRing {
   public:
     NuDclTxRing();
