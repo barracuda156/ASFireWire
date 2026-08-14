@@ -51,8 +51,12 @@ constexpr uint32_t kCipHeaderBytes = 8;
 /// data packet always carries exactly SYT_INTERVAL frames).
 class SytSequence {
   public:
-    /// rateHz: 48000 or 44100 (the two milestone rates; SYT_INTERVAL 8).
-    [[nodiscard]] bool Configure(uint32_t rateHz);
+    /// wireRateHz: 48000, 44100, 96000 or 88200 -- the AMDTP *wire* rates
+    /// (dual-wire PCM rates arrive here already halved). Ticks per data
+    /// packet at 96k/SYT16 equal 48k/SYT8 (4096) and at 88.2k/SYT16 equal
+    /// 44.1k/SYT8 (~4458.05), so the two proven machines serve all four:
+    /// M2.7 adds mappings, not mechanisms.
+    [[nodiscard]] bool Configure(uint32_t wireRateHz);
     void Reset();
 
     /// Advance one cycle. Returns true when this cycle carries a data packet
@@ -72,20 +76,26 @@ class SytSequence {
 };
 
 struct EncoderConfig {
-    uint32_t rateHz{48000};  ///< 48000 or 44100
+    uint32_t rateHz{48000};  ///< PCM rate: 44100/48000/88200/96000/176400/192000
     uint32_t pcmChannels{2}; ///< from the device's RX_NUMBER_AUDIO
     uint32_t midiPorts{0};   ///< from RX_NUMBER_MIDI (INT202: expected 0)
     uint8_t sid{0};          ///< CIP source ID = local node number (0..62)
 };
 
-/// Widest stream this encoder will pull for in one packet: SYT_INTERVAL frames
-/// of at most 32 channels. Fixed so the hot path's staging buffer is a member,
-/// not an allocation.
+/// Widest stream this encoder will pull for in one packet, per channel: up to
+/// 32 PCM frames (SYT_INTERVAL 16 x 2 dual-wire frames per block) of at most
+/// 32 channels. Fixed so the hot path's staging buffer is a member, not an
+/// allocation.
 constexpr uint32_t kMaxPcmChannels = 32;
+constexpr uint32_t kMaxFramesPerPacket = 32;
 
-/// Blocking-mode AM824 encoder: 8-frame data packets (SYT_INTERVAL at both
-/// milestone rates), CIP-only empty packets, MBLA sample quadlets, one MIDI
-/// quadlet per data block when midiPorts > 0 (no-data label 0x80).
+/// Blocking-mode AM824 encoder: SYT_INTERVAL data blocks per data packet
+/// (8 at 1x rates, 16 at 2x/4x), CIP-only empty packets, MBLA sample
+/// quadlets, one MIDI quadlet per data block when midiPorts > 0 (no-data
+/// label 0x80). Above 96 kHz the DICE dual-wire quirk applies
+/// (dice-stream.c:163-195): the wire runs at half the PCM rate with two
+/// PCM frames per data block, channel-major pairs -- derived internally
+/// from EncoderConfig::rateHz.
 class AmdtpTxEncoder {
   public:
     AmdtpTxEncoder();
@@ -99,8 +109,17 @@ class AmdtpTxEncoder {
     /// atomic and read once per packet.
     [[nodiscard]] bool SetSource(ISampleSource* source, std::string& error);
 
-    [[nodiscard]] uint32_t SytInterval() const { return 8; }
-    /// Quadlets per data block: pcm channels + ceil(midiPorts/8).
+    /// Data blocks per data packet on the wire: 8 (1x) or 16 (2x, and 4x via
+    /// dual-wire -- SYT_INTERVAL 32 never appears on a DICE wire).
+    [[nodiscard]] uint32_t SytInterval() const { return sytInterval_; }
+    /// AMDTP wire rate: the PCM rate, halved above 96 kHz (dual-wire).
+    [[nodiscard]] uint32_t WireRateHz() const { return wireRateHz_; }
+    /// True above 96 kHz: two PCM frames per data block (DICE quirk).
+    [[nodiscard]] bool DualWire() const { return dualWire_; }
+    /// PCM frames pulled from the source per data packet.
+    [[nodiscard]] uint32_t FramesPerPacket() const { return framesPerPacket_; }
+    /// Quadlets per data block: pcm channels (x2 under dual-wire) +
+    /// ceil(midiPorts/8).
     [[nodiscard]] uint32_t DataBlockQuadlets() const { return dbs_; }
     [[nodiscard]] uint32_t DataPacketBytes() const {
         return kCipHeaderBytes + dbs_ * 4u * SytInterval();
@@ -110,8 +129,8 @@ class AmdtpTxEncoder {
     /// Build-time: per-slot payload sizes for a ring of `ringSlots` cycles,
     /// from a throwaway copy of the SYT machine. Fails unless the machine
     /// returns to its initial state after exactly ringSlots steps (the ring
-    /// would not be seamless otherwise) -- 64 works at 48 kHz (16 cadence
-    /// periods), 640 at 44.1 kHz (one period).
+    /// would not be seamless otherwise) -- 64 works for the 48k family
+    /// (16 cadence periods), 640 for the 44.1k family (one period).
     [[nodiscard]] bool BuildSlotPattern(uint32_t ringSlots,
                                         std::vector<uint32_t>& outSlotBytes,
                                         std::string& error) const;
@@ -139,11 +158,15 @@ class AmdtpTxEncoder {
     EncoderConfig config_{};
     uint32_t dbs_{0};
     uint32_t transferDelayTicks_{0};
+    uint32_t wireRateHz_{0};
+    uint32_t sytInterval_{8};
+    uint32_t framesPerPacket_{8};
+    bool dualWire_{false};
     ASFW::Protocols::Audio::IEC61883::CipHeaderBuilder cip_{};
     ASFW::Protocols::Audio::IEC61883::DbcCounter dbc_{};
     SytSequence syt_{};
     std::atomic<ISampleSource*> source_{nullptr};
-    int32_t pullBuffer_[8 * kMaxPcmChannels]{}; ///< SYT_INTERVAL frames, hot path
+    int32_t pullBuffer_[kMaxFramesPerPacket * kMaxPcmChannels]{}; ///< hot path staging
 };
 
 } // namespace legacyaudio

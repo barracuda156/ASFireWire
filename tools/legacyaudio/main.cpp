@@ -127,7 +127,9 @@ void PrintUsage(const char* argv0) {
         "  --settle N     seconds to wait after Open() before scanning (default 2)\n"
         "  --seconds N    streaming duration; default 30 for the tone, and\n"
         "                 \"until the playlist ends\" for files (0 = no limit)\n"
-        "  --rate R       48000 (default) or 44100\n"
+        "  --rate R       48000 (default), 44100, 88200, 96000, 176400, 192000\n"
+        "                 (caps-gated on the device; >96k runs the DICE dual-wire\n"
+        "                 layout: AMDTP at half rate, two frames per data block)\n"
         "  --tone HZ      sine frequency (default 440; ignored in file mode)\n"
         "  --amp A        linear amplitude 0..1 (default 0.1 = -20 dBFS)\n"
         "  --keep-source  leave the device clock SOURCE untouched (Linux snd-dice\n"
@@ -471,8 +473,21 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
                 space.address.addressLo);
 
     // -- clock select: rate (and optionally source), Linux select_clock --
-    const uint32_t targetRateIdx = (opts.rateHz == 44100) ? 1u : 2u;
-    if ((global.clockCaps & (1u << targetRateIdx)) == 0) {
+    uint32_t targetRateIdx = 0;
+    {
+        bool inTable = false;
+        for (const auto& entry : DICE::kDiceRateTable) {
+            if (entry.hz == opts.rateHz) {
+                targetRateIdx = entry.rateIndex;
+                inTable = true;
+                break;
+            }
+        }
+        if (!inTable) {
+            return fail("rate not in the DICE rate table");
+        }
+    }
+    if (!DICE::DiceClockCapsSupportRate(global.clockCaps, opts.rateHz)) {
         return fail("device caps lack the requested rate");
     }
     originalSelect = global.clockSelect;
@@ -607,7 +622,10 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
 
     // Ring geometry: both wire-proven on both targets (48k: 64 DCLs = 8 ms;
     // 44.1k: 640 DCLs = 80 ms -- the cadence closure forces the big ring).
-    const uint32_t ringSlots = (opts.rateHz == 44100) ? 640u : 64u;
+    // Ring length is a wire-family property (M2.7 plan, "rate-matrix gift"):
+    // the 44.1k family (44.1/88.2/176.4k) closes only at 640 cycles, the 48k
+    // family (48/96/192k) every 4 (64 = 16 periods, the proven length).
+    const uint32_t ringSlots = (opts.rateHz % 44100u == 0) ? 640u : 64u;
     NuDclTxRingConfig ringCfg;
     ringCfg.ringSlots = ringSlots;
     ringCfg.groupSlots = 6; // dclprobe's proven liveness-callback granularity
@@ -886,8 +904,17 @@ int main(int argc, char** argv) {
         PrintUsage(argv[0]);
         return 0;
     }
-    if (opts.rateHz != 48000 && opts.rateHz != 44100) {
-        std::fprintf(stderr, "--rate must be 48000 or 44100\n");
+    switch (opts.rateHz) {
+    case 44100:
+    case 48000:
+    case 88200:
+    case 96000:
+    case 176400:
+    case 192000:
+        break;
+    default:
+        std::fprintf(stderr,
+                     "--rate must be one of 44100/48000/88200/96000/176400/192000\n");
         return 2;
     }
 

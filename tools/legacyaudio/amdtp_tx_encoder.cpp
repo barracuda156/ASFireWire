@@ -10,10 +10,21 @@ namespace {
 
 namespace IEC61883 = ASFW::Protocols::Audio::IEC61883;
 
-// CIP FDF for AM824 = the SFC code (IEC 61883-6; amdtp-am824.c passes the
-// sfc through as fdf). 48 kHz = 2, 44.1 kHz = 1.
+// CIP FDF for AM824 = the SFC code (IEC 61883-6; amdtp-am824.c:94 passes the
+// sfc through as fdf). Full table per amdtp-stream.c:149-156. Under dual-wire
+// this is called with the halved *wire* rate, matching Linux (dice-stream.c
+// halves the rate before amdtp_am824_set_parameters).
 uint8_t SfcForRate(uint32_t rateHz) {
-    return rateHz == 44100 ? 0x01 : 0x02;
+    switch (rateHz) {
+    case 32000: return 0x00;
+    case 44100: return 0x01;
+    case 48000: return 0x02;
+    case 88200: return 0x03;
+    case 96000: return 0x04;
+    case 176400: return 0x05;
+    case 192000: return 0x06;
+    default: return 0xFF; // unreachable: Configure gates the rate first
+    }
 }
 
 // Big-endian quadlet store, byte-wise: endian-proof on both PPC and x86
@@ -48,17 +59,21 @@ uint16_t ComputeSyt(uint32_t sytOffset, uint32_t absCycle, uint32_t transferDela
 
 // ------------------------------------------------------------- SytSequence
 
-bool SytSequence::Configure(uint32_t rateHz) {
+bool SytSequence::Configure(uint32_t wireRateHz) {
     // Initial state per amdtp_stream_start (amdtp-stream.c:1746-1757):
-    // CIP_SFC_48000 -> syt_offset_state 1024 (the constant per-cycle
-    // carry-in for the 48k family: 24576000*8/48000 - 3072), CIP_SFC_44100
-    // -> phase 67 of the 147-step fractional machine. last_syt_offset
+    // the 48k family -> syt_offset_state 1024 (the constant per-cycle
+    // carry-in: ticks_per_packet - ticks_per_cycle = 24576000*8/48000 - 3072,
+    // and identically 24576000*16/96000 - 3072), the 44.1k family -> phase 67
+    // of the 147-step fractional machine (whose increments encode
+    // 24576000*8/44100 - 3072 == 24576000*16/88200 - 3072). last_syt_offset
     // starts at TICKS_PER_CYCLE (:1771), which makes cycle 0 a data packet
-    // at offset 0 for the 48k family.
-    if (rateHz == 48000) {
+    // at offset 0 for the 48k family. Linux keys the same machine off
+    // cip_sfc_is_base_44100 alone (calculate_syt_offset :416), so 88.2k and
+    // 96k reuse the proven constants verbatim.
+    if (wireRateHz == 48000 || wireRateHz == 96000) {
         base44100_ = false;
         initialState_ = 1024;
-    } else if (rateHz == 44100) {
+    } else if (wireRateHz == 44100 || wireRateHz == 88200) {
         base44100_ = true;
         initialState_ = 67;
     } else {
@@ -112,8 +127,16 @@ bool SytSequence::AtInitialState() const {
 AmdtpTxEncoder::AmdtpTxEncoder() {}
 
 bool AmdtpTxEncoder::Configure(const EncoderConfig& config, std::string& error) {
-    if (config.rateHz != 48000 && config.rateHz != 44100) {
-        error = "unsupported rate (48000 and 44100 only in M2.5)";
+    switch (config.rateHz) {
+    case 44100:
+    case 48000:
+    case 88200:
+    case 96000:
+    case 176400:
+    case 192000:
+        break;
+    default:
+        error = "unsupported rate (44100/48000/88200/96000/176400/192000)";
         return false;
     }
     if (config.pcmChannels == 0 || config.pcmChannels > kMaxPcmChannels) {
@@ -122,21 +145,35 @@ bool AmdtpTxEncoder::Configure(const EncoderConfig& config, std::string& error) 
     }
     config_ = config;
 
+    // DICE dual-wire (dice-stream.c:163-195, on for all non-M-Audio/Avid
+    // DICE incl. Weiss): above 96 kHz the AMDTP stream runs at half the PCM
+    // rate with two PCM frames per data block. SYT_INTERVAL follows the
+    // *wire* SFC (amdtp-stream.c:138-146) -- 16 for both 2x and dual-wired
+    // 4x; 32 never appears on a DICE wire.
+    dualWire_ = config.rateHz > 96000;
+    wireRateHz_ = dualWire_ ? config.rateHz / 2u : config.rateHz;
+    sytInterval_ = wireRateHz_ > 48000 ? 16u : 8u;
+    framesPerPacket_ = sytInterval_ * (dualWire_ ? 2u : 1u);
+
     // One MPX-MIDI quadlet per data block covers 8 MIDI ports
-    // (amdtp-am824.c: midi_channels = DIV_ROUND_UP(midi_ports, 8)).
+    // (amdtp-am824.c: midi_channels = DIV_ROUND_UP(midi_ports, 8)). Under
+    // dual-wire the PCM channels double per block (dice-stream.c:174), the
+    // MIDI quadlet count does not.
     const uint32_t midiQuadlets = (config.midiPorts + 7u) / 8u;
-    dbs_ = config.pcmChannels + midiQuadlets;
+    dbs_ = config.pcmChannels * (dualWire_ ? 2u : 1u) + midiQuadlets;
     if (dbs_ == 0 || dbs_ > 0xFF) {
         error = "DBS out of range";
         return false;
     }
 
-    // Blocking-mode transfer delay, amdtp-stream.c:29,288-292:
-    // TRANSFER_DELAY_TICKS(0x2e00) - TICKS_PER_CYCLE + one SYT_INTERVAL of
-    // ticks. 12800 ticks at 48k, 13162 at 44.1k.
+    // Blocking-mode transfer delay, amdtp-stream.c:29,288-292, computed at
+    // the wire rate exactly as Linux does (dice-stream.c halves the rate
+    // before amdtp_am824_set_parameters). 12800 ticks for the 48k family,
+    // 13162 for the 44.1k family -- identical within each family since
+    // interval/rate cancels.
     transferDelayTicks_ = 0x2e00u - kTicksPerCycle +
-                          (kTicksPerSecond / config.rateHz) * SytInterval() +
-                          ((kTicksPerSecond % config.rateHz) * SytInterval()) / config.rateHz;
+                          (kTicksPerSecond / wireRateHz_) * SytInterval() +
+                          ((kTicksPerSecond % wireRateHz_) * SytInterval()) / wireRateHz_;
 
     IEC61883::CipHeaderConfig cipConfig{};
     cipConfig.sid = static_cast<uint8_t>(config.sid & 0x3F);
@@ -145,11 +182,11 @@ bool AmdtpTxEncoder::Configure(const EncoderConfig& config, std::string& error) 
     cipConfig.qpc = 0;
     cipConfig.sph = false;
     cipConfig.fmt = 0x10; // AM824
-    cipConfig.fdf = SfcForRate(config.rateHz);
+    cipConfig.fdf = SfcForRate(wireRateHz_); // wire SFC: halved under dual-wire
     cipConfig.noDataFdf = 0xFF;
     cip_.Configure(cipConfig);
 
-    if (!syt_.Configure(config.rateHz)) {
+    if (!syt_.Configure(wireRateHz_)) {
         error = "SYT sequence rejected the rate";
         return false;
     }
@@ -181,8 +218,8 @@ bool AmdtpTxEncoder::BuildSlotPattern(uint32_t ringSlots,
     }
     if (!probe.AtInitialState()) {
         error = "ring length is not a whole number of cadence periods -- a baked "
-                "ring of this size would drift (48 kHz needs a multiple of 4, "
-                "44.1 kHz a multiple of 640)";
+                "ring of this size would drift (the 48k family needs a multiple "
+                "of 4, the 44.1k family a multiple of 640)";
         return false;
     }
     return true;
@@ -194,7 +231,7 @@ void AmdtpTxEncoder::ResetStream() {
 }
 
 void AmdtpTxEncoder::WriteFrames(uint8_t* dest) {
-    const uint32_t frames = SytInterval();
+    const uint32_t frames = framesPerPacket_; // PCM frames, 2x blocks under dual-wire
     const uint32_t channels = config_.pcmChannels;
 
     ISampleSource* source = source_.load(std::memory_order_acquire);
@@ -203,24 +240,46 @@ void AmdtpTxEncoder::WriteFrames(uint8_t* dest) {
         // Whatever the source could not supply is silence -- AM824 MBLA zeros,
         // the same thing Linux transmits when no PCM substream is running
         // (write_pcm_silence, amdtp-am824.c:209-220). A data packet always
-        // carries exactly SYT_INTERVAL frames in blocking mode, so shortening
-        // or skipping it is not an option.
+        // carries exactly SYT_INTERVAL data blocks in blocking mode, so
+        // shortening or skipping it is not an option.
         std::memset(&pullBuffer_[static_cast<std::size_t>(got) * channels], 0,
                     static_cast<std::size_t>(frames - got) * channels * sizeof(int32_t));
     }
 
-    // SYT_INTERVAL frames x pcm channels of MBLA quadlets, then the MPX-MIDI
-    // no-data quadlet(s) (label 0x80) when the stream carries MIDI positions.
-    const uint32_t midiQuadlets = dbs_ - channels;
-    const int32_t* sample = pullBuffer_;
-    for (uint32_t frame = 0; frame < frames; ++frame) {
-        for (uint32_t ch = 0; ch < channels; ++ch) {
-            StoreAm824Sample(dest, *sample++);
-            dest += 4;
+    const uint32_t midiQuadlets = dbs_ - channels * (dualWire_ ? 2u : 1u);
+    if (!dualWire_) {
+        // SYT_INTERVAL frames x pcm channels of MBLA quadlets, then the
+        // MPX-MIDI no-data quadlet(s) (label 0x80) when the stream carries
+        // MIDI positions.
+        const int32_t* sample = pullBuffer_;
+        for (uint32_t frame = 0; frame < frames; ++frame) {
+            for (uint32_t ch = 0; ch < channels; ++ch) {
+                StoreAm824Sample(dest, *sample++);
+                dest += 4;
+            }
+            for (uint32_t m = 0; m < midiQuadlets; ++m) {
+                StoreBE32(dest, 0x80000000u); // MPX-MIDI, no data this block
+                dest += 4;
+            }
         }
-        for (uint32_t m = 0; m < midiQuadlets; ++m) {
-            StoreBE32(dest, 0x80000000u); // MPX-MIDI, no data this block
-            dest += 4;
+    } else {
+        // Dual-wire: each data block carries two successive PCM frames of
+        // every channel, channel-major pairs -- block = [ch0_A, ch0_B, ch1_A,
+        // ch1_B, ...] per dice-stream.c:185-189 (position i*2 = channel i
+        // frame A, i*2+1 = frame B).
+        for (uint32_t block = 0; block < sytInterval_; ++block) {
+            const int32_t* frameA = &pullBuffer_[static_cast<std::size_t>(2 * block) * channels];
+            const int32_t* frameB = frameA + channels;
+            for (uint32_t ch = 0; ch < channels; ++ch) {
+                StoreAm824Sample(dest, frameA[ch]);
+                dest += 4;
+                StoreAm824Sample(dest, frameB[ch]);
+                dest += 4;
+            }
+            for (uint32_t m = 0; m < midiQuadlets; ++m) {
+                StoreBE32(dest, 0x80000000u); // MPX-MIDI, no data this block
+                dest += 4;
+            }
         }
     }
 }

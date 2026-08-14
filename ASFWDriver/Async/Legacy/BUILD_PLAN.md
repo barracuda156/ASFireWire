@@ -1350,6 +1350,173 @@ Notes worth keeping:
   printing a warning: the milestone bar is gapless playback and an underrun
   frame is silence the device actually received.
 
+## M2.6-E interim (2026-08-14) — mini rung green, G5 owed
+
+User-reported: WAV playback through `legacyaudio` works on the 10.15 mini, and
+the legacy build compiles on **both** machines (the G5 32-bit compile was
+unblocked by `1cbcd6d`, the `UInt32`-vs-`uint32_t` carve in `NuDclTxRing`).
+The G5 hardware rung and M2.6-F docs closure remain owed and are decoupled
+from M2.7 — they can land whenever the G5 is next warmed up.
+
+## M2.7 plan — stream resilience + full rate matrix (frozen 2026-08-14)
+
+**Milestone:** `legacyaudio` survives the bus and covers the device. (a) A bus
+reset mid-play re-arms and resumes instead of tearing down; (b) yanking the
+cable mid-play and plugging it back recovers by itself; (c) every rate the
+INT202 caps advertise (44.1/48/88.2/96/176.4/192 k) plays clean. Bar (from the
+roadmap): yank-and-replug mid-play recovers by itself; every capped rate plays
+clean.
+
+**Reference checks (all three the roadmap mandated, read 2026-08-14):**
+
+- **Post-reset sequence** — `dice.c:235-244` (`.update` hook, `:485`): on a bus
+  reset the DICE firmware *itself* disables streaming and forgets the owner
+  ("the handler address register becomes initialized"), then is unresponsive
+  for "hundreds of milliseconds" (`dice-stream.c:592-596`). Linux re-CASes
+  `GLOBAL_OWNER` in the new generation (`dice-transaction.c:253-261` →
+  `register_notification_address`), force-stops its packet engine and writes
+  `TX/RX_ISOCHRONOUS = -1` (`dice-stream.c:587-607`), and leaves the restart
+  to the application. Restart re-claims the *same* channel + bandwidth with
+  the IRM in the new generation (`iso-resources.c:150-195`,
+  `dice-stream.c:408-415`), rewrites `RX_ISOCHRONOUS`, re-enables. Every
+  ENABLE/clear write is generation-pinned (`FW_FIXED_GENERATION |
+  owner_generation`, `dice-transaction.c:96-130`) so a stale enable cannot
+  land. **No clock re-select on a plain bus reset.**
+- **Dual-wire** — `dice-stream.c:163-195`: above 96 k the AMDTP stream runs at
+  **half** the PCM rate with **doubled** data channels; blocking mode is
+  required and the buffer must align to SYT_INTERVAL. Positions are
+  channel-major pairs (`:185-189`): data block = [ch0_A, ch0_B, ch1_A, ch1_B].
+  The quirk is disabled *only* for M-Audio/Avid (`dice.c:172-178`) — **Weiss
+  dual-wires**. FDF carries the halved SFC (`amdtp-am824.c:88-94`).
+  Consequence: **SYT_INTERVAL 32 never appears on a DICE wire.**
+- **SFC table** — `amdtp-stream.c:138-146`: SYT_INTERVAL 8 (32/44.1/48 k),
+  16 (88.2/96 k), 32 (176.4/192 k, unused on DICE per the above). Blocking
+  transfer delay `0x2E00 − ticks/cycle + ticks·interval/rate`
+  (`amdtp-stream.c:29,288-292`).
+- **Rate-change rule** — `dice-stream.c:265-324`: stop → clear enable →
+  release resources → select clock (notify-wait ≤100 ms, timeout tolerated
+  only if the register didn't change, `:92-96`) → **re-read the RX layout
+  registers — they can change with the rate** (`:298-302`). Our session
+  already reads the layout after CLOCK_SELECT, which complies.
+
+**The rate-matrix gift (derived, to be locked by host checks):** ticks per
+data packet at 88.2 k/SYT 16 ≡ 44.1 k/SYT 8 (24 576 000·16/88 200 =
+·8/44 100 ≈ 4458.05) and at 96 k/SYT 16 ≡ 48 k/SYT 8 (= 4096 exactly). So the
+two proven `SytSequence` machines, both cadence closures (441 data packets per
+640 cycles / 3-of-4), and both ring lengths carry over **unchanged**. The six
+PCM rates collapse onto the two proven wire families:
+
+| PCM rate | wire SFC | SYT_INT | q/block | packet (CIP+payload) | family / ring |
+|---|---|---|---|---|---|
+| 44.1 k | 1 | 8 | 2 | 72 B | 44.1 / 640 (proven) |
+| 48 k | 2 | 8 | 2 | 72 B | 48 / 64 (proven) |
+| 88.2 k | 3 | 16 | 2 | 136 B | 44.1 / 640 |
+| 96 k | 4 | 16 | 2 | 136 B | 48 / 64 |
+| 176.4 k | 3 (dual-wire) | 16 | 4 | 264 B | 44.1 / 640 |
+| 192 k | 4 (dual-wire) | 16 | 4 | 264 B | 48 / 64 |
+
+**Frozen decisions:**
+
+1. **Phase order.** M2.7-B = rate matrix (host-checkable, reference-backed) →
+   M2.7-C = recovery + hot-plug → D on-target compile loop → E hardware rungs
+   (mini first, then G5) → F docs. B lands first so every E recovery rung can
+   be run at both a SYT-8 and a SYT-16 rate.
+2. **Rate set.** The six INT202-capped rates; 32 k stays out (caps 0x7e has no
+   bit 0). Tone mode: `--rate` accepts all six, caps-gated at runtime as
+   today. File mode: session rate = file rate, refused if uncapped.
+3. **Dual-wire is derived inside the encoder.** `EncoderConfig` keeps the PCM
+   `rateHz`; the encoder derives wire rate (halved above 96 k), the dual-wire
+   flag, wire SFC → FDF, and `SytInterval()` (8/16). Data-block quadlets =
+   pcmChannels × (dualWire ? 2 : 1); payload layout under dual-wire is the
+   channel-major pair order from `dice-stream.c:185-189`. The pull staging
+   buffer grows to 32 × kMaxPcmChannels (16 blocks × 2 frames). DBC still
+   advances by SYT_INTERVAL data blocks per data packet.
+4. **No new SYT machines.** `SytSequence::Configure` maps wire rate to the two
+   existing machines (88 200 → the 44.1 k constants, 96 000 → the 48 k
+   constants) — same initial states, same fractional-phase table. Host checks
+   must prove the 88.2 k/16 slot pattern is *identical* to the 44.1 k/8
+   pattern and 96 k/16 to 48 k/8, plus per-rate closure at 640/64, SYT delta
+   sequences, dual-wire payload bytes, FDF values, and packet sizes.
+5. **Ring geometry.** Keyed by wire family: 44.1-family → 640 slots,
+   48-family → 64; `slotBytes` from the encoder as today; `groupSlots = 6`
+   unchanged (liveness cadence only). 264 B packets are far inside the S400
+   isoch ceiling; the larger IRM bandwidth claim is verified live at the E
+   rung (the IOFireWireLib channel allocation computes it from the port).
+6. **Clock-select map.** Replace the hand-rolled two-case rate index
+   (`main.cpp:474`) with the full `DICE` rate table. The dext-side
+   `kDiceMaxSupportedRateHz = 48000` ceiling (`DICETypes.hpp:512-516`) is
+   **not** raised in M2.7 — raising it is a dext decision for after this
+   milestone validates 2x/4x on the wire.
+7. **One recovery path.** Bus reset and yank/replug converge on a single
+   `RecoverSession` routine; a plain reset is the fast case where the device
+   never left. Detection edges: `ring.ForceStopCount()` (existing),
+   `kStaleGeneration` register-op failures, a generation poll, and a **new
+   minimal observer on `FireWireLibBusImpl`** — arrival/departure forwarded
+   from the existing IOKit matching thunks (`FireWireLibBusImpl.cpp:565,607`),
+   which already fire on the Open() run loop — the same thread the ring API
+   requires. No new device-facing surface.
+8. **Recovery sequence (Linux-mirrored).** Quiesce: stop the RT filler, stop
+   and destroy the ring, swap the encoder source back to silence; the
+   producer + FIFO stay untouched (underrun counters only move on RT pulls,
+   so a stopped filler cannot pollute them). **No writes into a stale
+   generation** — `ProtocolRegisterIO`'s route-freshness gates plus the
+   backend's `kStaleGeneration` rejection are our equivalent of Linux's
+   generation-pinned enable; the device has already disabled itself and
+   forgotten the owner. Re-arm: re-run the ROM scan → `UpsertFromROM` → fresh
+   route by GUID; **OWNER re-claim recomputes the owner value with the NEW
+   local node ID** (Linux does the same, `dice-transaction.c:176-181`) and
+   generalizes the stale-reassert — CAS-expected = the current owner value if
+   it is either of OUR values (old or new node ID), else NO_OWNER; genuinely
+   foreign owner → refuse; retry with backoff up to ~2 s (the firmware
+   navel-gaze; Linux retries 3×20 ms). Then: read global state; re-apply
+   CLOCK_SELECT (rate + ARX1-default source) **only if the readback differs**,
+   with the notify-wait; re-read the RX layout; rebuild the ring (fresh
+   object); prefill silence; Start → S400 check → timestamps → fresh filler
+   context → one full valid lap → `RX_ISOCHRONOUS` = whatever channel the new
+   allocation returned → `GLOBAL_ENABLE = 1` → swap source to the FIFO.
+   START-BEFORE-ENABLE is preserved verbatim.
+9. **Ring lifecycle hardening.** `NuDclTxRing` becomes *enforced* one-shot: a
+   second `Build` on the same object is refused (today it would leak the ring
+   buffer and double-add the dispatcher). Recovery constructs a fresh ring
+   object per segment. The isoch-callback-dispatcher attach moves behind a
+   config flag (`attachIsochDispatcher`, default true = current behavior);
+   the session attaches once per process and recovery rings pass false.
+10. **Audio continuity.** `FilePlayback` already outlives the session: decode
+    position, open file, playlist index and FIFO contents all survive a
+    segment teardown. Nothing is flushed; the wire carries silence while
+    recovering; playback resumes exactly where it stopped. The per-session
+    "underruns fail" policy stands unchanged. If the producer had already
+    finished (post-EOF), recovery still resumes and the tail/drain semantics
+    are unchanged.
+11. **Hot-plug policy.** Departure (terminate notification, or a recovery
+    re-scan that no longer finds the GUID) → quiesce, then wait for arrival
+    **indefinitely** with a periodic status line; Ctrl-C aborts (existing
+    two-stage semantics). Arrival → the same `RecoverSession`. `--no-recover`
+    restores today's fail-fast for debugging. Recovery attempts are unbounded;
+    each phase is internally time-bounded (claim ≤2 s, clock-accept poll as
+    today, ring-start budgets as today). Recovery events are anomalies by
+    definition → logged loudly with cause and phase timings; the final report
+    gains `recoveries=N`.
+12. **Session-state refactor.** `RunAudioSession` splits into session-scoped
+    state (route, OWNER, clock select, RX layout, encoder, `FilePlayback`
+    binding) vs segment-scoped state (ring, filler), as a small struct with
+    SetupDevice / StartSegment / StopSegment / Recover / TeardownDevice; the
+    `fail()` unwind becomes state-flag-driven with the same flags in the same
+    order. Prints and counters stay byte-compatible with the proven runs
+    where practical.
+13. **Verification.** Host: `encoder_test` grows the four new rates per
+    decision 4. The recovery logic is IOKit-bound and is proven on hardware,
+    not host-mocked. E rungs (mini first, then G5): (i) tone + file at each
+    of 88.2/96/176.4/192 k — lock[ARX1], slip[none], audibly clean,
+    `under=0`; (ii) mid-play cable yank + replug at one SYT-8 and one SYT-16
+    rate — self-recovery, playback resumes, `under=0` in the resumed segment;
+    (iii) a soft bus reset mid-play (e.g. second device attach) recovers
+    without a replug. G5 repeats the compile loop (expect more
+    `UInt32`-family 32-bit issues per `1cbcd6d`).
+
+**Phases:** M2.7-A freeze (this section) → M2.7-B/C/D implementation
+(compose-directly precedent) → M2.7-E hardware rungs → M2.7-F docs closure.
+
 ## Ground Rules for Sonnet sessions
 
 1. Work only tasks tagged [SONNET]; read this whole file first.

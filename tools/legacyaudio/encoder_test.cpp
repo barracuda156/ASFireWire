@@ -296,6 +296,266 @@ void TestSourceSeam() {
     CHECK(!error.empty());
 }
 
+// ---- M2.7: full rate matrix (88.2/96/176.4/192k, DICE dual-wire) ----
+
+void TestHighRateParams() {
+    struct Case {
+        uint32_t rateHz;
+        uint32_t wireRate;
+        bool dualWire;
+        uint32_t sytInterval;
+        uint32_t framesPerPacket;
+        uint32_t dbs;
+        uint32_t dataBytes;
+        uint8_t fdf;
+    };
+    // Wire truth: dual-wire above 96k halves the AMDTP rate and doubles the
+    // quadlets per block (dice-stream.c:163-195); SYT_INTERVAL follows the
+    // wire SFC (amdtp-stream.c:138-146); FDF carries the wire SFC
+    // (amdtp-am824.c:94). SYT_INTERVAL 32 never appears on a DICE wire.
+    const Case cases[] = {
+        {44100, 44100, false, 8, 8, 2, 8 + 8 * 2 * 4, 0x01},
+        {48000, 48000, false, 8, 8, 2, 8 + 8 * 2 * 4, 0x02},
+        {88200, 88200, false, 16, 16, 2, 8 + 16 * 2 * 4, 0x03},
+        {96000, 96000, false, 16, 16, 2, 8 + 16 * 2 * 4, 0x04},
+        {176400, 88200, true, 16, 32, 4, 8 + 16 * 4 * 4, 0x03},
+        {192000, 96000, true, 16, 32, 4, 8 + 16 * 4 * 4, 0x04},
+    };
+    for (const Case& c : cases) {
+        legacyaudio::AmdtpTxEncoder enc;
+        legacyaudio::EncoderConfig cfg;
+        cfg.rateHz = c.rateHz;
+        std::string error;
+        CHECK(enc.Configure(cfg, error));
+        CHECK(enc.WireRateHz() == c.wireRate);
+        CHECK(enc.DualWire() == c.dualWire);
+        CHECK(enc.SytInterval() == c.sytInterval);
+        CHECK(enc.FramesPerPacket() == c.framesPerPacket);
+        CHECK(enc.DataBlockQuadlets() == c.dbs);
+        CHECK(enc.DataPacketBytes() == c.dataBytes);
+
+        uint8_t payload[512];
+        enc.ResetStream();
+        CHECK(enc.EncodeNextCycle(payload, 0) == enc.DataPacketBytes());
+        const uint32_t q1 = LoadBE32(payload + 4);
+        CHECK(((q1 >> 16) & 0xFF) == c.fdf);
+    }
+
+    legacyaudio::AmdtpTxEncoder enc;
+    legacyaudio::EncoderConfig cfg;
+    cfg.rateHz = 32000; // capped out on the INT202 and not in the rate set
+    std::string error;
+    CHECK(!enc.Configure(cfg, error));
+}
+
+// The rate-matrix gift: ticks per data packet at 88.2k/SYT16 equal
+// 44.1k/SYT8 and at 96k/SYT16 equal 48k/SYT8, so each new rate's data/empty
+// cadence must be *identical* to its family's proven one, and the closure
+// moduli (640 / multiple-of-4) carry over.
+void TestFamilyPatternIdentity() {
+    struct Pair {
+        uint32_t provenRate;
+        uint32_t newRate;
+        uint32_t ringSlots;
+        uint32_t badSlots; // a length the closure check must reject
+    };
+    const Pair pairs[] = {
+        {44100, 88200, 640, 64},
+        {44100, 176400, 640, 64},
+        {48000, 96000, 64, 63},
+        {48000, 192000, 64, 63},
+    };
+    for (const Pair& p : pairs) {
+        legacyaudio::AmdtpTxEncoder proven;
+        legacyaudio::AmdtpTxEncoder fresh;
+        legacyaudio::EncoderConfig cfg;
+        std::string error;
+        cfg.rateHz = p.provenRate;
+        CHECK(proven.Configure(cfg, error));
+        cfg.rateHz = p.newRate;
+        CHECK(fresh.Configure(cfg, error));
+
+        std::vector<uint32_t> provenPattern;
+        std::vector<uint32_t> freshPattern;
+        CHECK(proven.BuildSlotPattern(p.ringSlots, provenPattern, error));
+        CHECK(fresh.BuildSlotPattern(p.ringSlots, freshPattern, error));
+        CHECK(provenPattern.size() == freshPattern.size());
+        for (uint32_t i = 0; i < provenPattern.size(); ++i) {
+            const bool provenData = provenPattern[i] == proven.DataPacketBytes();
+            const bool freshData = freshPattern[i] == fresh.DataPacketBytes();
+            CHECK(provenData == freshData);
+        }
+
+        std::vector<uint32_t> bad;
+        CHECK(!fresh.BuildSlotPattern(p.badSlots, bad, error));
+    }
+}
+
+void TestHighRateStream96k() {
+    legacyaudio::AmdtpTxEncoder enc;
+    legacyaudio::EncoderConfig cfg;
+    cfg.rateHz = 96000;
+    std::string error;
+    CHECK(enc.Configure(cfg, error));
+    enc.ResetStream();
+
+    uint8_t payload[512];
+    uint64_t lastPresentation = 0;
+    bool havePresentation = false;
+    uint8_t expectedDbc = 0;
+    uint32_t dataSeen = 0;
+
+    for (uint32_t cycle = 0; cycle < 4000; ++cycle) {
+        const uint32_t bytes = enc.EncodeNextCycle(payload, cycle & 0x1FFF);
+        const uint32_t q0 = LoadBE32(payload);
+        const uint32_t q1 = LoadBE32(payload + 4);
+        CHECK(((q0 >> 16) & 0xFF) == 2); // DBS = 2 quadlets (stereo, no MIDI)
+        CHECK((q0 & 0xFF) == expectedDbc);
+
+        if (bytes == enc.DataPacketBytes()) {
+            CHECK(((q1 >> 16) & 0xFF) == 0x04); // FDF = SFC 96k
+            const uint16_t syt = static_cast<uint16_t>(q1 & 0xFFFF);
+            CHECK(syt != 0xFFFF);
+            const uint64_t presentation = SytToAbsoluteTicks(syt, cycle & 0x1FFF);
+            if (havePresentation) {
+                // 16 frames at 96 kHz = 4096 ticks -- the same delta as
+                // 8 frames at 48 kHz (the family identity).
+                CHECK(presentation - lastPresentation == 4096);
+            }
+            lastPresentation = presentation;
+            havePresentation = true;
+            expectedDbc = static_cast<uint8_t>(expectedDbc + 16);
+            ++dataSeen;
+        } else {
+            CHECK(bytes == enc.EmptyPacketBytes());
+        }
+    }
+    CHECK(dataSeen == 3000); // 3 of 4, identical to 48k
+}
+
+void TestHighRateStream882k() {
+    legacyaudio::AmdtpTxEncoder enc;
+    legacyaudio::EncoderConfig cfg;
+    cfg.rateHz = 88200;
+    std::string error;
+    CHECK(enc.Configure(cfg, error));
+    enc.ResetStream();
+
+    uint8_t payload[512];
+    uint64_t firstPresentation = 0;
+    uint64_t lastPresentation = 0;
+    uint32_t dataSeen = 0;
+
+    for (uint32_t cycle = 0; cycle < 640; ++cycle) {
+        const uint32_t bytes = enc.EncodeNextCycle(payload, cycle);
+        if (bytes != enc.DataPacketBytes()) {
+            continue;
+        }
+        const uint32_t q1 = LoadBE32(payload + 4);
+        CHECK(((q1 >> 16) & 0xFF) == 0x03); // FDF = SFC 88.2k
+        const uint64_t presentation =
+            SytToAbsoluteTicks(static_cast<uint16_t>(q1 & 0xFFFF), cycle);
+        if (dataSeen == 0) {
+            firstPresentation = presentation;
+        } else {
+            const uint64_t delta = presentation - lastPresentation;
+            // 16 frames at 88.2 kHz: the same 4458/4459 fractional ladder as
+            // 8 frames at 44.1 kHz.
+            CHECK(delta == 4458 || delta == 4459);
+        }
+        lastPresentation = presentation;
+        ++dataSeen;
+    }
+    CHECK(dataSeen == 441);
+    const uint64_t lapTicks = 640ull * legacyaudio::kTicksPerCycle;
+    const uint64_t wrapDelta = (firstPresentation + lapTicks) - lastPresentation;
+    CHECK(wrapDelta == 4458 || wrapDelta == 4459);
+}
+
+/// Distinct value per (frame, channel) so the dual-wire interleave is
+/// byte-checkable: sample = (channel+1) << 16 | (frame index + 1).
+class GridSource : public legacyaudio::ISampleSource {
+  public:
+    GridSource(uint32_t channels, uint32_t frameLimit)
+        : channels_(channels), remaining_(frameLimit) {}
+
+    uint32_t Channels() const override { return channels_; }
+
+    uint32_t Pull(int32_t* dest, uint32_t frames) override {
+        const uint32_t give = (frames < remaining_) ? frames : remaining_;
+        for (uint32_t frame = 0; frame < give; ++frame) {
+            ++nextFrame_;
+            for (uint32_t ch = 0; ch < channels_; ++ch) {
+                *dest++ = static_cast<int32_t>(((ch + 1u) << 16) | nextFrame_);
+            }
+        }
+        remaining_ -= give;
+        return give;
+    }
+
+  private:
+    uint32_t channels_;
+    uint32_t remaining_;
+    uint32_t nextFrame_{0};
+};
+
+void TestDualWireLayout() {
+    legacyaudio::AmdtpTxEncoder enc;
+    legacyaudio::EncoderConfig cfg;
+    cfg.rateHz = 192000;
+    cfg.pcmChannels = 2;
+    std::string error;
+    CHECK(enc.Configure(cfg, error));
+
+    GridSource grid(2, 1000);
+    CHECK(enc.SetSource(&grid, error));
+    enc.ResetStream();
+
+    uint8_t payload[512];
+    CHECK(enc.EncodeNextCycle(payload, 0) == enc.DataPacketBytes());
+
+    // Block b carries PCM frames 2b and 2b+1 in channel-major pairs
+    // (dice-stream.c:185-189): [ch0_A, ch0_B, ch1_A, ch1_B].
+    for (uint32_t block = 0; block < 16; ++block) {
+        const uint8_t* q = payload + 8 + block * 4 * 4;
+        const uint32_t frameA = 2 * block + 1; // GridSource counts from 1
+        const uint32_t frameB = 2 * block + 2;
+        CHECK(LoadBE32(q + 0) == (0x40000000u | (1u << 16) | frameA)); // ch0_A
+        CHECK(LoadBE32(q + 4) == (0x40000000u | (1u << 16) | frameB)); // ch0_B
+        CHECK(LoadBE32(q + 8) == (0x40000000u | (2u << 16) | frameA)); // ch1_A
+        CHECK(LoadBE32(q + 12) == (0x40000000u | (2u << 16) | frameB)); // ch1_B
+    }
+
+    // DBC advances by SYT_INTERVAL data *blocks* (16), not PCM frames (32).
+    const uint32_t bytes2 = enc.EncodeNextCycle(payload, 1);
+    const uint32_t q0 = LoadBE32(payload);
+    if (bytes2 == enc.DataPacketBytes()) {
+        CHECK((q0 & 0xFF) == 16);
+    }
+
+    // A dry source mid-packet silences whole *frames* while keeping the
+    // dual-wire pair layout: with 3 frames left, block 0 = [f1, f2] real,
+    // block 1 = [f3, silence], block 2+ all silence.
+    legacyaudio::AmdtpTxEncoder enc2;
+    CHECK(enc2.Configure(cfg, error));
+    GridSource dry(2, 3);
+    CHECK(enc2.SetSource(&dry, error));
+    enc2.ResetStream();
+    CHECK(enc2.EncodeNextCycle(payload, 0) == enc2.DataPacketBytes());
+    const uint8_t* b0 = payload + 8;
+    CHECK(LoadBE32(b0 + 0) == (0x40000000u | (1u << 16) | 1u));
+    CHECK(LoadBE32(b0 + 4) == (0x40000000u | (1u << 16) | 2u));
+    const uint8_t* b1 = payload + 8 + 16;
+    CHECK(LoadBE32(b1 + 0) == (0x40000000u | (1u << 16) | 3u));
+    CHECK(LoadBE32(b1 + 4) == 0x40000000u); // frame 4: silence
+    CHECK(LoadBE32(b1 + 8) == (0x40000000u | (2u << 16) | 3u));
+    CHECK(LoadBE32(b1 + 12) == 0x40000000u);
+    const uint8_t* b2 = payload + 8 + 32;
+    for (uint32_t q = 0; q < 4; ++q) {
+        CHECK(LoadBE32(b2 + q * 4) == 0x40000000u);
+    }
+}
+
 void TestToneSource() {
     legacyaudio::ToneSource tone;
     std::string error;
@@ -325,6 +585,11 @@ int main() {
     Test441Stream();
     TestMidiQuadlet();
     TestSourceSeam();
+    TestHighRateParams();
+    TestFamilyPatternIdentity();
+    TestHighRateStream96k();
+    TestHighRateStream882k();
+    TestDualWireLayout();
     TestToneSource();
     if (failures == 0) {
         std::printf("encoder_test: all checks passed\n");
