@@ -301,12 +301,13 @@ exactly what the pre-default-flip 44.1 kHz beep run looked like.
 
 ## Runtime-verified
 
-The M2.6 file path has **not** been run on hardware yet: it is verified by
-`make check` only (both host binaries green on Linux/g++ 13 at the time of
-writing). Its on-target rungs — an album side at 44.1 k and 48 k with
-`under=0`, on the mini and then the G5 — are M2.6-E and still owed. The
-M2.5 tone path below is unchanged by M2.6 and stays the reference for what
-the transport does.
+The M2.6 file path ran on the 10.15 mini on 2026-08-14 (WAV playback,
+user-confirmed) and was exercised well past the original album-side bar by
+the 2026-08-19 M2.7-E runs: 96k and 192k files played to the end with
+`under=0`, and looped file mode carried both yank/replug rungs — see
+`BUILD_PLAN.md`'s "M2.6-E output" and "M2.7-E output" sections for the full
+trail. The G5 rung stays owed. The M2.5 tone path below is unchanged by M2.6
+and stays the reference for what the transport does.
 
 Both M2.5 rungs against a real Weiss INT202, 10.15 x86_64 (mini), 2026-08-11:
 
@@ -334,9 +335,9 @@ downstream DAC re-lock behavior likely shaped the specific beep character
 heard, though the root cause (device-side ARX-FIFO recenter) is INT202-side
 and independent of what's downstream.
 
-**Deferred, not yet run:** the M2.6 file-playback rungs on both targets (see
-"Runtime-verified" above); the 10.6/PPC (G5) rung (the flagless default is
-now correct there too, per the same amendment — no G5-specific code path
+**Deferred, not yet run:** the M2.6 file-playback rung on the 10.6/PPC (G5)
+(see "Runtime-verified" above — the mini side ran; the flagless default is
+correct on the G5 too, per the same amendment — no G5-specific code path
 exists) and an optional extended soak (`--keep-source`, 48 kHz, ~300 s) to
 see whether the internal-clock drift that beeped at 44.1 kHz within 30 s
 eventually surfaces at 48 kHz over a longer window (pure curiosity — ARX1 is

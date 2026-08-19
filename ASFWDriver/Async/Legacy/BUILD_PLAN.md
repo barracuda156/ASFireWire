@@ -1350,13 +1350,17 @@ Notes worth keeping:
   printing a warning: the milestone bar is gapless playback and an underrun
   frame is silence the device actually received.
 
-## M2.6-E interim (2026-08-14) — mini rung green, G5 owed
+## M2.6-E output — mini rung (2026-08-14, G5 owed)
 
 User-reported: WAV playback through `legacyaudio` works on the 10.15 mini, and
 the legacy build compiles on **both** machines (the G5 32-bit compile was
 unblocked by `1cbcd6d`, the `UInt32`-vs-`uint32_t` carve in `NuDclTxRing`).
-The G5 hardware rung and M2.6-F docs closure remain owed and are decoupled
-from M2.7 — they can land whenever the G5 is next warmed up.
+
+File mode was subsequently exercised well past this bar by the 2026-08-19
+M2.7-E runs: 96k and 192k files played to the end with `under=0`, and looped
+file mode carried both yank/replug rungs — see "M2.7-E output" below for the
+full trail; not restated here. The G5 hardware rung stays owed and decoupled
+from M2.7 — it can land whenever the G5 is next warmed up.
 
 ## M2.7 plan — stream resilience + full rate matrix (frozen 2026-08-14)
 
