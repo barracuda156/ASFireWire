@@ -1597,6 +1597,121 @@ sync-op timeout paths leave armed completions capturing dead frames
 (pre-existing legacydice idiom, safe while IOFireWireLib's own command
 timeout is shorter; heap-latch refactor deferred).
 
+## M2.6-F + M2.7-F docs tasks — Sonnet run (drafted 2026-08-19)
+
+One Sonnet run closes both outstanding docs debts. The M1/M2 two-tier split
+applies (Sonnet drafts, Fable reviews and commits — Ground Rules below stand;
+no commits, deliver diffs). **The E-rung logs live in `~/m27e/*.log` on the
+mini and are NOT in this repo: every runtime fact you may state is in the
+content outlines below, verbatim. Do not invent log excerpts, counter values,
+or durations beyond them.** Follow the M2.5-F discipline: cross-read every
+flag name, default, status-line field and commit hash against the actual
+sources (`main.cpp` `ParseArgs`/`PrintUsage`, `DICETypes.hpp`
+`FormatGlobalStatus`/`FormatExtStatus`, real `git log`) before writing it.
+
+- **M26F1 [SONNET] M2.6-E closure + README file-mode currency.**
+  (a) Extend the "M2.6-E interim (2026-08-14)" section above into the closure
+  record — retitle to "M2.6-E output — mini rung (2026-08-14, G5 owed)" and
+  add: file mode was subsequently exercised well past the original bar by the
+  M2.7-E runs (96k and 192k files played to the end with `under=0`, looped
+  file mode in both yank rungs) — cite the M2.7-E output section rather than
+  restating; the G5 runtime rung stays owed and decoupled.
+  (b) Bring `tools/legacyaudio/README.md`'s usage/flags coverage current with
+  `main.cpp` as of `7b15d76`: file mode (`--file` / bare paths, WAV+AIFF
+  formats, the no-resampling file-rate-must-equal-`--rate` rule), `--loop`,
+  `--fifo-ms`, the M2.6 `--seconds` semantics (default 30 tone / play-to-end
+  files / 0 unlimited), the pre-flight rule (playlist validated before the
+  bus is opened), and the file-mode heartbeat fields `fifo=` / `under=`.
+  Do NOT document recovery or rates here — that is M27F2.
+
+- **M27F1 [SONNET] M2.7-E output section.** Add
+  "## M2.7-E output — mini rungs (2026-08-19; 88.2k + G5 owed)" directly
+  after the "M2.7-B/C output" section. Content outline (all facts final,
+  from the 2026-08-19 mini session; tool at `77af3ee` + the `7b15d76`
+  buffering fix):
+  1. **Pass-bar amendment.** The rig's DAC (Esoteric D-30, ≈1996) locks
+     32/44.1/48k only (PLL mode; its DSRLL mode tops at 62 kHz), so every
+     rate >48k is inaudible on this rig by construction — "audibly clean" is
+     amended to the register bar for >48k: CLOCK_SELECT accepted, STATUS
+     LOCKED at the PCM rate, `lock[ARX1] slip[none]`, `under=0` (file mode),
+     `mismatches=0`. Record this loudly: the initial ">48k = silence"
+     symptom cost a diagnostic pass before the DAC ceiling was identified.
+  2. **Rate matrix.** 96k tone 15 s clean twice (`--source-arx1` and
+     `--keep-source` — identical runs, the select was already ARX1);
+     176.4k tone 30 s clean; 192k file (5.9 s mono `t192.wav`,
+     producer-upmixed) played to the end, `under=0`. All: select accepted
+     (`0x408`/`0x508`/`0x608`), LOCKED at the full PCM rate — at 192k the
+     STATUS nominal reads 192000 while the wire runs 96k, i.e. the firmware
+     is genuinely in 4x dual-wire mode — `lock[ARX1] slip[none]`
+     throughout, `mismatches=0`.
+  3. **Dual-wire first hardware contact — both families.** 176.4k =
+     640-slot ring / 88.2k wire; 192k = 64-slot ring / 96k wire; 264 B
+     slots; the larger IRM bandwidth claim allocated fine at S400. The RX
+     registers at 4x still report `2 audio + 0 MIDI` ⇒ the firmware does
+     NOT pre-double: the encoder's internal DBS-4 derivation (Linux
+     `keep_resources` semantics, dice-stream.c:163-195) is confirmed on
+     hardware. Caveat kept on record: dual-wire byte ORDER (channel-major
+     frame pairs) remains host-proven only — wrong pairing would still
+     lock, and nothing on this rig can hear or register it.
+  4. **Rung (ii) yank/replug.** 48k (SYT-8): survived, audible resume,
+     user-confirmed — the session record died in the stdout buffer (see 6),
+     the stderr trail (departure flood, same-GUID re-upsert gen 88→93,
+     recovery bring-up re-read) stands as evidence. 96k (SYT-16): full
+     logged pass (`r2b-96-yank.log`, live-interleaved): 16 s clean segment →
+     yank → force-stop edge fired first (`bus reset -- quiesced`) →
+     RECOVERY 1 → ~13 s unplugged with waiting heartbeats → replug,
+     same GUID re-upserted gen 95→100 → OWNER re-claim from NO_OWNER (the
+     device forgot its owner, the dice.c:239-244 behavior) → **the device
+     returned with FACTORY select 0x0000020c (48k + Internal): the yank
+     power-cycles the INT202 and wipes rate/source/owner, so this rung
+     proved the full-reboot recovery variant** → re-select `0x408` accepted
+     → re-armed in 12.9 s, attempt 1 → resumed segment LOCKED 96000Hz
+     `lock[ARX1] slip[none]` `under=0`. The final totals line
+     (`recoveries=1`) is owed from the mini's full log copy. Bonus fact:
+     INT202 factory select = 48k + Internal (0x0C), which also settles the
+     earlier "lost original source" question — any unplug restores it.
+  5. **Rung (iii) soft reset: DEFERRED** (the plan sanctions it). The LaCie
+     RAID power-on attempt was a no-op — the mini has two FireWire
+     controllers, the tool binds the INT202's, and the LaCie joined the
+     other bus; daisy-chaining is ruled out as a rig fact (the disk does not
+     come up through the INT202's second port) and no other FW devices are
+     at hand. Un-defer option, decision open: a `--reset-after N` debug flag
+     via IOFireWireLib `BusReset()` on the handle `LocalDeviceInterface()`
+     already returns. Note: rung (ii)'s full-reboot variant exceeds what
+     rung (iii) tests.
+  6. **Tooling fix from the rung evidence:** `7b15d76` line-buffers stdout —
+     two rung records died in unflushed stdio buffers (fully-buffered
+     stdout on a pipe + second-Ctrl-C SIG_DFL re-raise exits without
+     flushing, and the first press's feedback was itself buffered
+     invisible, inviting the second press).
+  7. **Open:** 88.2k (the only untested PCM rate; both of its mechanisms —
+     the 44.1-family ring and SYT-16 — are hardware-proven via 176.4k and
+     96k); optional stereo file at a 4x rate to witness true 2-channel
+     dual-wire payloads; the `recoveries=1` totals line; the G5 repeats
+     (expect the `1cbcd6d` 32-bit error family); rung (iii) decision.
+
+- **M27F2 [SONNET] README rate + recovery sections.** In
+  `tools/legacyaudio/README.md`:
+  (a) A "Rates" section: the six-rate table from the "M2.7 plan" section
+  above (PCM rate / wire SFC / SYT_INTERVAL / packet bytes / ring family),
+  one paragraph on dual-wire (>96k: AMDTP at half the PCM rate, two frames
+  per data block, channel-major pairs — the DICE quirk, dice-stream.c:
+  163-195), caps gating, and the file-rate-must-match rule.
+  (b) A "Recovery" section: the default self-recovery loop (quiesce →
+  rescan → re-route by GUID → re-claim → re-arm; unbounded attempts, each
+  phase time-bounded; 5 s waiting heartbeat; Ctrl-C aborts), `--no-recover`
+  fail-fast, the detection edges (force-stop, departure, generation poll),
+  what survives a segment (producer + FIFO position; up to one ring lap of
+  already-encoded audio is lost — a reset glitches audio anyway),
+  `recoveries=N` in the final totals, START-BEFORE-ENABLE preserved across
+  recovery.
+  (c) Extend the README's runtime-verified matrix with the 2026-08-19 mini
+  results condensed to rows, keeping the M2-F precedent: the authoritative
+  trail lives in this file's M2.7-E output section — point to it. Phrase
+  the D-30 note as a rig constraint (rates >48k verified at register
+  level; inaudible on the dev rig because the DAC tops at 48k), never as a
+  driver limitation.
+
 ## Ground Rules for Sonnet sessions
 
 1. Work only tasks tagged [SONNET]; read this whole file first.
