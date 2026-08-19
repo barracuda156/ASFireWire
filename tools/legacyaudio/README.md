@@ -164,6 +164,76 @@ left the way it was found; a second one takes the default action and kills the
 process. Killing an unbounded run any other way leaves `OWNER` claimed and the
 device enabled, which the next run then has to fight.
 
+## Rates (M2.7)
+
+`--rate` accepts all six INT202-capped PCM rates (32k stays out — the caps
+register has no bit 0); tone mode requests any of them, caps-gated at run
+time exactly as today (`device caps lack the requested rate` if not). File
+mode has no rate flag: the session rate is the file's rate, refused if the
+device doesn't cap it (see "File playback" above) — no resampling, no
+downmixing, ever.
+
+The six rates collapse onto two proven wire families — 44.1 and 48 — so the
+ring geometry, `SytSequence` cadence and NuDCL slot pattern only ever exist
+in two proven shapes, never six (`BUILD_PLAN.md`'s "M2.7 plan", "the
+rate-matrix gift"):
+
+| PCM rate | wire SFC | SYT_INTERVAL | q/block | packet (CIP+payload) | family / ring |
+|---|---|---|---|---|---|
+| 44.1 k | 1 | 8 | 2 | 72 B | 44.1 / 640 |
+| 48 k | 2 | 8 | 2 | 72 B | 48 / 64 |
+| 88.2 k | 3 | 16 | 2 | 136 B | 44.1 / 640 |
+| 96 k | 4 | 16 | 2 | 136 B | 48 / 64 |
+| 176.4 k | 3 (dual-wire) | 16 | 4 | 264 B | 44.1 / 640 |
+| 192 k | 4 (dual-wire) | 16 | 4 | 264 B | 48 / 64 |
+
+Above 96k the DICE firmware runs AMDTP **dual-wire**: the wire carries the
+stream at half the PCM rate, packed two frames per data block instead of
+one, in channel-major pairs (`[ch0_A, ch0_B, ch1_A, ch1_B, ...]`) — a DICE
+family quirk (Linux `dice-stream.c:163-195`; disabled only for M-Audio/Avid,
+which this device is not). The encoder derives wire rate, the dual-wire
+flag, FDF and `SYT_INTERVAL` from the PCM rate you pass — there's no
+separate dual-wire flag to set. `SYT_INTERVAL` 32 never appears on a DICE
+wire: the classic SFC table's "176.4/192k → interval 32" row is unreachable
+here by construction.
+
+## Recovery (M2.7)
+
+The default is self-recovery: a bus reset or a cable yank/replug mid-play is
+survived, not fatal. `--no-recover` restores the old fail-fast behavior for
+debugging.
+
+Detection is three edges, any of which triggers recovery: the ring's
+force-stop counter moving (a bus reset the OHCI hardware already reacted
+to), a stale-generation register-op failure, and a hot-plug observer on the
+bus's IOKit matching thunks (device departure/arrival, forwarded on the same
+run-loop thread the ring API requires — a false-positive departure, e.g. any
+other device on the bound bus leaving, just costs one harmless re-arm).
+
+On any of these the tool quiesces (stop the RT filler, stop and destroy the
+ring, swap the encoder back to silence — no writes land in the old bus
+generation) and then loops, unbounded, with each phase internally
+time-bounded: rescan → re-route the device by GUID → OWNER re-claim (accepts
+the prior claim, `NO_OWNER`, or refuses a genuinely foreign claim) →
+re-apply `CLOCK_SELECT` only if the readback differs → re-read the RX layout
+→ rebuild the ring → resume. A `waiting for the device (Ns) -- replug is
+fine, Ctrl-C aborts` line prints every 5 s while waiting for the device to
+come back; Ctrl-C aborts the wait, same two-stage semantics as everywhere
+else in the tool.
+
+What survives a segment: the file producer and its FIFO position are
+untouched by a segment teardown (the filler is stopped, so nothing pulls, so
+recovery cannot pollute the underrun counters) — playback resumes exactly
+where the wire stopped. Up to one ring lap of already-encoded audio (8 ms at
+48k / 80 ms at 44.1k) is lost with the old ring; accepted, because a reset
+glitches audio at the device regardless. START-BEFORE-ENABLE (see "What it
+is" above) is preserved verbatim across every recovery: a recovery ring is
+prefilled and observes real timestamps before `RX_ISOCHRONOUS` +
+`GLOBAL_ENABLE` are rewritten, exactly like session start.
+
+The closing totals line gains `recoveries=N` — zero on a clean run, nonzero
+whenever the stream survived a reset or replug.
+
 ## Clock source: ARX1 sync-to-stream is the default
 
 A cycle-timer-paced sender (this tool) has exactly one topology where its
@@ -271,3 +341,25 @@ exists) and an optional extended soak (`--keep-source`, 48 kHz, ~300 s) to
 see whether the internal-clock drift that beeped at 44.1 kHz within 30 s
 eventually surfaces at 48 kHz over a longer window (pure curiosity — ARX1 is
 already the shipped default regardless of the answer).
+
+### M2.7 — mini, 2026-08-19 (rates + recovery)
+
+The full trail (counters, log names, generation numbers) lives in
+`BUILD_PLAN.md`'s "M2.7-E output" section — summarized here as rows, not
+restated.
+
+| Rung | Result |
+|---|---|
+| 88.2 k | Open — the only capped PCM rate not yet run; both of its mechanisms (the 44.1-family ring, SYT-16) are hardware-proven via the 176.4k and 96k rungs below |
+| 96 k | PASS — tone, 15 s clean (run twice); `lock[ARX1] slip[none]`, `mismatches=0` |
+| 176.4 k | PASS — tone, 30 s clean, dual-wire; `lock[ARX1] slip[none]`, `mismatches=0` |
+| 192 k | PASS — file to EOF, `under=0`, dual-wire; `lock[ARX1] slip[none]`, `mismatches=0` |
+| yank/replug, 48 k (SYT-8) | PASS — audible resume, user-confirmed |
+| yank/replug, 96 k (SYT-16) | PASS — full-reboot recovery variant (the INT202 power-cycles on unplug and forgets rate/source/owner); resumed segment LOCKED 96000 Hz `under=0` |
+| soft bus reset | DEFERRED — no second FireWire device available on the INT202's own bus at this rig |
+
+**Rig constraint, not a driver limitation:** rates above 48k are verified at
+the register level only — `CLOCK_SELECT` accepted, `STATUS` LOCKED at the
+full PCM rate, `lock[ARX1] slip[none]`, `under=0`. The mini's DAC (Esoteric
+D-30) locks 32/44.1/48k only, so nothing above 48k is audible on this rig
+regardless of what the wire is doing.

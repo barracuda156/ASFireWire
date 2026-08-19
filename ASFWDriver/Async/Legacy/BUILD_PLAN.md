@@ -1597,6 +1597,84 @@ sync-op timeout paths leave armed completions capturing dead frames
 (pre-existing legacydice idiom, safe while IOFireWireLib's own command
 timeout is shorter; heap-latch refactor deferred).
 
+## M2.7-E output — mini rungs (2026-08-19; 88.2k + G5 owed)
+
+10.15 x86_64 mini, Weiss INT202, tool at `77af3ee` plus the `7b15d76`
+stdout-buffering fix. The full session logs live in `~/m27e/*.log` on the
+mini, not in this repo — every runtime fact below is what actually ran.
+
+**Pass-bar amendment.** The rig's DAC (Esoteric D-30, ≈1996) locks
+32/44.1/48k only (PLL mode; its DSRLL mode tops out at 62 kHz), so every rate
+above 48k is inaudible on this rig by construction — "audibly clean" is
+amended to the register bar for >48k: `CLOCK_SELECT` accepted, `STATUS`
+LOCKED at the PCM rate, `lock[ARX1] slip[none]`, `under=0` (file mode),
+`mismatches=0`. Worth recording loudly: the initial ">48k = silence"
+symptom cost a diagnostic pass before the DAC's rate ceiling was identified
+as the cause.
+
+**Rate matrix.** 96k tone, 15 s, clean twice (`--source-arx1` and
+`--keep-source` — identical runs, since the clock select was already ARX1);
+176.4k tone, 30 s, clean; 192k file (`t192.wav`, 5.9 s mono, producer-
+upmixed) played to the end with `under=0`. All three: clock select accepted
+(`0x408`/`0x508`/`0x608`), `STATUS` LOCKED at the full PCM rate — at 192k
+the `STATUS` nominal-rate field reads 192000 while the wire itself runs at
+96k, i.e. the firmware is genuinely running 4x dual-wire mode, not just
+reporting the PCM rate. `lock[ARX1] slip[none]` throughout all three,
+`mismatches=0`.
+
+**Dual-wire — first hardware contact, both families.** 176.4k uses the
+640-slot ring / 88.2k wire family; 192k uses the 64-slot ring / 96k wire
+family; both carry 264 B packets, and the larger IRM bandwidth claim
+allocated fine at S400. The RX registers at 4x still report `2 audio + 0
+MIDI` ⇒ the firmware does **not** pre-double the channel count: the
+encoder's internal DBS-4 derivation (Linux `keep_resources` semantics,
+`dice-stream.c:163-195`) is now confirmed on real hardware, not just by host
+checks. Caveat kept on record: dual-wire byte **order** (channel-major frame
+pairs) remains host-proven only — a wrong pairing would still lock, and
+nothing on this rig can hear or register the difference.
+
+**Rung (ii) — yank/replug.** 48k (SYT-8): survived, audible resume,
+user-confirmed — the session's own stdout record died in the unflushed
+buffer (see the tooling fix below), so the stderr trail (departure flood,
+same-GUID re-upsert generation 88→93, recovery bring-up re-read) stands as
+the evidence for this rung. 96k (SYT-16): a full logged pass
+(`r2b-96-yank.log`, live-interleaved): 16 s clean segment → yank → the
+force-stop edge fired first (`bus reset -- quiesced`) → RECOVERY 1 → ~13 s
+unplugged with waiting heartbeats → replug, same GUID re-upserted generation
+95→100 → OWNER re-claim from `NO_OWNER` (the device forgot its owner, the
+`dice.c:239-244` behavior) → the device came back with FACTORY select
+`0x0000020c` (48k + Internal): the yank power-cycles the INT202 and wipes
+rate/source/owner, so this rung actually proved the full-reboot recovery
+variant, not just a soft departure/arrival → re-select `0x408` accepted →
+re-armed in 12.9 s on attempt 1 → resumed segment LOCKED 96000 Hz
+`lock[ARX1] slip[none]` `under=0`. The final totals line (`recoveries=1`) is
+owed from the mini's full log copy. Bonus fact: the INT202's factory select
+is 48k + Internal (`0x0C`), which also settles the earlier "lost original
+source" question from M2.5 — any unplug restores it.
+
+**Rung (iii) — soft bus reset: DEFERRED** (the M2.7 plan sanctions this).
+The LaCie RAID power-on attempt was a no-op — the mini has two FireWire
+controllers, the tool binds the INT202's controller, and the LaCie joined
+the *other* bus; daisy-chaining is ruled out as a rig fact (the disk does
+not come up through the INT202's second port), and no other FireWire
+devices are at hand. Un-defer option, decision left open: a `--reset-after
+N` debug flag driving `BusReset()` on the `IOFireWireLib` handle
+`LocalDeviceInterface()` already returns. Note that rung (ii)'s full-reboot
+variant exceeds what rung (iii) would have tested.
+
+**Tooling fix from the rung evidence.** `7b15d76` line-buffers stdout — two
+rung records died in unflushed stdio buffers (fully-buffered stdout on a
+pipe, plus the second-Ctrl-C `SIG_DFL` re-raise exiting without flushing,
+and the first press's own feedback being itself buffered invisible, which is
+what invited the second press).
+
+**Open.** 88.2k (the only PCM rate left untested — both of its mechanisms,
+the 44.1-family ring and SYT-16, are already hardware-proven via 176.4k and
+96k respectively); an optional stereo file at a 4x rate to witness a true
+2-channel dual-wire payload; the `recoveries=1` totals line; the G5 repeats
+(expect the `1cbcd6d` 32-bit error family); the rung (iii) un-defer
+decision.
+
 ## M2.6-F + M2.7-F docs tasks — Sonnet run (drafted 2026-08-19)
 
 One Sonnet run closes both outstanding docs debts. The M1/M2 two-tier split
