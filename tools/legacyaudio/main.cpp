@@ -1291,6 +1291,12 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
 } // namespace
 
 int main(int argc, char** argv) {
+    // Line-buffer stdout even into a pipe (`| tee`): the session record must
+    // reach the log as it happens. Fully-buffered stdout lost two M2.7-E rung
+    // records -- a Ctrl-C'd run dies via SIG_DFL re-raise (OnInterrupt), which
+    // never flushes stdio, and the first press's feedback was itself sitting
+    // invisible in the buffer, inviting the fatal second press.
+    (void)std::setvbuf(stdout, nullptr, _IOLBF, 0);
     Options opts;
     bool wantHelp = false;
     if (!ParseArgs(argc, argv, opts, wantHelp)) {
