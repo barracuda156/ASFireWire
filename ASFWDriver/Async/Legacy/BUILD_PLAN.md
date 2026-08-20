@@ -1794,6 +1794,367 @@ sources (`main.cpp` `ParseArgs`/`PrintUsage`, `DICETypes.hpp`
   level; inaudible on the dev rig because the DAC tops at 48k), never as a
   driver limitation.
 
+## M2.8 plan — CoreAudio HAL integration (frozen 2026-08-20)
+
+**Milestone (roadmap bar):** Music/iTunes on both targets plays to the
+INT202, rate follows the source material, the conversion clock chain traces
+to the Weiss crystal (not the Mac's), survives replug, clean over an
+hours-long soak. Architecture per the roadmap: one persistent streaming
+daemon (launchd) owning the FireWire session, DICE session, rings and clock
+discipline, plus thin per-OS HAL shims over shared memory + IPC.
+
+### Reference checks (roadmap-mandated set + the wire-observable extras, read 2026-08-19/20)
+
+1. **Apple sample HAL plugins, BOTH generations** — fetched into
+   `references/CoreAudio-HAL-samples/` (see its `PROVENANCE.md`; licenses
+   verified: NullAudio = MIT © 2024, SampleHardwarePlugIn + CoreAudioSDK =
+   Apple Sample Code License © 2007). Apple retired the AudioDriverExamples
+   (SimpleAudio) archive sample — its URL 301-redirects to the NullAudio
+   sample, so NullAudio is the official AudioServerPlugIn reference. The
+   user supplied the Xcode-3.x-era CoreAudio SDK tree (`CoreAudioSDK/`:
+   `HAL/HPBase` + `PublicUtility`) 2026-08-20, closing the gap that
+   SampleHardwarePlugIn references SDK classes the sample zip lacks
+   (`HP_HardwarePlugInInterface.cpp` = the COM-table mapping,
+   `HP_IOThread.cpp` = the plugin-owned IO thread).
+   Contract facts that shape this plan (all header/sample-verbatim):
+   - **ASP (10.15):** the host drives IO purely from the plugin's
+     `GetZeroTimeStamp()` — "The series of timestamps provides a mapping
+     between the device's sample time and mach_absolute_time()"
+     (`AudioServerPlugIn.h:79-82`); anchors are (sampleTime, hostTime,
+     seed), a *seed change* tells the host "the device's clock has
+     established a new time line … resynchronize" (`:983-991`); successive
+     sample times advance by `kAudioDevicePropertyZeroTimeStampPeriod`
+     (`:414-419`). IO operations run on a real-time deadline thread
+     (`:84-89`); with input+output streams the required ops are exactly
+     `ReadInput` and `WriteMix`, both in-place (`:293-325`; NullAudio opts
+     into precisely these two, `NullAudio.c:4132-4144`). Anything touching
+     IO or structure (rate, formats, ring size, latency, safety offset)
+     must go through `RequestDeviceConfigurationChange()` → HAL stops IO →
+     `PerformDeviceConfigurationChange()` (`:534-546`; NullAudio's rate
+     change: `NullAudio.c:2551-2574`, `:521-565`). Host-side clock
+     filtering is selectable via `kAudioDevicePropertyClockAlgorithm`
+     (Raw / SimpleIIR default / 12-pt moving average, `:381-401`); drift
+     compensation is the host's job and appears to the plugin only as
+     variable per-cycle `inIOBufferFrameSize` (`:202-203`).
+   - **ASP sandbox (the IPC question the roadmap flagged as unproven —
+     answered by the header):** coreaudiod is sandboxed; the plugin may
+     only read its own bundle + system frameworks and write nothing but
+     cache/temp (`AudioServerPlugIn.h:38-42`). Three documented escape
+     hatches, all Info.plist keys: **`AudioServerPlugIn_MachServices`**
+     ("the plug-in must list the name of the mach services to be accessed",
+     `:44-47`), `AudioServerPlugIn_IOKitUserClients` (`:49-53`),
+     `AudioServerPlugIn_Network` (`:55-57`). So a daemon reachable via a
+     declared mach service is the *sanctioned* pattern — no XPC needed
+     (and XPC does not exist on 10.6 anyway).
+   - **AHP (10.6/10.5):** the plugin owns the clock *and* the IO thread —
+     it starts `HP_IOThread` and calls every client IOProc itself
+     (`SHP_Device.cpp:510-574` CallIOProcs, `:576-632` engine start/stop);
+     it implements `GetCurrentTime`/`TranslateTime` from a single anchor
+     host time + nominal rate (`:705-745`, `:761-841`, `:949-971`).
+     Devices/streams are published via `AudioObjectCreate` +
+     `AudioObjectsPublishedAndDied` (`SHP_PlugIn.cpp:80-110`). The plugin
+     instantiates in **every audio client process** (master-process
+     branching for settings/controls, `SHP_PlugIn.cpp:92-99`,
+     `SHP_Device.cpp:124-131`; lazy per-process teardown `Finalize()`
+     paths); cross-process exclusion is hog mode. Only interface v4+
+     loads into 64-bit processes (ReadMe.txt:16).
+2. **FFADO streaming engine — the slave-to-device clock math** (the
+   roadmap's second mandated check; `references/libffado-2.5.0/`):
+   - Two independent 2nd-order DLLs, both with coefficients `b = √2·ω`,
+     `c = ω²`, `ω = 2π·bw_rel`, update `t₁ += b·err + e₂; e₂ += c·err`:
+     the **CTR DLL** mapping host time ↔ 1394 ticks (200 ms updates,
+     0.5 Hz bandwidth; `CycleTimerHelper.cpp:63-65`, `:493-538`,
+     `config.h.in:43-50`) and the **per-stream frame DLL** mapping frame
+     index ↔ ticks, updated once per received packet from SYT
+     (`TimestampedBuffer.cpp:100-115` coefficients, `:1025-1102` update;
+     5 Hz while converging → 0.1 Hz running, `config.h.in:148-151`,
+     `StreamProcessor.cpp:1644-1645`).
+   - SYT (16-bit) → full tick timestamp reconstruction:
+     `sytRecvToFullTicks2` (`cycletimer.h:390-441`).
+   - **The period wakeup is a computed absolute sleep, not an IPC signal**:
+     extrapolate the RX DLL to the next period boundary
+     (`StreamProcessor.cpp:295-325`), convert ticks → host time through
+     the CTR DLL, `clock_nanosleep(TIMER_ABSTIME)`
+     (`StreamProcessorManager.cpp:1214-1237`). This is the direct
+     precedent for HAL shims that self-pace from a shared anchor with no
+     per-period IPC.
+   - TX slaved to RX: the TX buffer's own DLL is fed
+     `RX_period_time + ring_depth × RX_rate` per period
+     (`StreamProcessorManager.cpp:1488-1509`), preset from the measured
+     RX rate at start (`:830-873`); per-cycle send/empty decision against
+     `presentation_time − transfer_delay` with
+     `AMDTP_TRANSMIT_TRANSFER_DELAY = 8704` ticks (354 µs, AMDTP 2.1;
+     `config.h.in:155-158`, `AmdtpTransmitStreamProcessor.cpp:100-262`).
+   - Discontinuities re-anchor the DLL (tail re-set reloads the
+     integrator, `TimestampedBuffer.cpp:854-859`,
+     `StreamProcessor.cpp:531-539`) instead of slamming it; bus reset
+     re-inits the CTR DLL and shuts streaming down to a full re-sync
+     (`CycleTimerHelper.cpp:215-227`, `StreamProcessor.cpp:141-150`).
+3. **Linux DICE duplex + media-clock recovery** (wire-observable, so
+   checked although the roadmap didn't list it):
+   - Duplex bring-up order (`dice-stream.c:382-468`): arm the device's TX
+     (write `TX_ISOCHRONOUS` = channel, `TX_SPEED`, `:326-375`), arm RX
+     (`RX_ISOCHRONOUS`), then **one** `GLOBAL_ENABLE` covers both
+     directions (`:442`) — and "The device immediately starts packet
+     transmission when enabled" (`:449-450`). Reserve order
+     (`:265-324`): stop both + clear enable → release both channels →
+     select clock ("the unit can return invalid stream formats" until
+     then, `:291-294`) → **re-read BOTH TX and RX layout registers** →
+     claim both channels/bandwidth. Dual-wire applies to the device's TX
+     stream too (`keep_resources` `:155-195` shared by both directions,
+     TX layout regs read at `:222-224`).
+   - **Sequence replay ("media clock recovery") — the Strategy B
+     mechanism, reference-proven on DICE:** the driver caches the device
+     TX stream's per-packet (syt_offset, data_blocks) — SYT normalized
+     via `compute_syt_offset(syt, cycle, transfer_delay)`, `SYT_NO_INFO`
+     cached as-is (`amdtp-stream.c:506-529`) — and **replays that cadence
+     verbatim as the host's transmit sequence**
+     (`pool_replayed_seq`, `:542-558`), so the host paces at the device's
+     clock with no control loop. Priming: the host sends skip/empty
+     packets until every replay cache is more than half full, then
+     content starts (`:1588-1630`). dice passes replay=true,
+     on_the_fly=false (`dice-stream.c:453`); rx→tx cache association at
+     `amdtp-stream.c:2007-2044`. Linux's comment on *why*: devices are
+     strict about "invalid sequence of presentation time in CIP header"
+     glitching their own TX (`dice-stream.c:449-452`).
+4. **NuDCL receive mechanics** (AVS-42 `UniversalReceiver.{h,cpp}`, the
+   receive twin of the UniversalTransmitter our TX ring was modeled on):
+   per-packet isoch-header capture via
+   `AllocateReceivePacket(pool, bag, /*headerBytes*/4, 1, &range)` — one
+   header quadlet lands at the head of each cycle buffer, its top 16 bits
+   are the packet's data_length (`UniversalReceiver.cpp:389-397`,
+   `:1005-1011`; header validity requires an update first,
+   `IOFireWireLibIsoch.h:683-698`); every DCL carries
+   `kNuDCLDynamic | kNuDCLUpdateBeforeCallback` (`:405`) — the same flag
+   pair our TX ring pins; timestamps only on segment-start DCLs
+   (`:411-417`), per-cycle time synthesized +1 cycle each (`:1045`);
+   segmented chain dead-ending in an overrun DCL, re-linked one segment
+   behind the DMA with two `Notify(kFWNuDCLModifyJumpNotification)` per
+   segment callback (`:1082-1096`); overrun/force-stop recovery =
+   stop/release/re-fixup/re-allocate/restart in-callback (`:1123-1177`,
+   `:1191-1194`). Host-clock correlation precedent:
+   `GetBusCycleTime` + `UpTime()` read back-to-back, DCL stamp mapped to
+   absolute nanoseconds at 125 000 ns/cycle (`:936-1003`). **Caveat, same
+   as the TX story:** the NuDCL receive path is compiled out in shipped
+   AVS (`AVCVideoServices.h:118`), so our closed-ring deviation below
+   needs its own hardware burn-down, exactly like dclprobe did for TX.
+
+### Frozen decisions
+
+1. **Component layout.** New `tools/legacyhal/` with `daemon/`
+   (`asfwaudiod`), `shim-asp/` (10.15 AudioServerPlugIn `.driver`),
+   `shim-ahp/` (10.6/10.5 AudioHardwarePlugIn `.plugin`), `shared/`
+   (C99 header-only shm layout + control protocol, usable by C++23 daemon
+   and C++98 shim alike). The session machinery moves out of
+   `tools/legacyaudio/main.cpp` into `tools/legacyaudio/audio_session.{cpp,hpp}`
+   (BringUpDevice / RunStreamSegment / RunAudioSession and their state
+   structs, byte-compatible behavior); `main.cpp` stays as the thin CLI
+   over it and the daemon compiles those sources by reference — the
+   established cross-tool pattern (legacyaudio already compiles dclprobe's
+   `rt_thread.cpp`/`wire_math.cpp` by reference, `Makefile:47,94-98`).
+   No forked copies, no double paths.
+2. **Clocking = Strategy B, device master (the decision-6 amendment's end
+   state).** The daemon leaves CLOCK_SELECT's *source* alone by default
+   (INT202 factory default is Internal 0x0C — proven by the M2.7-E yank
+   rung) and writes only the rate bits; an explicit config can select
+   another device source. The tool-tier ARX1 sync-to-stream default
+   **dies at the HAL tier** — the daemon must never put the device on
+   ARX1 (user requirement: never propagate the host clock once HAL
+   lands). The host slaves: TX pacing via decision 3, the published HAL
+   clock via decision 6.
+3. **TX cadence slaved by sequence replay (Linux mechanism).** The IR
+   ring feeds a replay cache of (syt_offset, data_blocks) per device-TX
+   packet; the TX filler consumes the replayed cadence instead of the
+   ideal SytSequence once the cache is half-full (prime with the proven
+   ideal cadence + silence until then; Linux `amdtp-stream.c:1588-1630`).
+   SYT values are rebased with our transfer delay like Linux's
+   `compute_syt_offset`. If B-rung observation shows the INT202 TX
+   carries `SYT_NO_INFO`, the fallback is FFADO's DLL-slaved SYT
+   (frame-DLL output → `TICKS_TO_SYT`); one path gets chosen at B2, the
+   other is not built. Cadence flips vs the Build-time slot pattern
+   (a data-slot where the pattern has empty or vice versa — the "slew"
+   the roadmap sketched) are applied via `SetDCLRanges` +
+   `Notify(kFWNuDCLModifyNotification)` from the run-loop thread at
+   least half a ring ahead of the DMA head; expected rate ~1 flip pair
+   per second at 100 ppm clock offset, less on real crystals — off the
+   steady-state hot path, and the ModifyJump engine is runtime-proven at
+   S400 (dclprobe S8). Unchanged slots keep the zero-Notify steady state.
+4. **IR ring = `NuDclRxRing`, the closed-ring twin of `NuDclTxRing`**
+   (new file `ASFWDriver/Isoch/Legacy/NuDclRxRing.cpp` + hpp, added to
+   `legacy/sources.mk`). Same discipline as the proven TX ring, deviating
+   from AVS's segment-relink design exactly the way TX did (document in
+   `tools/dclprobe/AVS_DIFF.md`): exact-capacity pool, per-slot
+   `AllocateReceivePacket(headerBytes=4)` into one contiguous allocation,
+   `kNuDCLDynamic | kNuDCLUpdateBeforeCallback` on every DCL, **per-slot
+   timestamps** (AVS stamps only segment heads; the API allows per-DCL),
+   group liveness callbacks only, single explicit branch last→first,
+   zero steady-state `Notify`, force-stop handler, one-shot Build/Start/
+   Stop lifecycle, S400. Uniform slot capacity = max device-TX packet
+   (+4 header bytes, 16-byte stride); actual packet length parsed from
+   the captured header quadlet. Consumption = stamp-change polling from
+   the RT thread (the TX filler's proven "track progress by change"
+   idiom). No overrun DCL: the ring never dead-ends; consumer lag is a
+   counted anomaly (clock observation tolerates gaps; the DLL re-anchors
+   like FFADO on discontinuity), never a stop. The closed *receive* ring
+   is wire-unproven — B1 burns it down before anything depends on it.
+5. **Duplex session ordering (wire-observable, Linux-mirrored).**
+   Reserve: stop both directions + clear enable → release both channels →
+   select clock → re-read BOTH TX and RX layout registers → claim both
+   channels + bandwidth. Start: build+start the IR ring and TX ring
+   (START-BEFORE-ENABLE now covers *both* rings — the device transmits
+   immediately on enable, so the listener must already be running) →
+   write `TX_ISOCHRONOUS` + `TX_SPEED` → write `RX_ISOCHRONOUS` → single
+   `GLOBAL_ENABLE = 1`. The M2.7 recovery loop (rescan → re-route by GUID
+   → re-claim → re-arm) extends to both rings — one recovery path, as
+   before. TX-side registers: `TxOffset` mirror of `RxOffset`
+   (`dice-interface.h:231-283`: NUMBER/SIZE/ISOCHRONOUS/NUMBER_AUDIO/
+   NUMBER_MIDI/SPEED) added to `DICETypes.hpp`.
+6. **Zero-timestamp discipline (the HAL clock).** The daemon publishes
+   (sampleTime, hostTime, seed) anchors advanced by exactly the published
+   `ZeroTimeStampPeriod`, computed by two FFADO-form DLLs: (a) CTR↔host
+   from periodic `GetBusCycleTime` + `mach_absolute_time` pairs (the AVS
+   correlation precedent; FFADO CycleTimerHelper equations, 200 ms/
+   0.5 Hz), (b) device-frames↔CTR fed per IR observation (accumulated
+   data_blocks × (dualWire?2:1) frames against packet SYT/arrival
+   cycle; FFADO TimestampedBuffer equations, wide→narrow bandwidth
+   switch after convergence). Seed increments on every recovery,
+   reconfigure, or daemon restart — the header's "new time line" signal.
+   Discontinuity policy = FFADO's: re-anchor, reload integrator, never
+   slam. The DLLs + anchor math are host-checkable: `make check` vectors
+   with synthetic ppm offsets, jitter, and dropouts.
+7. **Data plane = one shm segment, mach-transferred.** The daemon owns
+   one shared-memory segment handed to shims as a mach memory-entry send
+   right (works on 10.6 PPC and 10.15; no filesystem involvement, which
+   the ASP sandbox would block). Layout in `shared/asfw_hal_shm.h`:
+   C99, fixed-width types, explicit padding, arch-invariant within a
+   machine (ppc/ppc64 clients of one daemon see the same layout);
+   regions: control/status page (magic, version, epoch, formats, rates,
+   counters), anchor seqlock (PPC needs real barriers — `__sync` /
+   lwsync), output ring (shim writes, daemon's RT filler reads via the
+   `ISampleSource` seam — the daemon-side FIFO source is the third
+   `ISampleSource` implementation the seam was designed for,
+   `sample_source.hpp:9-10`), input ring (daemon writes from IR decode,
+   shim reads; capture stretch). Ring sizes are power-of-two frames,
+   decoupled from wire-ring geometry; `ZeroTimeStampPeriod` = shm ring
+   size. An epoch field invalidates everything across daemon restarts —
+   FW-60's lesson at process scope: no view outlives its epoch.
+8. **Control plane = raw Mach IPC, no steady-state traffic.** The daemon
+   publishes a bootstrap service via its launchd plist `MachServices`
+   key (exists on 10.6 and 10.15); the ASP shim declares the same name
+   under `AudioServerPlugIn_MachServices` (the sanctioned sandbox hatch,
+   `AudioServerPlugIn.h:44-47`); the AHP shim just does
+   `bootstrap_look_up` (no sandbox on 10.6). Message set v1: Attach
+   (→ shm memory entry + device caps + current format), StartIO / StopIO
+   (refcounted), SetNominalRate (synchronous: returns after the
+   reconfigure), Detach; client death via mach port death notifications.
+   **No per-period IPC in either direction**: shims self-pace from the
+   shm anchors (FFADO's computed-absolute-sleep precedent) — on 10.15
+   coreaudiod itself paces from `GetZeroTimeStamp`, on 10.6 the shim's
+   IO thread sleeps on `mach_wait_until` computed from the anchor.
+9. **10.15 shim (`shim-asp`).** NullAudio-shaped `.driver` (structure may
+   be adapted — MIT — with attribution; still written fresh per the
+   references rule): fixed object tree (plugin/device/streams), the two
+   required in-place ops (`ReadInput` reads the shm input ring at
+   `mInputTime`, `WriteMix` writes the shm output ring at `mOutputTime`),
+   `GetZeroTimeStamp` returns the seqlock'd anchor, formats = the six
+   INT202 rates as `AudioStreamRangedDescription`s, rate change via the
+   config-change dance (decision 12). Latency/safety-offset published
+   from daemon-measured values (E-rung, not guessed).
+10. **10.6 shim (`shim-ahp`).** AudioHardwarePlugIn interface v4 COM
+    table implemented directly and fresh (reference:
+    `CoreAudioSDK/HAL/HPBase`, esp. `HP_HardwarePlugInInterface.cpp` and
+    `HP_IOThread.cpp` — behavioral source only); **system-toolchain-only
+    (gcc 4.2 era C++98 or plain C) with zero MacPorts runtime
+    dependencies**, because it loads into every audio client process on
+    the machine — our C++23 code must not leak into it; `shared/` stays
+    C99 for exactly this consumer. Fat ppc/ppc64 if the toolchain
+    cooperates (v4 is what 64-bit clients require); ppc-only is an
+    acceptable first rung. Plugin-owned IO thread paced by the shm
+    anchor calls client IOProcs; `GetCurrentTime`/`TranslateTime`
+    interpolate from the anchor pair (rate scalar = measured, not 1.0).
+11. **10.6 multi-client policy, v1.** One IO client at a time: AHP has no
+    system mixer (every process drives IO itself — the reason hog mode
+    exists), so the daemon accepts one StartIO stream-writer and refuses
+    the second with a clean hog-style error. Daemon-side N-client mixing
+    is recorded as correct post-milestone work, not attempted now. The
+    milestone bar (iTunes plays) needs one client. 10.15 is unaffected
+    (coreaudiod mixes system-wide above the plugin).
+12. **Rate-follows-source.** HAL nominal-rate change → shim →
+    `RequestDeviceConfigurationChange` → HAL stops IO →
+    `PerformDeviceConfigurationChange` sends SetNominalRate to the
+    daemon, which runs the proven M2.7 restart path in Linux's reserve
+    order (stop both, clear enable, release, `CLOCK_SELECT` rate write +
+    notify-wait — the proven `--toggle-rate` write — re-read both
+    layouts, re-claim, re-arm both rings, enable) and returns; the shim
+    updates formats and bumps the seed. On 10.6 the same daemon call
+    backs `TellHardwareToSetPhysicalFormat`.
+13. **Capture (in-milestone stretch, per the roadmap).** The IR ring's
+    payloads are AM824-decoded (dual-wire un-pairing above 96k — the
+    device TX dual-wires too, decision-5 reference) into the shm input
+    ring; the shims publish an input stream (INT202 TX = its S/PDIF
+    input, 2 ch). Droppable without failing the milestone if TX-format
+    quirks surface — the bar is playback.
+14. **Daemon lifecycle.** launchd daemon on both OSes, plist restricted
+    to 10.6-era keys (Label / Program(Arguments) / MachServices /
+    RunAtLoad / KeepAlive). It owns the DICE OWNER for its GUID for its
+    whole life; `legacyaudio`/`legacydice` runs against the same device
+    are refused naturally by the OWNER CAS (clean error, no protocol
+    needed). M2.9's TUI talks to the same control service — no new
+    device-facing surface later.
+15. **Out of scope.** MIDI; multiple devices (single-GUID binding as
+    today); HAL volume/mute controls (the INT202 exposes none via
+    standard DICE global registers); raising the dext-side
+    `kDiceMaxSupportedRateHz` ceiling (separate dext decision); 10.5.8
+    rungs (the AHP API is 10.5-compatible by construction; no rig time
+    in M2.8).
+
+### Phases
+
+**M2.8-A** = this freeze + the reference fetches (done). Then:
+
+- **M2.8-B — wire tier, no HAL code (the physics proof).**
+  B1: `NuDclRxRing` + a dclprobe-style IR probe rung — closed receive
+  ring mechanics, header capture, per-slot stamps, against the INT202's
+  real TX stream (needs the duplex arming from decision 5 to make the
+  device transmit at all). First hardware contact for: closed receive
+  ring viability, TX SYT validity (real vs NO_INFO), TX layout registers
+  at each rate, TX dual-wire at 4x.
+  B2: duplex session + replay slaving inside `legacyaudio` (new mode).
+  **Bar — the Strategy B proof:** device on its Internal clock (factory
+  default), replay-slaved TX, file playback ≥300 s at 44.1k AND 48k,
+  audibly clean, zero beeps — the exact configuration that beeped within
+  30 s in M2.5 Experiment A's control run — plus the register-bar matrix
+  at the four >48k rates (D-30 rig constraint applies as amended in
+  M2.7-E). This closes the milestone's core risk before any HAL code
+  exists.
+- **M2.8-C — daemon extraction + shared plane (mostly host-checkable).**
+  `audio_session.{cpp,hpp}` split (tool behavior byte-compatible);
+  `asfwaudiod` skeleton (launchd both OSes); `shared/asfw_hal_shm.h` +
+  seqlock + control protocol; the two DLLs + anchor publisher with
+  `make check` vectors (ppm offsets, jitter, dropouts, discontinuity
+  re-anchor).
+- **M2.8-V — coreaudiod sandbox probe (any time after A; gates D1).**
+  A NullAudio-derived logger `.driver` on the mini answering empirically:
+  ad-hoc-signed plugin loads at all; `bootstrap_look_up` of the declared
+  MachService from inside the sandbox; memory-entry mapping;
+  `GetZeroTimeStamp` call cadence. Logs via unified log (the agent
+  sandbox can't read it — hand the user the `log stream` command per the
+  standing instrumentation rule).
+- **M2.8-D — the shims.** D1: `shim-asp` on the mini → Music plays
+  through the daemon. D2: `shim-ahp` on the G5 (reference =
+  `CoreAudioSDK/HPBase`, already fetched) → iTunes plays. Mini first,
+  G5 second — the M2.7-E precedent.
+- **M2.8-E — hardware rungs.** Rate-follows-source from a real app's
+  material; mid-play yank/replug under the daemon (recovery + seed bump +
+  HAL resync); capture stretch (record the S/PDIF input on the mini);
+  hours-long soak on both targets (the anchor DLL's long-horizon drift is
+  the thing only a soak can test).
+- **M2.8-F — docs closure.**
+
+B/C/D compose directly (the M2.7 precedent); E is user-driven runtime;
+F closes the trail. No [SONNET] tags exist for M2.8 yet — they get drafted
+per-phase once B lands.
+
 ## Ground Rules for Sonnet sessions
 
 1. Work only tasks tagged [SONNET]; read this whole file first.

@@ -213,6 +213,7 @@ the user, name the upstream, and offer to fetch it (see the *References are read
 | `IOFireWireFamily.kmodproj/` | Apple's original FireWire kext (authoritative for policy/ordering) | apple-oss-distributions/IOFireWireFamily |
 | `IOFireWireAVC/` | Apple's AV/C protocol kext | apple-oss-distributions/IOFireWireAVC (AVC-434) |
 | `IOFireWireSBP2/` | Apple's SBP-2 kext | apple-oss-distributions/IOFireWireSBP2 (SBP2-452) |
+| `CoreAudio-HAL-samples/` | Apple HAL plugin samples, both API generations: `NullAudio` (AudioServerPlugIn, MIT), `SampleHardwarePlugIn` (AudioHardwarePlugIn, ASCL) + the Xcode-3.x `CoreAudioSDK` tree (`HPBase`, `PublicUtility`) — see its `PROVENANCE.md` | developer.apple.com (archive + docs-assets); SDK tree user-provided |
 | (fetch if needed) | Apple SBP transport | apple-oss-distributions/IOFireWireSerialBusProtocolTransport (261) |
 
 The `ADKVirtualAudioLab/` (committed) is a closed, hardware-free AudioDriverKit lab — the
