@@ -37,6 +37,7 @@ LEGACY_SOURCES := \
   ASFWDriver/Audio/Wire/IEC61883/DbcCounter.cpp \
   ASFWDriver/Audio/Wire/IEC61883/Syt.cpp \
   ASFWDriver/Bus/Role/RolePolicy.cpp \
+  ASFWDriver/Isoch/Legacy/NuDclRxRing.cpp \
   ASFWDriver/Isoch/Legacy/NuDclTxRing.cpp \
   ASFWDriver/ConfigROM/Parse/ConfigROMParser.cpp \
   ASFWDriver/ConfigROM/Remote/ROMReader.cpp \

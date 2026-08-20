@@ -36,6 +36,7 @@
 
 #include "amdtp_tx_encoder.hpp"
 #include "file_producer.hpp"
+#include "ir_observer.hpp"
 #include "sample_fifo.hpp"
 #include "sample_source.hpp"
 
@@ -48,6 +49,7 @@
 #include "../../ASFWDriver/Discovery/DeviceManager.hpp"
 #include "../../ASFWDriver/Discovery/DeviceRegistry.hpp"
 #include "../../ASFWDriver/Discovery/SpeedPolicy.hpp"
+#include "../../ASFWDriver/Isoch/Legacy/NuDclRxRing.hpp"
 #include "../../ASFWDriver/Isoch/Legacy/NuDclTxRing.hpp"
 #include "../../ASFWDriver/Protocols/Ports/ProtocolRegisterIO.hpp"
 #include "../dclprobe/rt_thread.hpp"
@@ -65,6 +67,8 @@
 using ASFW::Async::Legacy::FireWireLibBusImpl;
 using ASFW::Async::InboundAddressSpace;
 using ASFW::Async::InboundWrite;
+using ASFW::Isoch::Legacy::NuDclRxRing;
+using ASFW::Isoch::Legacy::NuDclRxRingConfig;
 using ASFW::Isoch::Legacy::NuDclTxRing;
 using ASFW::Isoch::Legacy::NuDclTxRingConfig;
 namespace FW = ASFW::FW;
@@ -119,6 +123,10 @@ struct Options {
     // M2.7 decision 11: recovery on by default; this restores the fail-fast
     // M2.5/M2.6 behavior for debugging.
     bool noRecover = false;
+    // M2.8-B1: also listen to the device's TX stream (duplex arming + IR
+    // ring + CIP observation). Off by default -- the proven M2.5-M2.7
+    // behavior is byte-identical without it.
+    bool irObserve = false;
 };
 
 void PrintUsage(const char* argv0) {
@@ -154,6 +162,12 @@ void PrintUsage(const char* argv0) {
         "  --no-recover   fail fast on a bus reset or unplug (default: quiesce,\n"
         "                 re-claim, re-arm and resume from the FIFO -- yank and\n"
         "                 replug mid-play is expected to recover by itself)\n"
+        "  --ir-observe   (M2.8-B1 probe) also listen to the device's TX stream:\n"
+        "                 claim a second isoch channel, arm TX_ISOCHRONOUS +\n"
+        "                 TX_SPEED before the single GLOBAL_ENABLE, and record\n"
+        "                 CIP observations (SYT validity, DBC continuity, packet\n"
+        "                 cadence, estimated device rate). Observation only --\n"
+        "                 no audio is consumed from the stream yet\n"
         "  --help\n",
         argv0);
 }
@@ -200,6 +214,8 @@ bool ParseArgs(int argc, char** argv, Options& opts, bool& wantHelp) {
             opts.sourceArx1 = false;
         } else if (arg == "--no-recover") {
             opts.noRecover = true;
+        } else if (arg == "--ir-observe") {
+            opts.irObserve = true;
         } else if (!arg.empty() && arg[0] != '-') {
             opts.files.push_back(arg); // bare path: `legacyaudio side-a.wav`
         } else {
@@ -300,6 +316,13 @@ struct FillerContext {
     volatile uint32_t refills{0};
     volatile uint32_t sizeMismatches{0};
     volatile uint32_t stopFlag{0};
+
+    // M2.8-B1 IR observation (--ir-observe only; irRing == nullptr otherwise).
+    // Same stamp-change walk as the TX loop, on the same tick.
+    NuDclRxRing* irRing{nullptr};
+    legacyaudio::IrObserver* irObserver{nullptr};
+    uint32_t irCursor{0};
+    std::vector<uint32_t> irLastStamp; // pre-sized before Start
 };
 
 bool FillerTick(void* context, uint64_t /*nowAbs*/, uint64_t /*deadlineAbs*/) {
@@ -325,8 +348,43 @@ bool FillerTick(void* context, uint64_t /*nowAbs*/, uint64_t /*deadlineAbs*/) {
         ctx->refills = ctx->refills + 1;
         ctx->cursor = (slot + 1) % ringSlots;
     }
+
+    // IR observation rides the same tick: walk freshly stamped receive slots
+    // and hand each to the observer. Read barrier between the stamp load and
+    // the slot bytes -- the kernel wrote the buffer before the stamp, and
+    // the consumer must not speculate the data load past the stamp check
+    // (matters on PPC; free on x86).
+    if (ctx->irRing != nullptr) {
+        NuDclRxRing* ir = ctx->irRing;
+        const uint32_t irSlots = ir->RingSlots();
+        ctx->irObserver->TickBegin();
+        for (;;) {
+            const uint32_t slot = ctx->irCursor;
+            const uint32_t stamp = ir->TimestampAt(slot);
+            if (stamp == ctx->irLastStamp[slot]) {
+                break;
+            }
+            ctx->irLastStamp[slot] = stamp;
+            __sync_synchronize();
+            ctx->irObserver->ConsumeSlot(ir->SlotData(slot), ir->SlotCapacityBytes(), stamp);
+            ctx->irCursor = (slot + 1) % irSlots;
+        }
+        ctx->irObserver->TickEnd();
+    }
     return ctx->stopFlag == 0;
 }
+
+// M2.8-B1: session-scoped IR observation state (--ir-observe). The ring
+// config is rate-scoped like the TX slot pattern; the ring OBJECT is
+// per-segment like the TX ring; the observer's counters accumulate across
+// segments (continuity trackers reset per segment).
+struct IrRuntime {
+    NuDclRxRingConfig cfg;
+    legacyaudio::IrObserver observer;
+    uint32_t expectedDbs{0};
+    uint32_t txAudio{0}; ///< layout-change guard across recovery
+    uint32_t txMidi{0};
+};
 
 // ---- the audio session against one routed device ----
 
@@ -365,10 +423,18 @@ struct DeviceState {
     uint32_t originalSelect{0}; ///< pre-session device value; set once, survives recovery
     uint32_t pcmChannels{0};
     uint32_t midiPorts{0};
+    // M2.8-B1 duplex arming (--ir-observe only; zero otherwise). TX offsets
+    // differ from RX: no SEQ_START quadlet, so NUMBER_AUDIO sits at 0x0C
+    // (dice-interface.h:231-283, DICETypes.hpp TxOffset).
+    ASFW::Async::FWAddress txIsochAddr{};
+    ASFW::Async::FWAddress txSpeedAddr{};
+    uint32_t txAudio{0};
+    uint32_t txMidi{0};
     bool claimed{false};
     bool selectChanged{false};
     bool deviceEnabled{false};
     bool rxChannelSet{false};
+    bool txChannelSet{false};
 };
 
 enum class BringUp {
@@ -603,6 +669,42 @@ BringUp BringUpDevice(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& bus,
     }
     dev.pcmChannels = pcmChannels;
     dev.midiPorts = midiPorts;
+
+    // -- TX stream 0 parameters (M2.8-B1, --ir-observe only): the device's
+    //    own transmit stream, same get_register_params shape, same
+    //    re-read-on-every-bring-up rule (the layout is rate-dependent) --
+    if (opts.irObserve) {
+        const uint32_t txBase = dev.sections.txStreamFormat.offset;
+        uint32_t txCount = 0;
+        uint32_t txSizeQuads = 0;
+        if (!ReadQuad(io, DICE::MakeDICEAddress(txBase + DICE::TxOffset::kNumber), txCount) ||
+            !ReadQuad(io, DICE::MakeDICEAddress(txBase + DICE::TxOffset::kSize), txSizeQuads)) {
+            failure = "TX_NUMBER/TX_SIZE read failed";
+            return BringUp::kRetry;
+        }
+        if (txCount == 0) {
+            failure = "--ir-observe: device reports zero TX streams";
+            return BringUp::kFatal;
+        }
+        uint32_t txAudio = 0;
+        uint32_t txMidi = 0;
+        if (!ReadQuad(io, DICE::MakeDICEAddress(txBase + DICE::TxOffset::kNumberAudio),
+                      txAudio) ||
+            !ReadQuad(io, DICE::MakeDICEAddress(txBase + DICE::TxOffset::kNumberMidi), txMidi)) {
+            failure = "TX stream 0 audio/midi count read failed";
+            return BringUp::kRetry;
+        }
+        dev.txIsochAddr = DICE::MakeDICEAddress(txBase + DICE::TxOffset::kIsochronous);
+        dev.txSpeedAddr = DICE::MakeDICEAddress(txBase + DICE::TxOffset::kSpeed);
+        std::printf("  TX: %u stream(s) (stride %u quadlets), stream 0: %u audio + %u MIDI\n",
+                    txCount, txSizeQuads, txAudio, txMidi);
+        if (txAudio > 16) {
+            failure = "implausible TX PCM channel count";
+            return BringUp::kFatal;
+        }
+        dev.txAudio = txAudio;
+        dev.txMidi = txMidi;
+    }
     return BringUp::kOk;
 }
 
@@ -673,9 +775,10 @@ struct SegmentStats {
 SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& bus,
                             const Options& opts, DeviceState& dev,
                             legacyaudio::AmdtpTxEncoder& encoder, FilePlayback* playback,
-                            const NuDclTxRingConfig& ringCfgBase, bool attachDispatcher,
-                            double remainingSeconds, const bool& departed,
-                            SegmentStats& stats, std::string& failure) {
+                            IrRuntime* ir, const NuDclTxRingConfig& ringCfgBase,
+                            bool attachDispatcher, double remainingSeconds,
+                            const bool& departed, SegmentStats& stats,
+                            std::string& failure) {
     const bool fileMode = (playback != nullptr);
     std::string error;
 
@@ -731,6 +834,39 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
         return SegmentEnd::kStartFailed;
     }
 
+    // -- M2.8-B1: the IR ring (the device's TX stream listener). Built and
+    //    started BEFORE any enable, extending START-BEFORE-ENABLE to both
+    //    rings: the device transmits immediately on GLOBAL_ENABLE
+    //    (dice-stream.c:449-450), so the listener must already be running.
+    //    A fresh one-shot object per segment, like the TX ring; the isoch
+    //    dispatcher is already attached (the TX ring's Build did it), so
+    //    the IR config never re-attaches. Declared after `ring` so scope
+    //    exit stops it first on the early-return paths (Stop is idempotent).
+    NuDclRxRing irRing;
+    if (ir != nullptr) {
+        if (!irRing.Build(bus.LocalDeviceInterface(), ir->cfg, error)) {
+            ring.Stop();
+            failure = "IR ring Build: " + error;
+            return SegmentEnd::kStartFailed;
+        }
+        if (!irRing.Start(error)) {
+            ring.Stop();
+            failure = "IR ring Start: " + error;
+            return SegmentEnd::kStartFailed;
+        }
+        std::printf("  IR ring started: %u slots x %u B, channel %u at speed S%s\n",
+                    irRing.RingSlots(), irRing.SlotCapacityBytes(), irRing.AllocatedChannel(),
+                    irRing.NegotiatedSpeed() == 2 ? "400" : "?");
+        if (irRing.NegotiatedSpeed() != 2) {
+            irRing.Stop();
+            ring.Stop();
+            failure = "IR ring negotiated speed is not S400 -- refusing";
+            return SegmentEnd::kStartFailed;
+        }
+        ir->observer.Configure(irRing.AllocatedChannel(), ir->expectedDbs);
+        ir->observer.BeginSegment();
+    }
+
     // -- wait for timestamps (cycle lock) --
     bool stamped = false;
     for (int i = 0; i < 100 && !stamped; ++i) {
@@ -753,6 +889,11 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
     filler.ring = &ring;
     filler.encoder = &encoder;
     filler.lastStamp.assign(ringSlots, 0);
+    if (ir != nullptr) {
+        filler.irRing = &irRing;
+        filler.irObserver = &ir->observer;
+        filler.irLastStamp.assign(irRing.RingSlots(), 0);
+    }
     if (!rt.Start(&FillerTick, &filler)) {
         ring.Stop();
         failure = "RT filler thread failed to start";
@@ -775,7 +916,31 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
         return SegmentEnd::kStartFailed;
     }
 
-    // -- point the device at the channel and enable (dice-stream.c order) --
+    // -- point the device at the channels and enable (dice-stream.c order:
+    //    the device's TX stream is armed FIRST -- start_streams(IN) writes
+    //    TX_ISOCHRONOUS + TX_SPEED at :346-366 -- then RX, then the single
+    //    GLOBAL_ENABLE that covers both directions) --
+    if (ir != nullptr) {
+        if (!WriteQuad(io, dev.txIsochAddr, irRing.AllocatedChannel())) {
+            filler.stopFlag = 1;
+            rt.RequestStop();
+            rt.Join();
+            irRing.Stop();
+            ring.Stop();
+            failure = "TX_ISOCHRONOUS write failed";
+            return SegmentEnd::kStartFailed;
+        }
+        dev.txChannelSet = true;
+        if (!WriteQuad(io, dev.txSpeedAddr, 2 /* S400 */)) {
+            filler.stopFlag = 1;
+            rt.RequestStop();
+            rt.Join();
+            irRing.Stop();
+            ring.Stop();
+            failure = "TX_SPEED write failed";
+            return SegmentEnd::kStartFailed;
+        }
+    }
     if (!WriteQuad(io, dev.rxIsochAddr, ring.AllocatedChannel())) {
         filler.stopFlag = 1;
         rt.RequestStop();
@@ -817,6 +982,8 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
     const CFAbsoluteTime startTime = CFAbsoluteTimeGetCurrent();
     double lastReport = 0.0;
     bool playlistDone = false;
+    uint32_t irBlocksPrev = 0;   // heartbeat-window baseline for the rate estimate
+    double irBlocksPrevAt = 0.0; // elapsed seconds at that baseline
     SegmentEnd end = SegmentEnd::kInterrupted;
     for (;;) {
         // File mode polls finer so the end of the playlist is noticed promptly;
@@ -835,6 +1002,12 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
             break;
         }
         if (ring.ForceStopCount() != 0) {
+            end = SegmentEnd::kBusReset;
+            break;
+        }
+        if (ir != nullptr && irRing.ForceStopCount() != 0) {
+            // A reset force-stops both channels; whichever edge lands first
+            // ends the segment.
             end = SegmentEnd::kBusReset;
             break;
         }
@@ -857,22 +1030,48 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
             char statusBuf[40];
             char extBuf[128];
             char fileBuf[64];
+            char irBuf[160];
             fileBuf[0] = '\0';
+            irBuf[0] = '\0';
             if (fileMode) {
                 std::snprintf(fileBuf, sizeof(fileBuf), " fifo=%u/%u under=%u",
                               playback->fifo.ReadableFrames(), playback->fifo.CapacityFrames(),
                               playback->source.UnderrunFrames());
             }
+            if (ir != nullptr) {
+                // Estimated device PCM rate over the heartbeat window: data
+                // blocks are the device's sample clock made countable (one
+                // block = one PCM frame; two under dual-wire). This is the
+                // first Strategy B observable -- at --keep-source it shows
+                // the device crystal's ppm offset against the host clock.
+                const uint32_t blocksNow = ir->observer.blocksAccum_;
+                const double window = elapsed - irBlocksPrevAt;
+                double estHz = 0.0;
+                if (window > 0.0 && irBlocksPrevAt > 0.0) {
+                    const uint32_t delta = blocksNow - irBlocksPrev; // wrap-safe
+                    estHz = static_cast<double>(delta) *
+                            (encoder.DualWire() ? 2.0 : 1.0) / window;
+                }
+                irBlocksPrev = blocksNow;
+                irBlocksPrevAt = elapsed;
+                std::snprintf(irBuf, sizeof(irBuf),
+                              " ir[pkts=%u data=%u empty=%u bad=%u syt=%u/%u dbc!=%u "
+                              "burst=%u est=%.1fHz]",
+                              ir->observer.packets_, ir->observer.dataPackets_,
+                              ir->observer.emptyPackets_, ir->observer.badPackets_,
+                              ir->observer.sytValid_, ir->observer.sytNoInfo_,
+                              ir->observer.dbcBreaks_, ir->observer.maxBurst_, estHz);
+            }
             const bool statusOk = ReadQuad(io, dev.statusAddr, status) &&
                                   ReadQuad(io, dev.extStatusAddr, extStatus);
             std::printf(
-                "  t=%3us refills=%u callbacks=%u forceStops=%u gen=%u status=%s ext=%s%s\n",
+                "  t=%3us refills=%u callbacks=%u forceStops=%u gen=%u status=%s ext=%s%s%s\n",
                 static_cast<unsigned>(elapsed + 0.5), filler.refills, ring.CallbackCount(),
                 ring.ForceStopCount(), ring.CurrentGeneration(),
                 statusOk ? DICE::FormatGlobalStatus(status, statusBuf, sizeof(statusBuf))
                          : "(read failed)",
                 statusOk ? DICE::FormatExtStatus(extStatus, extBuf, sizeof(extBuf)) : "",
-                fileBuf);
+                fileBuf, irBuf);
         }
 
         if (fileMode && playback->fifo.Drained()) {
@@ -906,10 +1105,17 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
         // no writes into a stale generation (M2.7 decision 8). Recovery
         // re-establishes both on the fresh route.
         dev.rxChannelSet = false;
+        dev.txChannelSet = false;
         dev.deviceEnabled = false;
         std::printf("  %s -- quiesced (filler + ring stopped; the FIFO holds position)\n",
                     end == SegmentEnd::kBusReset ? "bus reset" : "device departed");
     } else {
+        // Linux finish_session order: stop the device's TX stream first
+        // (stop_streams(IN), dice-stream.c:259), then RX, then clear enable.
+        if (dev.txChannelSet) {
+            (void)WriteQuad(io, dev.txIsochAddr, 0xFFFFFFFFu);
+            dev.txChannelSet = false;
+        }
         if (dev.rxChannelSet) {
             (void)WriteQuad(io, dev.rxIsochAddr, 0xFFFFFFFFu);
             dev.rxChannelSet = false;
@@ -918,6 +1124,16 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
             (void)WriteQuad(io, dev.enableAddr, 0);
             dev.deviceEnabled = false;
         }
+    }
+    if (ir != nullptr) {
+        irRing.Stop();
+        std::printf("  ir segment: pkts=%u data=%u empty=%u bad=%u oversized=%u wrongCh=%u "
+                    "wrongDbs=%u dbcBreaks=%u syt=%u/%u burst=%u callbacks=%u\n",
+                    ir->observer.packets_, ir->observer.dataPackets_,
+                    ir->observer.emptyPackets_, ir->observer.badPackets_,
+                    ir->observer.oversized_, ir->observer.wrongChannel_,
+                    ir->observer.wrongDbs_, ir->observer.dbcBreaks_, ir->observer.sytValid_,
+                    ir->observer.sytNoInfo_, ir->observer.maxBurst_, irRing.CallbackCount());
     }
     ring.Stop();
 
@@ -991,6 +1207,8 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
     legacyaudio::EncoderConfig encCfg;
     legacyaudio::ToneSource tone;
     NuDclTxRingConfig ringCfg;
+    IrRuntime ir; // M2.8-B1; configured below iff --ir-observe
+    const bool irActive = opts.irObserve;
 
     // Stops and joins the decoding thread on every exit path below -- it
     // must never outlive this scope (the M2.6 lifetime rule).
@@ -1018,6 +1236,39 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
         if (!encoder.Configure(encCfg, error)) {
             failure = "encoder Configure: " + error;
             break;
+        }
+
+        if (irActive) {
+            // The device's TX stream shares the session's PCM rate, so its
+            // wire geometry (dual-wire, SYT_INTERVAL) is the encoder's own
+            // derivation; the DBS prediction uses the TX layout registers.
+            // Dual-wire applies to the device's TX too: Linux keep_resources
+            // runs the same doubling for both directions
+            // (dice-stream.c:155-195), and the layout registers do NOT
+            // pre-double (the M2.7-E hardware finding, RX side).
+            const uint32_t midiQuads = (dev.txMidi + 7u) / 8u;
+            const uint32_t dbsTx =
+                dev.txAudio * (encoder.DualWire() ? 2u : 1u) + midiQuads;
+            // Slot capacity = predicted data packet (CIP + dbsTx quadlets x
+            // SYT_INTERVAL blocks), doubled for headroom -- a bigger packet
+            // is detected per-slot via the captured data_length and counted,
+            // never parsed. The floor keeps a zero-audio TX observable.
+            uint32_t capacity = 8u + 4u * dbsTx * encoder.SytInterval();
+            capacity *= 2u;
+            if (capacity < 96u) {
+                capacity = 96u;
+            }
+            ir.cfg.ringSlots = 512;  // 64 ms lap; receive has no closure constraint
+            ir.cfg.groupSlots = 16;  // guaranteed update + liveness every 2 ms
+            ir.cfg.slotCapacityBytes = capacity;
+            ir.cfg.attachIsochDispatcher = false; // the TX ring's Build attaches it
+            ir.expectedDbs = dbsTx;
+            ir.txAudio = dev.txAudio;
+            ir.txMidi = dev.txMidi;
+            std::printf("  ir-observe: expecting DBS %u (%u audio%s + %u MIDI quadlet(s)), "
+                        "slot capacity %u B, ring %u slots (groups of %u)\n",
+                        dbsTx, dev.txAudio, encoder.DualWire() ? " dual-wire x2" : "",
+                        midiQuads, capacity, ir.cfg.ringSlots, ir.cfg.groupSlots);
         }
 
         if (!fileMode) {
@@ -1088,8 +1339,9 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
             SegmentStats stats;
             const double remaining = limitSeconds > 0.0 ? limitSeconds - streamedSeconds : 0.0;
             const SegmentEnd end =
-                RunStreamSegment(*io, bus, opts, dev, encoder, playback, ringCfg,
-                                 attachDispatcher, remaining, departed, stats, failure);
+                RunStreamSegment(*io, bus, opts, dev, encoder, playback,
+                                 irActive ? &ir : nullptr, ringCfg, attachDispatcher,
+                                 remaining, departed, stats, failure);
             attachDispatcher = false;
             totals.refills += stats.refills;
             totals.callbacks += stats.callbacks;
@@ -1162,6 +1414,11 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
                         failure = "device stream layout changed across recovery -- not resuming";
                         st = BringUp::kFatal;
                     }
+                    if (st == BringUp::kOk && irActive &&
+                        (dev.txAudio != ir.txAudio || dev.txMidi != ir.txMidi)) {
+                        failure = "device TX layout changed across recovery -- not resuming";
+                        st = BringUp::kFatal;
+                    }
                     if (st == BringUp::kOk) {
                         // The CIP SID is the local node number, which the
                         // reset may have renumbered -- refresh it (Linux
@@ -1219,6 +1476,12 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
         playback->producer.Join();
     }
     if (io) {
+        // Linux finish_session order: the device's TX stream first, then RX,
+        // then clear enable (dice-stream.c:256-263).
+        if (dev.txChannelSet) {
+            (void)WriteQuad(*io, dev.txIsochAddr, 0xFFFFFFFFu);
+            dev.txChannelSet = false;
+        }
         if (dev.rxChannelSet) {
             (void)WriteQuad(*io, dev.rxIsochAddr, 0xFFFFFFFFu);
             dev.rxChannelSet = false;
@@ -1254,6 +1517,27 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
     std::printf("  totals: refills=%u callbacks=%u forceStops=%u mismatches=%u recoveries=%u\n",
                 totals.refills, totals.callbacks, totals.forceStops, totals.mismatches,
                 recoveries);
+    if (irActive) {
+        // B1 rung record. The recent ring is only read here, after every
+        // segment's RT thread has been joined (the IrObserver contract).
+        std::printf("  ir totals: pkts=%u data=%u empty=%u bad=%u oversized=%u wrongCh=%u "
+                    "wrongDbs=%u dbcBreaks=%u syt=%u/%u (valid/noinfo) burst=%u\n",
+                    ir.observer.packets_, ir.observer.dataPackets_, ir.observer.emptyPackets_,
+                    ir.observer.badPackets_, ir.observer.oversized_, ir.observer.wrongChannel_,
+                    ir.observer.wrongDbs_, ir.observer.dbcBreaks_, ir.observer.sytValid_,
+                    ir.observer.sytNoInfo_, ir.observer.maxBurst_);
+        const uint32_t recentCount = ir.observer.RecentCount();
+        if (recentCount != 0) {
+            std::printf("  ir recent (oldest first; stamp=CYCLE_TIMER, hex fields):\n");
+            for (uint32_t k = 0; k < recentCount; ++k) {
+                const legacyaudio::IrRecent& r =
+                    ir.observer.Recent()[(ir.observer.RecentStart() + k) %
+                                         legacyaudio::kIrRecentEntries];
+                std::printf("    stamp=%08x syt=%04x dbc=%02x fdf=%02x len=%u blk=%u\n",
+                            r.stamp, r.syt, r.dbc, r.fdf, r.lengthBytes, r.blocks);
+            }
+        }
+    }
     bool streamHealthy = sessionOk;
     result.failure = failure;
     if (fileMode) {

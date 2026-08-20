@@ -2155,6 +2155,81 @@ B/C/D compose directly (the M2.7 precedent); E is user-driven runtime;
 F closes the trail. No [SONNET] tags exist for M2.8 yet — they get drafted
 per-phase once B lands.
 
+## M2.8-B1 output — IR ring + duplex probe, implemented (2026-08-20)
+
+Composed directly per the plan's phase note; host checks green; the hardware
+rung itself is owed (mini first). Everything below compiles into
+`tools/legacyaudio` behind one new flag; without `--ir-observe` the tool's
+behavior is byte-identical to the proven M2.5-M2.7 paths.
+
+**New transport: `ASFWDriver/Isoch/Legacy/NuDclRxRing.{hpp,cpp}`** (added to
+`legacy/sources.mk`) — the closed-ring receive twin of `NuDclTxRing`, per
+freeze decision 4: exact-capacity pool, per-slot
+`AllocateReceivePacket(headerBytes=4)` (one isoch-header quadlet captured
+in-band, host byte order, data_length in [31:16]), `kNuDCLDynamic |
+kNuDCLUpdateBeforeCallback` on every DCL, per-slot timestamp + status
+pointers, single branch last→first, zero steady-state Notify, S400 pinned,
+one-shot lifecycle, force-stop handler. Update lists: non-group-end DCLs
+carry {itself} (the TX twin's proven shape); each group-end DCL carries its
+WHOLE group's bag plus the liveness callback, so a group's headers/stamps
+are guaranteed updated by its callback (the documented AVS semantics,
+UniversalReceiver.cpp:425-428) whichever granularity the receive engine
+actually delivers — B1 measures it (`burst=`). Channel machinery mirrors
+UniversalReceiver with the roles swapped from the TX ring: local port
+listening, remote port talking (the device's stand-in), AddListener before
+SetTalker, `CreateIsochChannel(doIrm=true)` — the host claims channel +
+bandwidth on the device's behalf exactly as Linux keep_resources does.
+
+**New content-side observer: `tools/legacyaudio/ir_observer.{hpp,cpp}`** —
+CIP parse (layout identical to `CipHeader.cpp`'s builder) + RT-safe
+counters: packet classes (data / CIP-only empty / bad / oversized), DBC
+continuity across data packets (reset per segment; no claim on empty-packet
+DBC semantics — devices differ), SYT validity split (valid vs NO_INFO —
+THE decision-3 observable), data-block accumulation (the device's sample
+clock made countable), consumption burstiness, wrong-channel/wrong-DBS
+gates, and a 32-entry recent-packet ring (stamp/syt/dbc/fdf/len/blocks)
+dumped in the final report. Host check `ir_observer_test` round-trips the
+parser through `CipHeaderBuilder` and covers classification, continuity,
+oversize, and segment-reset vectors; wired into `make check` (all three
+checks green on the dev box).
+
+**`main.cpp` `--ir-observe` mode** (M2.8 freeze decision 5 ordering):
+- BringUpDevice additionally reads the TX layout per bring-up (TX_NUMBER/
+  TX_SIZE/TX_NUMBER_AUDIO/TX_NUMBER_MIDI — note TX offsets differ from RX:
+  no SEQ_START, NUMBER_AUDIO at 0x0C; `DICETypes.hpp` TxOffset already had
+  them right) and derives the expected wire DBS with the encoder's own
+  dual-wire doubling (device TX dual-wires too, dice-stream.c:155-195; the
+  layout registers do not pre-double — the M2.7-E RX finding applied).
+- RunStreamSegment builds + starts a fresh per-segment IR ring (512 slots =
+  64 ms lap — receive has no cadence-closure constraint — groups of 16,
+  slot capacity = 2x the predicted packet) BEFORE any register write, then
+  arms `TX_ISOCHRONOUS` + `TX_SPEED(=2)` FIRST, then `RX_ISOCHRONOUS`, then
+  the single `GLOBAL_ENABLE` — START-BEFORE-ENABLE extended to both rings
+  (the device transmits immediately on enable, dice-stream.c:449-450).
+- The RT filler's tick walks the IR ring after the TX ring with the same
+  stamp-change idiom (+ a read barrier between stamp and payload loads,
+  needed on PPC), feeding the observer. Heartbeat gains
+  `ir[pkts= data= empty= bad= syt=v/n dbc!= burst= est=Hz]`; `est` is the
+  device PCM rate over the heartbeat window — under `--keep-source`
+  (Internal clock) it shows the Weiss crystal's ppm offset against the
+  host clock, the first Strategy B measurement.
+- Teardown follows Linux finish_session: TX_ISOCHRONOUS=-1 first, then RX,
+  then enable=0 (both segment quiesce and session teardown); reset/departure
+  quiesce writes nothing into the stale generation (txChannelSet cleared
+  like rxChannelSet). Recovery re-reads the TX layout every bring-up and
+  refuses a changed TX layout, mirroring the RX guard. IR force-stop is a
+  segment-ending reset edge alongside the TX ring's.
+
+**The B1 rung (mini, owed):** first `--ir-observe --seconds 20` tone at 48k
+(ARX1 default) — bar: IR channel allocates, stamps advance, `pkts` grows at
+~8000/s, `bad=0 oversized=0 wrongCh=0 wrongDbs=0`, est≈48000. Then
+`--keep-source` (device on Internal — est shows the crystal offset), then
+the rate ladder incl. one 4x rate (expect DBS 4, 264 B data packets,
+blocks=16). Record: TX SYT validity (valid vs NO_INFO decides decision 3's
+replay-SYT vs DLL-SYT path), DBC continuity, update burstiness, and whether
+the closed receive ring runs clean at all (the deviation this rung exists
+to burn down). Yank/replug once with `--ir-observe` to see duplex recovery.
+
 ## Ground Rules for Sonnet sessions
 
 1. Work only tasks tagged [SONNET]; read this whole file first.
