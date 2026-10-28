@@ -2230,6 +2230,123 @@ replay-SYT vs DLL-SYT path), DBC continuity, update burstiness, and whether
 the closed receive ring runs clean at all (the deviation this rung exists
 to burn down). Yank/replug once with `--ir-observe` to see duplex recovery.
 
+## M2.8-C/D output — daemon + shared plane + both shims, implemented (2026-10-28)
+
+Composed directly (the M2.7/M2.8-B1 precedent) on top of the frozen plan,
+with the user's direction to get a functional driver first and run the B1/B2
+hardware rungs afterwards: everything the freeze defers to "B2 decides" is
+built in its reference-mandated form and left measurable rather than
+decided. Host checks green (daemon `make check`: clock DLLs, replay
+planner, shm plane + IR engine, C99 header; legacyaudio `make check` still
+green after the split); the C side (both shims + client library) syntax-
+checked against the real 10.6 (as big-endian ppc) and 10.15 (x86_64) SDK
+headers from Linux (`tools/legacyhal/check/sdk-syntax-check.sh`); the Mac-
+only C++ (daemon main, control server, shm plane, ring additions) is review-
+only until the first build on the mini.
+
+**M2.8-C — session extraction + shared plane.**
+- `tools/legacyaudio/audio_session.{hpp,cpp}` (decision 1): BringUpDevice /
+  RunStreamSegment / RunAudioSession moved out of `main.cpp` verbatim; the
+  CLI is a thin wrapper and the daemon compiles the same file by reference.
+  Byte-compatible with every hook at its default (diff-reviewed against the
+  M2.8-B1 `main.cpp`; the only log-order change is the geometry lines now
+  printing before the FIFO line). Hooks: `interrupted`, `pollCommand`
+  (stop / set-rate), `monitorPeriodSeconds`, `ringSlotsOverride`, `source`
+  (a session-long ISampleSource bound at GLOBAL_ENABLE, the M2.6 decision-7
+  discipline generalized from the file FIFO), `irSink` (new `IIrSink` seam
+  in `ir_sink.hpp`; `IrObserver` implements it), `txPlan` (new `ITxPlan`:
+  explicit per-cycle cadence + slot ownership), `onMonitor`, `onState`,
+  `onDeviceInfo` (now carries the encoder's wire geometry), `onRateChangeDone`.
+  Rate change (decision 12) is a new segment end `kReconfigure`: clean
+  finish_session quiesce → BringUpDevice(recovery=true) with the new rate
+  (CLOCK_SELECT rate write + notify wait, both layouts re-read, layout-
+  change refused) → geometry rebuilt → re-arm; a refused rate restores the
+  previous one. Rate stays mutable session state (`rateHz`) instead of the
+  option.
+- `AmdtpTxEncoder::EncodeCycleExplicit` (cadence from the caller; the ideal
+  machine untouched) + `TransferDelayTicks()`; `NuDclTxRing::SetSlotBytes`
+  + `NotifyModified` (runtime reshape; AVS UniversalTransmitter.cpp:804
+  SetDCLRanges per packet + :1061-1075 Notify(kFWNuDCLModifyNotification) in
+  batches of 30, kernel re-import at IOFWUserIsochPort.cpp:1187).
+- `tools/legacyhal/shared/asfw_hal_shm.h` (decision 7): one segment, control
+  page (state, rate, caps, channels, ring geometry, safety/latency, counters,
+  names, GUID, client write cursor) + anchor seqlock at byte 1024 + two
+  page-aligned int32 rings; every field a `uint32_t` (64-bit values and the
+  double split lo/hi) so ppc32's power alignment cannot diverge from ppc64/
+  x86_64 — pinned by offset assertions valid in C99, C11 and C++. Full
+  `__sync_synchronize` barriers (PPC needs real `sync`).
+  `asfw_hal_proto.h` (decision 8): raw Mach messages, six ops, ATTACH carries
+  the client's session port (dead-name watch) and returns the memory entry.
+- `daemon/`: `clock_dll` (FFADO-form second-order DLLs; **deviation from
+  FFADO's 0.5 Hz CTR loop: 0.5 Hz converging / 0.05 Hz running**, because
+  the HAL anchor needs ~1 ppm rate stability and the GetCycleTime bracket's
+  10-20 µs phase jitter becomes tens of ppm of rate noise at 0.5 Hz — host
+  check vector `TestHostDllTracksPpm`), `replay_planner` (cache_seq /
+  pool_replayed_seq semantics incl. `compute_syt_offset` verbatim, priming
+  at one ring lap, lead = half a lap, per-slot plan words, shape apply after
+  the filler passed a slot, late / stale / fallback counters), `tx_shaper`
+  (ITxPlan over the live ring + the TX clock feed: frame ↔ presentation
+  ticks per data packet from the slot's own stamp), `ir_engine` (IIrSink:
+  B1 counters + replay cache + AM824 capture decode with dual-wire
+  un-pairing), `shm_source` (the third ISampleSource; zero-after-pull,
+  underrun vs the client's write cursor; the input writer), `shm_plane`
+  (vm_allocate + mach_make_memory_entry_64), `control_server` (CFMachPort on
+  the session's run loop, bootstrap_check_in with bootstrap_register
+  fallback, parked SET_RATE answered from onRateChangeDone, dead-name
+  detach), `main.cpp` (composition: duplex always on, device-master clock,
+  640-slot ring for both wire families so the shaper's lead is 40 ms at a
+  10 ms monitor cadence, streams silence whenever a device is present,
+  waits for the device otherwise; `--tone` bypasses the shim for a daemon-
+  only listen test). launchd plist with 10.6-era keys only.
+- Published timing: the sample-time domain is the **pull clock** (frame S is
+  pulled at H(S)); out_latency = ring lap + transfer delay (≈81 ms at 48 k
+  with 640 slots), out_safety 512, in_lead 256, in_safety 512, zero-
+  timestamp period 8192. The presentation-clock alternative (large safety
+  offset, zero extra latency) is a one-line change in `Derive(leadTicks)` if
+  an E rung prefers it.
+
+**M2.8-D — the shims (fresh C99, system toolchain).**
+- `client/asfw_hal_client.c`: lookup/attach/detach/start/stop/set_rate over
+  the reply port with timeouts, `mach_vm_map` of the entry, anchor read,
+  zero-timestamp latch (one stamp per period, seed = daemon epoch + local
+  fallback bumps; free-runs on a nominal host-clock map when the daemon has
+  no device or is gone — a NullAudio-shaped device until it comes back),
+  Float32 ↔ 24-in-32 ring access with the behind-the-pull drop counter.
+- `shim-asp/asfwhal_asp.c` (decision 9): NullAudio-shaped object tree
+  (plugin 1 / device 2 / streams 3-4, no box, no controls), ReadInput +
+  WriteMix in place, GetZeroTimeStamp from the latch, nominal-rate / stream-
+  format sets → RequestDeviceConfigurationChange → PerformDeviceConfiguration-
+  Change → synchronous SET_RATE. `AudioServerPlugIn_MachServices` in the
+  Info.plist. Ad-hoc signed by the Makefile.
+- `shim-ahp/asfwhal_ahp.c` (decisions 10-11): interface v4 COM table
+  implemented directly, device + 2 streams published in the HPBase order
+  (streams under the device, then the device under the system object), IO
+  thread under THREAD_TIME_CONSTRAINT_POLICY paced from the anchor map in
+  HP_IOThread's anchor + frame-counter form (input = now − safety − buffer,
+  output = now + safety + buffer, overload re-anchors), IOProc list with
+  per-proc output lists summed into one write, GetCurrentTime/TranslateTime
+  from the map with a measured rate scalar, legacy Device*/Stream* entries
+  funnelled into the AudioObject dispatch, buffer frame size 32..4096. The
+  10.6 header generation has no `kAudioObjectPropertyScope*`, no BaseClass,
+  no plug-in DeviceList/TranslateUID, and aliases the CFString name selectors
+  and `kAudioDevicePropertyStreamFormat` onto the object ones — the syntax
+  check caught each; the shim is written to that generation.
+
+**Known shape of the risk (what the E rungs decide):** the closed receive
+ring (B1), the runtime reshape on a closed ring (the AVS precedent is the
+open-tail shape), the one-time cadence-phase step at the replay switch
+(Linux sends nothing until primed; we send the ideal cadence — flip to an
+all-empty prefill if the step is audible), the SET_RATE latency inside the
+10.15 configuration-change window (several seconds; coreaudiod's tolerance
+unmeasured), and the 10.6 fat ppc/ppc64 build of the shim.
+
+**Rung order:** mini first — `asfwaudiod --tone` (daemon alone, device on
+Internal, listen for the M2.5 beep over ≥300 s = the B2 bar without a
+shim), then the shim (`ioreg`/Audio MIDI Setup shows the device, any player
+plays, rate-follows-source on a 44.1 k track, yank/replug), then the G5
+with the same ladder. The B1 observation rung stays owed as its own record
+(`legacyaudio --ir-observe`).
+
 ## Ground Rules for Sonnet sessions
 
 1. Work only tasks tagged [SONNET]; read this whole file first.

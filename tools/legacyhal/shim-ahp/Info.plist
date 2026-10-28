@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>English</string>
+	<key>CFBundleExecutable</key>
+	<string>asfwhal_ahp</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.asfw.legacyhal.ahp</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>ASFW FireWire Audio</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleSignature</key>
+	<string>????</string>
+	<key>CFBundleVersion</key>
+	<string>1.0</string>
+	<key>CFPlugInFactories</key>
+	<dict>
+		<key>3C7D5E21-4B19-4F8A-A0D2-6E9F1B7C2D44</key>
+		<string>ASFWHAL_AHP_Create</string>
+	</dict>
+	<key>CFPlugInTypes</key>
+	<dict>
+		<key>F8BB1C28-BAE8-11D6-9C31-00039315CD46</key>
+		<array>
+			<string>3C7D5E21-4B19-4F8A-A0D2-6E9F1B7C2D44</string>
+		</array>
+	</dict>
+</dict>
+</plist>
