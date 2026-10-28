@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  asfwaudiod launchd job (M2.8 plan, decision 14). Keys restricted to those
+  Mac OS X 10.6 launchd understands; the same file serves 10.15. Install:
+    sudo cp org.asfw.legacyhal.daemon.plist /Library/LaunchDaemons/
+    sudo launchctl load -w /Library/LaunchDaemons/org.asfw.legacyhal.daemon.plist
+  A LaunchDaemon (system domain) is required on 10.15: coreaudiod looks the
+  service up from the system bootstrap namespace. The log lands in
+  /var/log/asfwaudiod.log.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.asfw.legacyhal.daemon</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@SBINDIR@/asfwaudiod</string>
+	</array>
+	<key>MachServices</key>
+	<dict>
+		<key>org.asfw.legacyhal.daemon</key>
+		<true/>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/var/log/asfwaudiod.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/asfwaudiod.log</string>
+</dict>
+</plist>

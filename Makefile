@@ -25,6 +25,7 @@
 #   make legacyscan           build only that tool (builds the library first)
 #   make legacydice           build only that tool (builds the library first)
 #   make legacyaudio          build only that tool (builds the library first)
+#   make legacyhal            build asfwaudiod (tools/legacyhal/daemon)
 #   make install              honours DESTDIR and PREFIX for all of them
 #   make clean                cleans all of them
 #
@@ -52,9 +53,9 @@ SUBMAKE_VARS = CXX="$(CXX)" CXXSTD="$(CXXSTD)" CXXFLAGS="$(CXXFLAGS)" \
                ARCHFLAGS="$(ARCHFLAGS)" AR="$(AR)" RANLIB="$(RANLIB)" \
                PREFIX="$(PREFIX)" DESTDIR="$(DESTDIR)" INSTALL="$(INSTALL)"
 
-.PHONY: all install clean legacy legacybus_probe legacyscan legacydice legacyaudio
+.PHONY: all install clean legacy legacybus_probe legacyscan legacydice legacyaudio legacyhal
 
-all: legacy legacybus_probe legacyscan legacydice legacyaudio
+all: legacy legacybus_probe legacyscan legacydice legacyaudio legacyhal
 
 legacy:
 	$(MAKE) -C legacy $(SUBMAKE_VARS)
@@ -74,12 +75,16 @@ legacydice: legacy
 legacyaudio: legacy
 	$(MAKE) -C tools/legacyaudio $(SUBMAKE_VARS)
 
+legacyhal: legacy
+	$(MAKE) -C tools/legacyhal daemon $(SUBMAKE_VARS)
+
 install: all
 	$(MAKE) -C legacy install $(SUBMAKE_VARS)
 	$(MAKE) -C tools/legacybus_probe install $(SUBMAKE_VARS)
 	$(MAKE) -C tools/legacyscan install $(SUBMAKE_VARS)
 	$(MAKE) -C tools/legacydice install $(SUBMAKE_VARS)
 	$(MAKE) -C tools/legacyaudio install $(SUBMAKE_VARS)
+	$(MAKE) -C tools/legacyhal install-daemon $(SUBMAKE_VARS)
 
 clean:
 	$(MAKE) -C legacy clean $(SUBMAKE_VARS)
@@ -87,3 +92,4 @@ clean:
 	$(MAKE) -C tools/legacyscan clean $(SUBMAKE_VARS)
 	$(MAKE) -C tools/legacydice clean $(SUBMAKE_VARS)
 	$(MAKE) -C tools/legacyaudio clean $(SUBMAKE_VARS)
+	$(MAKE) -C tools/legacyhal clean $(SUBMAKE_VARS)
