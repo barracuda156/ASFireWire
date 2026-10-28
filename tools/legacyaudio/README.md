@@ -51,6 +51,12 @@ rates above 48 kHz, resampling or downmixing, CoreAudio/HAL integration,
 bus-reset stream recovery (a reset force-stops the ring; the tool reports and
 tears down cleanly — recovery is M2.7).
 
+Since M2.8-C the session machinery (`BringUpDevice` / `RunStreamSegment` /
+`RunAudioSession`) lives in `audio_session.{hpp,cpp}`; `main.cpp` is the CLI
+over it, and `tools/legacyhal/daemon` compiles the same file by reference with
+its hooks installed (see `tools/legacyhal/README.md`). With every hook at its
+default the tool behaves exactly as before.
+
 Always links `../../legacy/libasfwlegacy.a` plus `tools/dclprobe/rt_thread.{hpp,cpp}`
 and `wire_math.{hpp,cpp}` **by reference** (compiled here from dclprobe's own
 files, not copied — dclprobe stays frozen and standalone; this tool may point

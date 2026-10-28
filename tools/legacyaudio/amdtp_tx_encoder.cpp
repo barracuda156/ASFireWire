@@ -287,7 +287,11 @@ void AmdtpTxEncoder::WriteFrames(uint8_t* dest) {
 uint32_t AmdtpTxEncoder::EncodeNextCycle(uint8_t* payload, uint32_t absCycle) {
     uint32_t sytOffset = 0;
     const bool carriesData = syt_.Next(&sytOffset);
+    return EncodeCycleExplicit(payload, absCycle, carriesData, sytOffset);
+}
 
+uint32_t AmdtpTxEncoder::EncodeCycleExplicit(uint8_t* payload, uint32_t absCycle,
+                                             bool carriesData, uint32_t sytOffset) {
     if (!carriesData) {
         const IEC61883::CipHeaderWords words =
             cip_.BuildNoData(dbc_.ValueForNextPacket());

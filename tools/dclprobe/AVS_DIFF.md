@@ -729,3 +729,20 @@ run (--dcl-flags without --update-list), the 44.1 kHz + --dcl-flags
 combination, and S800 kernel postmortem. 10.15 mini confirmation: DONE
 (above). Docs closure (dclprobe README verification section, BUILD_PLAN
 isoch-un-park RESOLVED note): DONE, this pass.
+
+
+## M2.8-C note (2026-10-28): runtime range reshape on the closed TX ring
+
+The HAL daemon's replay-slaved cadence (BUILD_PLAN "M2.8 plan" decision 3)
+changes a slot between its data and empty length while the ring runs:
+`NuDclTxRing::SetSlotBytes` (SetDCLRanges on the one DCL) + `NotifyModified`
+(Notify(kFWNuDCLModifyNotification), batches of 30). The precedent is
+Apple's own UniversalTransmitter: per segment callback it programs new
+ranges into each DCL (UniversalTransmitter.cpp:804) and notifies the
+segment (:1061-1075); the kernel re-imports the DCL in place
+(IOFWUserIsochPort.cpp:1187, importUserDCL). Deviation to burn down on
+hardware: AVS does this on its open-tail segmented program one segment
+behind the DMA; we do it on the closed ring for slots the DMA passed this
+lap, at least half a lap (40 ms at 640 slots) before it returns. A late
+reshape transmits the new payload at the old length once (counted
+`replay_late`), never a stop.

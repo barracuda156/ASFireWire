@@ -107,6 +107,29 @@ class NuDclTxRing {
     /// teardown order from dclprobe: Stop -> ReleaseChannel -> release refs.
     void Stop();
 
+    // ---- runtime slot reshaping (run-loop thread; M2.8 decision 3) ----
+    //
+    // The replay-slaved cadence changes a slot between its data and empty
+    // shape about once per second per 100 ppm of host/device clock offset.
+    // The mechanism is Apple's own: UniversalTransmitter programs new ranges
+    // into each DCL of a segment with SetDCLRanges (UniversalTransmitter.cpp:
+    // 804) and pushes them with Notify(kFWNuDCLModifyNotification) in
+    // batches of kMaxNuDCLsPerNotify=30 (:1061-1075); the kernel re-imports
+    // the DCL (IOFWUserIsochPort.cpp:1187 importUserDCL). The caller must
+    // only touch slots the DMA has already passed this lap (track by stamp
+    // change, as the filler does) and finish well before it comes around
+    // again -- a late reshape transmits the new payload at the old length.
+
+    /// Sets slot `index`'s send range to `bytes` (<= the common stride;
+    /// the buffer itself is untouched). Takes effect on the wire only after
+    /// a NotifyModified() that includes the slot. Never from the RT thread.
+    [[nodiscard]] bool SetSlotBytes(uint32_t index, uint32_t bytes);
+
+    /// Pushes the given slots' DCL state (ranges) to the kernel. May be
+    /// called between Build and Start as well (AVS's pre-start sweep).
+    [[nodiscard]] bool NotifyModified(const uint32_t* indices, uint32_t count,
+                                      std::string& error);
+
     // ---- RT-safe accessors (no allocation, no locks, no CF) ----
 
     /// Base of slot `index`'s payload buffer (stride-spaced, writable).

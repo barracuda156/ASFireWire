@@ -21,6 +21,8 @@
 
 #pragma once
 
+#include "ir_sink.hpp"
+
 #include <cstdint>
 
 namespace legacyaudio {
@@ -82,7 +84,7 @@ struct IrRecent {
     uint16_t blocks{0};
 };
 
-class IrObserver {
+class IrObserver : public IIrSink {
   public:
     IrObserver() = default;
 
@@ -90,24 +92,26 @@ class IrObserver {
     /// DMA already filters by channel; a mismatch means a wiring bug).
     /// `expectedDbs` is the wire DBS the TX layout predicts (audio *
     /// (dualWire ? 2 : 1) + midi quadlets); 0 = don't check.
-    void Configure(uint32_t expectedChannel, uint32_t expectedDbs);
+    void Configure(uint32_t expectedChannel, uint32_t expectedDbs) override;
 
     /// Resets per-segment continuity (NOT the accumulated counters) --
     /// call before each segment's ring starts.
-    void BeginSegment();
+    void BeginSegment() override;
 
     /// RT: consume one receive slot. `slotData` = captured header quadlet +
     /// payload (NuDclRxRing::SlotData), `capacityBytes` = the ring's payload
     /// capacity, `stamp` = the slot's timestamp.
-    void ConsumeSlot(const uint8_t* slotData, uint32_t capacityBytes, uint32_t stamp);
+    void ConsumeSlot(const uint8_t* slotData, uint32_t capacityBytes, uint32_t stamp) override;
 
     /// RT: bracket one filler tick to measure consumption burstiness.
-    void TickBegin() { tickConsumed_ = 0; }
-    void TickEnd() {
+    void TickBegin() override { tickConsumed_ = 0; }
+    void TickEnd() override {
         if (tickConsumed_ > maxBurst_) {
             maxBurst_ = tickConsumed_;
         }
     }
+
+    [[nodiscard]] const IrObserver& Stats() const override { return *this; }
 
     // ---- counters (single RT writer; racy reads are fine) ----
     volatile uint32_t packets_{0};

@@ -20,6 +20,8 @@ constexpr uint32_t kCipHeaderBytes = 8;
 
 } // namespace
 
+IIrSink::~IIrSink() {}
+
 bool ParseCip(const uint8_t* payload, uint32_t payloadBytes, CipView& out) {
     if (payload == nullptr || payloadBytes < kCipHeaderBytes) {
         return false;

@@ -455,6 +455,57 @@ void NuDclTxRing::Stop() {
     }
 }
 
+bool NuDclTxRing::SetSlotBytes(uint32_t index, uint32_t bytes) {
+    if (impl_ == nullptr || impl_->pool == nullptr || index >= ringSlots_ || bytes == 0 ||
+        bytes > payloadStride_) {
+        return false;
+    }
+    IOVirtualRange range;
+    range.address = reinterpret_cast<IOVirtualAddress>(payloadBase_ + index * payloadStride_);
+    range.length = bytes;
+    if ((*impl_->pool)->SetDCLRanges(impl_->dcls[index], 1, &range) != kIOReturnSuccess) {
+        return false;
+    }
+    impl_->slotBytes[index] = bytes;
+    return true;
+}
+
+bool NuDclTxRing::NotifyModified(const uint32_t* indices, uint32_t count, std::string& error) {
+    if (impl_ == nullptr || impl_->port == nullptr) {
+        error = "NotifyModified called before Build";
+        return false;
+    }
+    // AVS batches kMaxNuDCLsPerNotify=30 DCLs per Notify (UniversalTransmitter
+    // .cpp:81); the userlib exports each DCL into one message, so the batch
+    // size bounds that message.
+    constexpr uint32_t kMaxPerNotify = 30;
+    void* list[kMaxPerNotify];
+    uint32_t done = 0;
+    while (done < count) {
+        uint32_t n = 0;
+        while (n < kMaxPerNotify && done + n < count) {
+            const uint32_t index = indices[done + n];
+            if (index >= ringSlots_) {
+                error = "NotifyModified: slot index out of range";
+                return false;
+            }
+            list[n] = impl_->dcls[index];
+            ++n;
+        }
+        const IOReturn ret =
+            (*impl_->port)->Notify(impl_->port, kFWNuDCLModifyNotification, list, n);
+        if (ret != kIOReturnSuccess) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "Notify(kFWNuDCLModifyNotification) failed (0x%08x)",
+                          ret);
+            error = buf;
+            return false;
+        }
+        done += n;
+    }
+    return true;
+}
+
 uint8_t* NuDclTxRing::SlotPayload(uint32_t index) {
     if (payloadBase_ == nullptr || index >= ringSlots_) {
         return nullptr;

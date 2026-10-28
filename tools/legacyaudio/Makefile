@@ -63,8 +63,8 @@ AUDIO     = legacyaudio
 # rt_thread.o needs wire_math.o: MachTimebase::AbsDeltaToNanos delegates to
 # dclprobe::ScaleTimebaseDelta, which lives in wire_math.cpp so it stays
 # host-testable (the PPC non-1/1-timebase arithmetic).
-AUDIO_OBJ = main.o amdtp_tx_encoder.o sample_source.o sample_fifo.o pcm_file.o \
-            file_producer.o ir_observer.o rt_thread.o wire_math.o
+AUDIO_OBJ = main.o audio_session.o amdtp_tx_encoder.o sample_source.o sample_fifo.o \
+            pcm_file.o file_producer.o ir_observer.o rt_thread.o wire_math.o
 
 .PHONY: all check install clean
 
@@ -73,11 +73,16 @@ all: $(AUDIO)
 $(AUDIO): $(AUDIO_OBJ) $(LEGACY_LIB)
 	$(CXX) $(ALL_LDFLAGS) -o $@ $(AUDIO_OBJ) $(LEGACY_LIB) $(ALL_LDLIBS)
 
-main.o: main.cpp amdtp_tx_encoder.hpp sample_source.hpp sample_fifo.hpp file_producer.hpp \
-        ir_observer.hpp
+main.o: main.cpp audio_session.hpp file_producer.hpp
 	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
 
-ir_observer.o: ir_observer.cpp ir_observer.hpp
+# The session machinery (M2.8-C split): shared by reference with
+# tools/legacyhal/daemon, which compiles this same file.
+audio_session.o: audio_session.cpp audio_session.hpp amdtp_tx_encoder.hpp sample_source.hpp \
+        sample_fifo.hpp file_producer.hpp ir_observer.hpp ir_sink.hpp
+	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
+
+ir_observer.o: ir_observer.cpp ir_observer.hpp ir_sink.hpp
 	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
 
 amdtp_tx_encoder.o: amdtp_tx_encoder.cpp amdtp_tx_encoder.hpp sample_source.hpp
@@ -136,7 +141,7 @@ source_test: $(SOURCE_CHECK_SRCS) pcm_file.hpp sample_fifo.hpp sample_source.hpp
 	$(CXX) -std=$(CXXSTD) -Wall -Wextra -I$(ASFW_ROOT) $(CPPFLAGS) $(CXXFLAGS) \
 		-o $@ $(SOURCE_CHECK_SRCS) -lpthread
 
-ir_observer_test: $(IR_CHECK_SRCS) ir_observer.hpp
+ir_observer_test: $(IR_CHECK_SRCS) ir_observer.hpp ir_sink.hpp
 	$(CXX) -std=$(CXXSTD) -Wall -Wextra -I$(ASFW_ROOT) $(CPPFLAGS) $(CXXFLAGS) \
 		-o $@ $(IR_CHECK_SRCS)
 

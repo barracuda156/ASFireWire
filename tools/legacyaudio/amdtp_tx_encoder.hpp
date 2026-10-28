@@ -148,6 +148,21 @@ class AmdtpTxEncoder {
     /// a mismatch means encoder/ring drift and is fatal by design.
     uint32_t EncodeNextCycle(uint8_t* payload, uint32_t absCycle);
 
+    /// Hot path, explicit-cadence variant (M2.8-C, BUILD_PLAN.md "M2.8 plan"
+    /// decision 3): the caller decides whether this cycle carries data and
+    /// at which SYT offset (ticks relative to the transmit cycle, before the
+    /// transfer delay -- Linux's seq_desc.syt_offset, replayed from the
+    /// device's own TX stream), bypassing the internal SYT machine. The DBC
+    /// counter and the source pull behave exactly as in EncodeNextCycle.
+    /// `absCycle == kCycleUnknown` yields SYT_NO_INFO on data packets.
+    uint32_t EncodeCycleExplicit(uint8_t* payload, uint32_t absCycle, bool carriesData,
+                                 uint32_t sytOffset);
+
+    /// Blocking-mode transfer delay in ticks (amdtp-stream.c:29,288-292),
+    /// the constant both compute_syt and compute_syt_offset fold in. The
+    /// replay cache rebases received SYTs with the same value (decision 3).
+    [[nodiscard]] uint32_t TransferDelayTicks() const { return transferDelayTicks_; }
+
     static constexpr uint32_t kCycleUnknown = 0xFFFFFFFFu;
 
   private:
