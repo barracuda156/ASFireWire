@@ -9,7 +9,10 @@
 #include <cstring>
 
 #include <CoreFoundation/CoreFoundation.h>
+// mach.h's C panic() collides with the legacy mockroot's C++ panic() stub.
+#define panic asfw_mach_h_panic
 #include <mach/mach.h>
+#undef panic
 #include <mach/notify.h>
 #include <servers/bootstrap.h>
 #include <unistd.h>
@@ -56,10 +59,10 @@ bool ControlServer::Start(const std::string& serviceName, ShmPlane& plane, std::
             error = std::string("mach_port_insert_right: ") + mach_error_string(kr);
             return false;
         }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
         kr = bootstrap_register(bootstrap_port, const_cast<char*>(serviceName.c_str()), port);
-#pragma clang diagnostic pop
+#pragma GCC diagnostic pop
         if (kr != KERN_SUCCESS) {
             char buf[256];
             std::snprintf(buf, sizeof(buf),

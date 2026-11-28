@@ -106,9 +106,9 @@ tools/legacyhal/check/sdk-syntax-check.sh   # Linux: C sources vs the real SDK h
 make legacyhal CXX=clang++-mp-17                     # -> tools/legacyhal/daemon/asfwaudiod
 make -C tools/legacyhal shim-asp                     # -> shim-asp/asfwhal_asp.driver (ad-hoc signed)
 
-# 10.6 G5 (MacPorts GCC for the daemon; SYSTEM gcc 4.2 for the shim, fat ppc/ppc64)
+# 10.6 PPC (MacPorts GCC for the daemon; SYSTEM gcc 4.2 for the shim, ppc only)
 make legacyhal CXX=g++-mp-16 LDFLAGS="-static-libstdc++ -static-libgcc"
-make -C tools/legacyhal shim-ahp CC=/usr/bin/gcc-4.2   # ARCHFLAGS="-arch ppc" for ppc-only
+make -C tools/legacyhal shim-ahp CC=/usr/bin/gcc-4.2   # 10.5: ARCHFLAGS="-arch ppc -arch ppc64"
 ```
 
 ## Installing and running

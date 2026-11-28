@@ -19,7 +19,8 @@
  *
  * Toolchain contract: C99 for the system gcc 4.2, zero MacPorts runtime
  * dependencies (this code loads into every audio process on the machine),
- * fat ppc/ppc64 from the Makefile (interface v4 is what 64-bit clients
+ * ppc-only by default (10.6/PPC has no 64-bit userland); a 10.5 ppc64
+ * slice is an ARCHFLAGS override (interface v4 is what 64-bit clients
  * require, SampleHardwarePlugIn ReadMe.txt:16).
  */
 

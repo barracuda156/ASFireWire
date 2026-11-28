@@ -42,7 +42,7 @@ all: daemon
 daemon:
 	$(MAKE) -C daemon $(DAEMON_VARS)
 
-# The shims keep their own ARCHFLAGS defaults (x86_64 / ppc+ppc64); pass
+# The shims keep their own ARCHFLAGS defaults (x86_64 / ppc); pass
 # ARCHFLAGS explicitly to override.
 shim-asp:
 	$(MAKE) -C shim-asp $(SUBMAKE_VARS)

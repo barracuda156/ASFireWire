@@ -5,9 +5,10 @@
 # client process. Built with the SYSTEM toolchain only (gcc 4.2 / Xcode 3.x
 # on 10.6): plain C99, CoreAudio + CoreFoundation, the shared client library
 # (../client) and the shared headers (../shared) -- no MacPorts runtime may
-# leak into other people's processes (M2.8 plan, decision 10). Fat ppc/ppc64
-# by default (interface v4 loads into 64-bit clients); `ARCHFLAGS="-arch ppc"`
-# for a ppc-only first rung, or `-arch i386 -arch x86_64` on an Intel 10.6.
+# leak into other people's processes (M2.8 plan, decision 10). ppc-only by
+# default: 10.6/PPC has no 64-bit userland. On 10.5 add a ppc64 slice with
+# `ARCHFLAGS="-arch ppc -arch ppc64"` (interface v4 loads into 64-bit clients);
+# `-arch i386 -arch x86_64` on an Intel 10.6.
 #
 #   make                     build asfwhal_ahp.plugin
 #   make install             copy into $(DESTDIR)$(HALDIR) (default
@@ -23,7 +24,7 @@ CFLAGS   ?= -O2 -g
 CPPFLAGS ?=
 LDFLAGS  ?=
 LDLIBS   ?=
-ARCHFLAGS ?= -arch ppc -arch ppc64
+ARCHFLAGS ?= -arch ppc
 MINVER   ?= -mmacosx-version-min=10.5
 
 DESTDIR ?=
