@@ -38,7 +38,7 @@ class FakeRing : public asfwhal::ISlotReshaper {
         ++sets;
         return true;
     }
-    bool NotifyModified(const uint32_t* indices, uint32_t count, std::string&) override {
+    bool CommitSlots(const uint32_t* indices, uint32_t count, std::string&) override {
         ++notifies;
         for (uint32_t i = 0; i < count; ++i) {
             notified.push_back(indices[i]);

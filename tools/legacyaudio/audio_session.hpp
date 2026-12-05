@@ -76,6 +76,9 @@ struct SessionOptions {
     // M2.8-B1: also listen to the device's TX stream (duplex arming + IR
     // ring + CIP observation). The daemon always sets it.
     bool irObserve = false;
+    // Debug: run the rings and the filler but never arm or enable the device
+    // (kernel/ring burn-down; nothing listens to the stream).
+    bool noEnable = false;
 };
 
 /// File-mode state, owned by the caller so the decoding thread can never
@@ -154,7 +157,7 @@ struct MonitorInfo {
 /// Explicit TX cadence (the daemon's replay shaper, M2.8 decision 3). When
 /// installed, the encoder's ideal SYT machine is bypassed: the plan decides
 /// per cycle whether the slot carries data and at which SYT offset, and owns
-/// the slot shapes via NuDclTxRing::SetSlotBytes + NotifyModified from the
+/// the slot shapes via NuDclTxRing::SetSlotBytes + CommitSlots from the
 /// run-loop thread (Service). The tool leaves it null.
 class ITxPlan {
   public:

@@ -24,7 +24,7 @@
 // than the slot's DCL currently has. The filler encodes the planned shape
 // (ITxPlan::NextCycle) and records it (Encoded); Service() then reshapes
 // the DCLs of every slot the filler passed since the last call (SetSlotBytes
-// + one NotifyModified batch) -- after the DMA passed the slot this lap,
+// + one CommitSlots batch) -- after the DMA passed the slot this lap,
 // before it comes around again. The planner keeps a half-lap lead, so the
 // run loop has ~40 ms (640-slot ring) to apply each lap's changes; a late
 // apply is counted (one wrong-length packet on the wire), never fatal.
@@ -77,7 +77,7 @@ class ISlotReshaper {
   public:
     virtual ~ISlotReshaper();
     virtual bool SetSlotBytes(uint32_t index, uint32_t bytes) = 0;
-    virtual bool NotifyModified(const uint32_t* indices, uint32_t count, std::string& error) = 0;
+    virtual bool CommitSlots(const uint32_t* indices, uint32_t count, std::string& error) = 0;
 };
 
 struct ReplayStats {

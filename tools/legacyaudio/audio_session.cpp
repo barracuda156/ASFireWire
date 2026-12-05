@@ -163,18 +163,32 @@ void OnDiceNotification(void* context, uint32_t bits) {
 
 // ---- RT filler ----
 //
-// Refill-on-consume, the dclprobe-proven pattern: each tick walks the ring
-// from its cursor over freshly stamped slots (the hardware stamps them in
-// ring order) and re-encodes each for its next lap. The slot's OWN stamp
-// gives the cycle it just transmitted in; + ringSlots = the cycle its next
-// transmission lands on. Hot path is buffer writes only -- zero Notify().
+// Refill-on-consume: each tick walks the ring from its cursor over slots the
+// hardware has transmitted since their last refill and re-encodes each for
+// its next lap. A slot has two DCL alternates (one per packet length) with a
+// stamp cell each; the kernel rewrites both cells at the slot's group end,
+// the one that ran with a fresh stamp. The filler invalidates both cells at
+// refill; once the planned alternate's cell is valid again the group was
+// updated this lap, and cycle continuity picks the alternate that ran
+// (BUILD_PLAN.md "M2.8-R").
+// Hot path is buffer writes only -- zero Notify().
+constexpr uint32_t kCyclesPerSecond = 8000;
+constexpr uint32_t kMaxCycleSkip = 16; ///< lost-cycle tolerance of the continuity check
+constexpr uint32_t kResyncTicks = 8;   ///< ticks an implausible stamp may block the cursor
+
 struct FillerContext {
     NuDclTxRing* ring{nullptr};
     AmdtpTxEncoder* encoder{nullptr};
     volatile uint32_t cursor{0}; // RT writer; the run loop reads it for the plan
-    std::vector<uint32_t> lastStamp; // pre-sized before Start; RT never allocates
+    std::vector<uint8_t> sentAlt; // alternate each slot's pending pass was encoded for
+    uint32_t expectCycle{0};
+    bool haveExpect{false};
+    uint32_t suspectTicks{0};
     volatile uint32_t refills{0};
     volatile uint32_t sizeMismatches{0};
+    volatile uint32_t lateFlips{0};   ///< the other alternate ran: a shape change landed late
+    volatile uint32_t cycleBreaks{0}; ///< stamp cycle != previous + 1
+    volatile uint32_t resyncs{0};     ///< continuity re-seeded after a blocked cursor
     volatile uint32_t stopFlag{0};
 
     // M2.8-C: explicit cadence (the daemon's replay shaper); null = the
@@ -182,12 +196,26 @@ struct FillerContext {
     ITxPlan* plan{nullptr};
 
     // M2.8-B1 IR observation (--ir-observe only; irRing == nullptr otherwise).
-    // Same stamp-change walk as the TX loop, on the same tick.
     NuDclRxRing* irRing{nullptr};
     IIrSink* irSink{nullptr};
     uint32_t irCursor{0};
     std::vector<uint32_t> irLastStamp; // pre-sized before Start
 };
+
+/// True when alternate `alt` of `slot` holds a stamp written since the slot's
+/// last refill by a DCL that ran; *outDistance = cycles past the expected one.
+bool ProbeStamp(const FillerContext* ctx, uint32_t slot, uint32_t alt, uint32_t* outStamp,
+                uint32_t* outDistance) {
+    const uint32_t stamp = ctx->ring->TimestampAt(slot, alt);
+    if (stamp == NuDclTxRing::kInvalidStamp || ctx->ring->StatusAt(slot, alt) == 0) {
+        return false;
+    }
+    *outStamp = stamp;
+    *outDistance = ctx->haveExpect ? (StampCycle(stamp) + kCyclesPerSecond - ctx->expectCycle) %
+                                         kCyclesPerSecond
+                                   : 0;
+    return true;
+}
 
 bool FillerTick(void* context, uint64_t /*nowAbs*/, uint64_t /*deadlineAbs*/) {
     auto* ctx = static_cast<FillerContext*>(context);
@@ -195,32 +223,64 @@ bool FillerTick(void* context, uint64_t /*nowAbs*/, uint64_t /*deadlineAbs*/) {
     const uint32_t ringSlots = ring->RingSlots();
     for (;;) {
         const uint32_t slot = ctx->cursor;
-        const uint32_t stamp = ring->TimestampAt(slot);
-        if (stamp == ctx->lastStamp[slot]) {
-            break; // hardware hasn't reached this slot again yet
+        const uint32_t planned = ctx->sentAlt[slot];
+        if (ring->TimestampAt(slot, planned) == NuDclTxRing::kInvalidStamp) {
+            // The kernel has not updated this slot's group since the refill.
+            // (The twin's cell alone proves nothing: a group update that the
+            // filler preempted can write it after the invalidation.)
+            break;
         }
-        ctx->lastStamp[slot] = stamp;
-        const uint32_t nextCycle = (StampCycle(stamp) + ringSlots) & 0x1FFFu;
+        uint32_t stampP = 0;
+        uint32_t stampO = 0;
+        uint32_t distP = 0;
+        uint32_t distO = 0;
+        const bool okP = ProbeStamp(ctx, slot, planned, &stampP, &distP);
+        const bool okO = ProbeStamp(ctx, slot, planned ^ 1u, &stampO, &distO);
+        if (!okP && !okO) {
+            break; // group update in flight
+        }
+        const bool useP = okP && (!okO || distP <= distO);
+        const uint32_t stamp = useP ? stampP : stampO;
+        const uint32_t distance = useP ? distP : distO;
+        if (distance >= kMaxCycleSkip) {
+            // Not this lap's stamp (a first-lap leftover, or a group update
+            // observed half-written). Past the first lap a persistent one is
+            // a real cycle discontinuity: re-seed rather than stall.
+            if (ctx->refills < ringSlots || ++ctx->suspectTicks < kResyncTicks) {
+                break;
+            }
+            ctx->resyncs = ctx->resyncs + 1;
+        } else if (distance != 0) {
+            ctx->cycleBreaks = ctx->cycleBreaks + 1;
+        }
+        ctx->suspectTicks = 0;
+        if (!useP) {
+            ctx->lateFlips = ctx->lateFlips + 1;
+        }
+        ctx->expectCycle = (StampCycle(stamp) + 1) % kCyclesPerSecond;
+        ctx->haveExpect = true;
+
+        const uint32_t nextCycle = (StampCycle(stamp) + ringSlots) % kCyclesPerSecond;
         if (ctx->plan != nullptr) {
-            // The plan owns the slot shape: it reshapes the DCL from the
-            // run-loop thread after this refill (ITxPlan::Service), so the
-            // baked size is not the check here -- a late reshape is the
-            // plan's own counted anomaly.
+            // The plan owns the slot shape: it re-points the DCL branch from
+            // the run-loop thread after this refill (ITxPlan::Service).
             uint32_t sytOffset = 0;
             const bool data = ctx->plan->NextCycle(slot, nextCycle, &sytOffset);
             (void)ctx->encoder->EncodeCycleExplicit(ring->SlotPayload(slot), nextCycle, data,
                                                     sytOffset);
             ctx->plan->Encoded(slot, nextCycle, stamp, data, sytOffset);
+            ctx->sentAlt[slot] = data ? 1 : 0;
         } else {
             const uint32_t bytes =
                 ctx->encoder->EncodeNextCycle(ring->SlotPayload(slot), nextCycle);
-            if (bytes != ring->SlotBytes(slot)) {
+            if (bytes != ring->AltBytes(planned)) {
                 // Encoder/ring pattern drift -- fatal by design (BUILD_PLAN.md
                 // M2.5 decision 4). Stop filling; main notices and aborts.
                 ctx->sizeMismatches = ctx->sizeMismatches + 1;
                 return false;
             }
         }
+        ring->InvalidateStamps(slot);
         ctx->refills = ctx->refills + 1;
         ctx->cursor = (slot + 1) % ringSlots;
     }
@@ -658,6 +718,9 @@ struct SegmentStats {
     uint32_t callbacks{0};
     uint32_t forceStops{0};
     uint32_t mismatches{0};
+    uint32_t lateFlips{0};
+    uint32_t cycleBreaks{0};
+    uint32_t resyncs{0};
     double seconds{0.0}; ///< wall time from enable to quiesce
 };
 
@@ -795,7 +858,7 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
     for (int i = 0; i < 100 && !stamped; ++i) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
         for (uint32_t s = 0; s < ringSlots && !stamped; ++s) {
-            stamped = ring.TimestampAt(s) != 0;
+            stamped = ring.StatusAt(s, ringCfg.slotBytes[s] == ringCfg.altBytes[1] ? 1 : 0) != 0;
         }
     }
     if (!stamped) {
@@ -815,7 +878,10 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
     filler.ring = &ring;
     filler.encoder = &encoder;
     filler.plan = plan;
-    filler.lastStamp.assign(ringSlots, 0);
+    filler.sentAlt.resize(ringSlots);
+    for (uint32_t i = 0; i < ringSlots; ++i) {
+        filler.sentAlt[i] = ringCfg.slotBytes[i] == ringCfg.altBytes[1] ? 1 : 0;
+    }
     if (ir != nullptr) {
         filler.irRing = &irRing;
         filler.irSink = ir->sink;
@@ -839,9 +905,6 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
         failure = "RT filler thread failed to start";
         return SegmentEnd::kStartFailed;
     }
-    std::printf("  RT filler: time-constraint policy %s\n",
-                rt.PolicyApplied() ? "GRANTED" : "REFUSED (running best-effort)");
-
     // One full valid lap before the device may listen.
     const CFAbsoluteTime lapDeadline = CFAbsoluteTimeGetCurrent() + 2.0;
     while (filler.refills < ringSlots && CFAbsoluteTimeGetCurrent() < lapDeadline) {
@@ -856,61 +919,68 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
         failure = "filler did not complete a lap -- stamps stalled?";
         return SegmentEnd::kStartFailed;
     }
+    // Reported only now: the thread applies the policy itself once it runs.
+    std::printf("  RT filler: time-constraint policy %s\n",
+                rt.PolicyApplied() ? "GRANTED" : "REFUSED (running best-effort)");
 
     // -- point the device at the channels and enable (dice-stream.c order:
     //    the device's TX stream is armed FIRST -- start_streams(IN) writes
     //    TX_ISOCHRONOUS + TX_SPEED at :346-366 -- then RX, then the single
     //    GLOBAL_ENABLE that covers both directions) --
-    if (ir != nullptr) {
-        if (!WriteQuad(io, dev.txIsochAddr, irRing.AllocatedChannel())) {
-            stopFiller();
-            irRing.Stop();
-            ring.Stop();
-            failure = "TX_ISOCHRONOUS write failed";
-            return SegmentEnd::kStartFailed;
-        }
-        dev.txChannelSet = true;
-        if (!WriteQuad(io, dev.txSpeedAddr, 2 /* S400 */)) {
-            stopFiller();
-            irRing.Stop();
-            ring.Stop();
-            failure = "TX_SPEED write failed";
-            return SegmentEnd::kStartFailed;
-        }
-    }
-    if (!WriteQuad(io, dev.rxIsochAddr, ring.AllocatedChannel())) {
-        stopFiller();
-        ring.Stop();
-        failure = "RX_ISOCHRONOUS write failed";
-        return SegmentEnd::kStartFailed;
-    }
-    dev.rxChannelSet = true;
-    if (!WriteQuad(io, dev.enableAddr, 1)) {
-        stopFiller();
-        ring.Stop();
-        failure = "GLOBAL_ENABLE write failed";
-        return SegmentEnd::kStartFailed;
-    }
-    dev.deviceEnabled = true;
-    if (bindAtEnable) {
-        // The device is listening now: hand the encoder the real audio (M2.6
-        // decision 7). A FIFO has been filling since StartThread() -- and
-        // across a recovery it holds exactly where playback left off.
-        if (!encoder.SetSource(enableSource, error)) {
-            stopFiller();
-            ring.Stop();
-            failure = "binding the session source: " + error;
-            return SegmentEnd::kFatal;
-        }
-        if (fileMode) {
-            std::printf("  device enabled -- playing %u file(s) at %u Hz\n",
-                        static_cast<unsigned>(playback->producer.Entries().size()), rateHz);
-        } else {
-            std::printf("  device enabled -- streaming the session source at %u Hz\n", rateHz);
-        }
+    if (opts.noEnable) {
+        std::printf("  --no-enable: rings and filler only, the device stays disabled\n");
     } else {
-        std::printf("  device enabled -- streaming %u s of %u Hz tone at %u Hz sample rate\n",
-                    opts.runSeconds, opts.toneHz, rateHz);
+        if (ir != nullptr) {
+            if (!WriteQuad(io, dev.txIsochAddr, irRing.AllocatedChannel())) {
+                stopFiller();
+                irRing.Stop();
+                ring.Stop();
+                failure = "TX_ISOCHRONOUS write failed";
+                return SegmentEnd::kStartFailed;
+            }
+            dev.txChannelSet = true;
+            if (!WriteQuad(io, dev.txSpeedAddr, 2 /* S400 */)) {
+                stopFiller();
+                irRing.Stop();
+                ring.Stop();
+                failure = "TX_SPEED write failed";
+                return SegmentEnd::kStartFailed;
+            }
+        }
+        if (!WriteQuad(io, dev.rxIsochAddr, ring.AllocatedChannel())) {
+            stopFiller();
+            ring.Stop();
+            failure = "RX_ISOCHRONOUS write failed";
+            return SegmentEnd::kStartFailed;
+        }
+        dev.rxChannelSet = true;
+        if (!WriteQuad(io, dev.enableAddr, 1)) {
+            stopFiller();
+            ring.Stop();
+            failure = "GLOBAL_ENABLE write failed";
+            return SegmentEnd::kStartFailed;
+        }
+        dev.deviceEnabled = true;
+        if (bindAtEnable) {
+            // The device is listening now: hand the encoder the real audio (M2.6
+            // decision 7). A FIFO has been filling since StartThread() -- and
+            // across a recovery it holds exactly where playback left off.
+            if (!encoder.SetSource(enableSource, error)) {
+                stopFiller();
+                ring.Stop();
+                failure = "binding the session source: " + error;
+                return SegmentEnd::kFatal;
+            }
+            if (fileMode) {
+                std::printf("  device enabled -- playing %u file(s) at %u Hz\n",
+                            static_cast<unsigned>(playback->producer.Entries().size()), rateHz);
+            } else {
+                std::printf("  device enabled -- streaming the session source at %u Hz\n", rateHz);
+            }
+        } else {
+            std::printf("  device enabled -- streaming %u s of %u Hz tone at %u Hz sample rate\n",
+                        opts.runSeconds, opts.toneHz, rateHz);
+        }
     }
     ReportState(hooks, SessionState::kStreaming);
 
@@ -1000,8 +1070,14 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
             char extBuf[128];
             char fileBuf[64];
             char irBuf[160];
+            char txBuf[80];
             fileBuf[0] = '\0';
             irBuf[0] = '\0';
+            txBuf[0] = '\0';
+            if (filler.lateFlips != 0 || filler.cycleBreaks != 0 || filler.resyncs != 0) {
+                std::snprintf(txBuf, sizeof(txBuf), " tx[lateFlips=%u cycleBreaks=%u resyncs=%u]",
+                              filler.lateFlips, filler.cycleBreaks, filler.resyncs);
+            }
             if (fileMode) {
                 std::snprintf(fileBuf, sizeof(fileBuf), " fifo=%u/%u under=%u",
                               playback->fifo.ReadableFrames(), playback->fifo.CapacityFrames(),
@@ -1034,13 +1110,13 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
             const bool statusOk = ReadQuad(io, dev.statusAddr, status) &&
                                   ReadQuad(io, dev.extStatusAddr, extStatus);
             std::printf(
-                "  t=%3us refills=%u callbacks=%u forceStops=%u gen=%u status=%s ext=%s%s%s\n",
+                "  t=%3us refills=%u callbacks=%u forceStops=%u gen=%u status=%s ext=%s%s%s%s\n",
                 static_cast<unsigned>(elapsed + 0.5), filler.refills, ring.CallbackCount(),
                 ring.ForceStopCount(), ring.CurrentGeneration(),
                 statusOk ? DICE::FormatGlobalStatus(status, statusBuf, sizeof(statusBuf))
                          : "(read failed)",
                 statusOk ? DICE::FormatExtStatus(extStatus, extBuf, sizeof(extBuf)) : "",
-                fileBuf, irBuf);
+                fileBuf, irBuf, txBuf);
         }
 
         if (fileMode && playback->fifo.Drained()) {
@@ -1115,6 +1191,11 @@ SegmentEnd RunStreamSegment(Ports::ProtocolRegisterIO& io, FireWireLibBusImpl& b
     stats.callbacks = ring.CallbackCount();
     stats.forceStops = ring.ForceStopCount();
     stats.mismatches = filler.sizeMismatches;
+    stats.lateFlips = filler.lateFlips;
+    stats.cycleBreaks = filler.cycleBreaks;
+    stats.resyncs = filler.resyncs;
+    std::printf("  TX stamps: lateFlips=%u cycleBreaks=%u resyncs=%u\n", stats.lateFlips,
+                stats.cycleBreaks, stats.resyncs);
     return end;
 }
 
@@ -1231,7 +1312,8 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
                 capacity = 96u;
             }
             ir.cfg.ringSlots = 512;  // 64 ms lap; receive has no closure constraint
-            ir.cfg.groupSlots = 16;  // guaranteed update + liveness every 2 ms
+            ir.cfg.groupSlots = 16;    // one interrupt + stamp batch every 2 ms
+            ir.cfg.callbackGroups = 4; // liveness only
             ir.cfg.slotCapacityBytes = capacity;
             ir.cfg.attachIsochDispatcher = false; // the TX ring's Build attaches it
             ir.expectedDbs = dbsTx;
@@ -1252,7 +1334,12 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
         ringCfg.ringSlots = hooks.ringSlotsOverride != 0 ? hooks.ringSlotsOverride
                             : (rateHz % 44100u == 0)     ? 640u
                                                          : 64u;
-        ringCfg.groupSlots = 6; // dclprobe's proven liveness-callback granularity
+        ringCfg.groupSlots = 8;     // one interrupt + stamp batch per ms
+        ringCfg.callbackGroups = 8; // liveness only
+        // Alternate 0 = empty packet, alternate 1 = data packet (the filler
+        // and the plan rely on this order).
+        ringCfg.altBytes[0] = encoder.EmptyPacketBytes();
+        ringCfg.altBytes[1] = encoder.DataPacketBytes();
         if (!encoder.BuildSlotPattern(ringCfg.ringSlots, ringCfg.slotBytes, error)) {
             why = "BuildSlotPattern: " + error;
             return false;

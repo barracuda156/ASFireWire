@@ -4,18 +4,19 @@
 // NuDclTxRing.hpp -- payload-opaque NuDCL isochronous transmit ring for the
 // legacy-macOS port (10.6 PPC / 10.15 x86_64), over IOFireWireLib.
 //
-// This is the productized form of the design package tools/dclprobe proved on
-// 10.5.8/PPC and 10.15/x86_64 (tools/dclprobe/AVS_DIFF.md, "PROBE COMPLETE" +
-// "10.15 mini confirmation"): a compile-time-closed cadence ring, immediate
-// start, zero Notify() in steady state, kNuDCLDynamic |
-// kNuDCLUpdateBeforeCallback + an update list of {itself} + a timestamp
-// pointer on every DCL (per-packet CYCLE_TIMER stamps in shared memory are
-// the hot path's progress oracle), and the transmit speed PINNED AT S400 --
-// never kFWSpeedMaximum, which negotiates to the talker's hardware maximum
-// and on FW800-class controllers lands on AppleFWOHCI's userspace S800 IT
-// path, which neither arms nor tears down cleanly (the teardown poisons
-// every subsequent isoch client until reboot; see AVS_DIFF.md "ROOT CAUSE
-// FOUND"). FireWire audio is an S400 world, so the pin costs nothing.
+// Shape (BUILD_PLAN.md "M2.8-R: TX ring reshape"; the 2026-11-29 G4 panic
+// is why): a closed cadence ring with TWO fixed send DCLs per slot -- one per
+// payload length the slot can take -- over one shared slot buffer. A slot's
+// length changes only by re-pointing its predecessor's branch
+// (kFWNuDCLModifyJumpNotification: one gated branch-word store in the
+// kernel). No DCL is ever re-imported after Build: a
+// kFWNuDCLModifyNotification on a DMA-reachable DCL races the interrupt
+// handler inside IOFWDCL::setUpdateList and panics the kernel. Update lists
+// live only on the two alternates of each group-end slot (the group's bag),
+// so the kernel interrupts once per group, not per packet. Every DCL carries
+// kNuDCLDynamic | kNuDCLUpdateBeforeCallback and its own timestamp + status
+// cell. Immediate start; transmit speed PINNED AT S400, never
+// kFWSpeedMaximum (AVS_DIFF.md "ROOT CAUSE FOUND").
 //
 // Layer boundary (CLAUDE.md): this is transport. It carries per-slot buffers,
 // byte lengths, timestamps and channel lifecycle, and knows NOTHING of CIP /
@@ -35,26 +36,29 @@
 namespace ASFW::Isoch::Legacy {
 
 struct NuDclTxRingConfig {
-    /// Total DCLs in the ring. Must be a whole number of the content
-    /// cadence's periods -- the caller (who owns cadence knowledge) is
-    /// responsible; the ring only checks basic sanity.
+    /// Slots (bus cycles) in the ring. Must be a whole number of the content
+    /// cadence's periods; the caller owns cadence knowledge.
     uint32_t ringSlots{0};
 
-    /// A liveness callback fires on every groupSlots-th DCL (0 = none).
-    /// Callbacks are NOT part of the hot path; they only feed
-    /// CallbackCount() so a supervising loop can detect a dead ring.
+    /// Stamp-delivery group: the kernel interrupts and updates timestamps
+    /// once per groupSlots slots. Must divide ringSlots; 0 = 1 (per packet).
     uint32_t groupSlots{0};
 
-    /// Per-slot payload byte length, size() == ringSlots. Slot buffers are
-    /// allocated at a common stride (max length rounded up); the DCL send
-    /// range of slot i covers exactly slotBytes[i] bytes.
+    /// Liveness callback on every Nth group end (0 = none). Not part of the
+    /// hot path; feeds CallbackCount() only.
+    uint32_t callbackGroups{0};
+
+    /// The two payload lengths a slot can take (alternate 0 / alternate 1):
+    /// distinct, nonzero.
+    uint32_t altBytes[2]{0, 0};
+
+    /// Initial per-slot payload length, size() == ringSlots; each entry
+    /// must equal one of altBytes.
     std::vector<uint32_t> slotBytes;
 
     /// Attach the isoch callback dispatcher to the current run loop during
-    /// Build (default: the original single-session behavior). A dispatcher
-    /// attaches once per device interface per process; sessions that rebuild
-    /// rings (M2.7 bus-reset recovery) attach it once at session setup and
-    /// pass false for every ring after the first.
+    /// Build. It attaches once per device interface per process: sessions
+    /// that rebuild rings pass false for every ring after the first.
     bool attachIsochDispatcher{true};
 };
 
@@ -62,7 +66,10 @@ struct NuDclTxRingConfig {
 ///
 /// Threading: Build/Start/Stop must be called on the run-loop thread the
 /// backing device interface's dispatchers are attached to (the same thread
-/// that called FireWireLibBusImpl::Open()). SlotPayload/TimestampAt/
+/// that called FireWireLibBusImpl::Open()). SetSlotBytes/CommitSlots may run
+/// on one other thread between Start and Stop (they touch only the DCL
+/// branches and issue one user-client call), never concurrently with
+/// Build/Start/Stop. SlotPayload/TimestampAt/StatusAt/InvalidateStamps/
 /// CallbackCount are safe from a real-time thread while the ring runs --
 /// they touch only mirrored pointers, never the CF plugin interfaces.
 ///
@@ -107,42 +114,45 @@ class NuDclTxRing {
     /// teardown order from dclprobe: Stop -> ReleaseChannel -> release refs.
     void Stop();
 
-    // ---- runtime slot reshaping (run-loop thread; M2.8 decision 3) ----
-    //
-    // The replay-slaved cadence changes a slot between its data and empty
-    // shape about once per second per 100 ppm of host/device clock offset.
-    // The mechanism is Apple's own: UniversalTransmitter programs new ranges
-    // into each DCL of a segment with SetDCLRanges (UniversalTransmitter.cpp:
-    // 804) and pushes them with Notify(kFWNuDCLModifyNotification) in
-    // batches of kMaxNuDCLsPerNotify=30 (:1061-1075); the kernel re-imports
-    // the DCL (IOFWUserIsochPort.cpp:1187 importUserDCL). The caller must
-    // only touch slots the DMA has already passed this lap (track by stamp
-    // change, as the filler does) and finish well before it comes around
-    // again -- a late reshape transmits the new payload at the old length.
+    // ---- runtime slot reshaping (one thread; see Threading) ----
 
-    /// Sets slot `index`'s send range to `bytes` (<= the common stride;
-    /// the buffer itself is untouched). Takes effect on the wire only after
-    /// a NotifyModified() that includes the slot. Never from the RT thread.
+    /// Selects which of the two lengths slot `index` transmits from its next
+    /// pass on. User-side only until a CommitSlots() that includes the slot.
+    /// Call after the DMA passed the slot this lap and well before it comes
+    /// around again: a commit that lands late sends one packet at the old
+    /// length (never a fault).
     [[nodiscard]] bool SetSlotBytes(uint32_t index, uint32_t bytes);
 
-    /// Pushes the given slots' DCL state (ranges) to the kernel. May be
-    /// called between Build and Start as well (AVS's pre-start sweep).
-    [[nodiscard]] bool NotifyModified(const uint32_t* indices, uint32_t count,
-                                      std::string& error);
+    /// Pushes the selections to the kernel as branch changes on each slot's
+    /// predecessor (kFWNuDCLModifyJumpNotification). Valid after Build.
+    [[nodiscard]] bool CommitSlots(const uint32_t* indices, uint32_t count, std::string& error);
 
     // ---- RT-safe accessors (no allocation, no locks, no CF) ----
 
-    /// Base of slot `index`'s payload buffer (stride-spaced, writable).
+    /// Base of slot `index`'s payload buffer (stride-spaced, writable;
+    /// shared by both alternates).
     [[nodiscard]] uint8_t* SlotPayload(uint32_t index);
+    /// Length the slot is currently selected to transmit.
     [[nodiscard]] uint32_t SlotBytes(uint32_t index) const;
+    [[nodiscard]] uint32_t AltBytes(uint32_t alt) const { return altBytes_[alt & 1u]; }
 
-    /// Volatile read of the kernel-written timestamp for slot `index`.
-    /// Encoding (proven on both targets): full CYCLE_TIMER --
-    /// seconds[31:25] | cycle[24:12] | offset[11:0], offset cycle-quantized
-    /// to zero. 0 means "not yet written this lap" only if the caller
-    /// zeroes stamps itself; the kernel never writes 0... except at cycle
-    /// wrap, so track progress by CHANGE, not by zero-ness.
-    [[nodiscard]] uint32_t TimestampAt(uint32_t index) const;
+    /// A cell the kernel has not written since InvalidateStamps().
+    static constexpr uint32_t kInvalidStamp = 0xFFFFFFFFu;
+
+    /// Kernel-written timestamp of slot `index`, alternate `alt`: the OHCI
+    /// descriptor timestamp shifted to CYCLE_TIMER position -- cycle in
+    /// [24:12], three seconds bits in [27:25] (wraps every 8 s), bits above
+    /// 27 undefined. Written for every DCL of a group at the group's end,
+    /// including alternates that did not run (those repeat their last
+    /// stamp, or zero): pair it with StatusAt() and a cycle-continuity
+    /// check to tell which alternate ran.
+    [[nodiscard]] uint32_t TimestampAt(uint32_t index, uint32_t alt) const;
+    /// Transfer status behind TimestampAt(): zero if that alternate has not
+    /// run since its status was last collected.
+    [[nodiscard]] uint32_t StatusAt(uint32_t index, uint32_t alt) const;
+    /// Marks both of the slot's stamp cells kInvalidStamp (consumer side of
+    /// the stamp handshake; the kernel rewrites them at the next group end).
+    void InvalidateStamps(uint32_t index);
 
     [[nodiscard]] uint32_t RingSlots() const { return ringSlots_; }
 
@@ -176,8 +186,10 @@ class NuDclTxRing {
     Impl* impl_;
 
     // Mirrored out of Impl so the RT path never touches CF plugin interfaces.
-    volatile uint32_t* timestamps_{nullptr};
+    volatile uint32_t* timestamps_{nullptr}; // [2 * slot + alt]
+    volatile uint32_t* statuses_{nullptr};   // [2 * slot + alt]
     uint8_t* payloadBase_{nullptr};
+    uint32_t altBytes_[2]{0, 0};
     std::size_t payloadStride_{0};
     uint32_t ringSlots_{0};
     uint32_t startGeneration_{0};

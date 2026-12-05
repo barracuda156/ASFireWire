@@ -14,8 +14,8 @@ class RingReshaper : public ISlotReshaper {
     bool SetSlotBytes(uint32_t index, uint32_t bytes) override {
         return ring_.SetSlotBytes(index, bytes);
     }
-    bool NotifyModified(const uint32_t* indices, uint32_t count, std::string& error) override {
-        return ring_.NotifyModified(indices, count, error);
+    bool CommitSlots(const uint32_t* indices, uint32_t count, std::string& error) override {
+        return ring_.CommitSlots(indices, count, error);
     }
 
   private:

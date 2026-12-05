@@ -148,7 +148,7 @@ void ReplayPlanner::Service(ISlotReshaper& ring, uint32_t fillerRefills) {
     }
     if (!pendingIndices_.empty()) {
         std::string error;
-        if (!ring.NotifyModified(pendingIndices_.data(),
+        if (!ring.CommitSlots(pendingIndices_.data(),
                                  static_cast<uint32_t>(pendingIndices_.size()), error)) {
             ++stats_.notifyErrors;
         }

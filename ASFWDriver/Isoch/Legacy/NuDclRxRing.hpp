@@ -7,15 +7,15 @@
 // discipline the TX side proved on hardware, deviating from AVS's
 // UniversalReceiver the same way the TX ring deviates from
 // UniversalTransmitter -- exact-capacity pool, one explicit branch last back
-// to first, per-slot timestamps, group callbacks for liveness only, zero
-// Notify() in steady state, S400 pinned. AVS instead runs a segmented chain
+// to first, per-slot timestamps delivered per group, sparse callbacks for
+// liveness only, zero Notify() in steady state, S400 pinned. AVS instead runs a segmented chain
 // that dead-ends in an overrun DCL and re-links jumps one segment behind the
 // DMA (UniversalReceiver.cpp:1082-1096); the closed receive ring has no
 // overrun condition at all -- the hardware overwrites the oldest slot and a
 // lagging consumer just loses old packets (a counted anomaly, never a stop).
-// NOTE: AVS ships with its NuDCL receive path compiled out
-// (AVCVideoServices.h:118), so this shape is wire-UNPROVEN until the M2.8-B1
-// probe rung passes; that is the rung's whole purpose.
+// AVS ships with its NuDCL receive path compiled out
+// (AVCVideoServices.h:118); this shape was first proven on hardware on
+// 10.6.8/PPC (BUILD_PLAN.md "M2.8-R output").
 //
 // Per-packet capture: every slot receives 4 bytes of isochronous header
 // in-band at the head of its buffer (AllocateReceivePacket headerBytes=4;
@@ -47,13 +47,14 @@ struct NuDclRxRingConfig {
     /// cycles = ringSlots * 125 us).
     uint32_t ringSlots{0};
 
-    /// A liveness callback fires on every groupSlots-th DCL (0 = none).
-    /// The group-end DCL's update list covers its WHOLE group, so a group's
-    /// headers/timestamps are guaranteed updated by the time its callback
-    /// has fired (the documented AVS semantics); per-slot updates may also
-    /// land earlier, as measured on the TX side -- consumers track stamp
-    /// CHANGE and must tolerate either granularity.
+    /// Update group: only each group's last DCL carries an update list
+    /// (the whole group), so the kernel interrupts once per group and a
+    /// group's headers/timestamps land together at its end. Must divide
+    /// ringSlots; 0 = 1 (per packet).
     uint32_t groupSlots{0};
+
+    /// Liveness callback on every Nth group end (0 = none).
+    uint32_t callbackGroups{0};
 
     /// Uniform per-slot payload capacity in bytes (excluding the 4-byte
     /// captured isoch header). Size for the largest packet the talker can

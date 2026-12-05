@@ -154,9 +154,9 @@ bool NuDclRxRing::Build(void* deviceInterface, const NuDclRxRingConfig& config,
         error = "Build: slotCapacityBytes is zero";
         return false;
     }
-    if (config.groupSlots != 0 && (ring % config.groupSlots) != 0) {
-        // Group update lists cover whole groups; a partial tail group would
-        // leave its slots without a guaranteed update before overwrite.
+    const uint32_t group = config.groupSlots != 0 ? config.groupSlots : 1;
+    if ((ring % group) != 0) {
+        // A partial tail group would leave its slots without an update.
         error = "Build: ringSlots must be a multiple of groupSlots";
         return false;
     }
@@ -247,43 +247,25 @@ bool NuDclRxRing::Build(void* deviceInterface, const NuDclRxRingConfig& config,
                 dcl, reinterpret_cast<UInt32*>(const_cast<uint32_t*>(&timestamps_[i])));
         (*impl_->pool)->SetDCLStatusPtr(dcl, const_cast<UInt32*>(&impl_->statuses[i]));
 
-        if (config.groupSlots != 0) {
-            // Group update bags: every slot joins its group's bag; the
-            // group-end DCL carries the bag as its update list AND the
-            // liveness callback, so one callback updates (stamps, statuses,
-            // captured headers) for the whole group -- the documented AVS
-            // semantics (UniversalReceiver.cpp:425-428, segment bag on the
-            // segment-end DCL). Non-end DCLs get an update list of {itself},
-            // the TX twin's proven shape, which on the TX side also yielded
-            // per-slot stamp updates between callbacks; B1 measures which
-            // granularity the receive side actually delivers.
-            if (groupBag == nullptr) {
-                groupBag = CFSetCreateMutable(kCFAllocatorDefault, 0, nullptr);
-            }
+        // Group bags (the AVS segment shape, UniversalReceiver.cpp:425-428):
+        // only the group-end DCL carries an update list -- its whole group --
+        // so only it interrupts.
+        if (groupBag == nullptr) {
+            groupBag = CFSetCreateMutable(kCFAllocatorDefault, 0, nullptr);
+        }
+        if (groupBag != nullptr) {
+            CFSetAddValue(groupBag, dcl);
+        }
+        if (((i + 1) % group) == 0) {
             if (groupBag != nullptr) {
-                CFSetAddValue(groupBag, dcl);
+                // Consumes the reference (IOFireWireLibIsoch.h:954).
+                (*impl_->pool)->SetDCLUpdateList(dcl, groupBag);
+                groupBag = nullptr;
             }
-            const bool groupEnd = ((i + 1) % config.groupSlots) == 0;
-            if (groupEnd) {
-                if (groupBag != nullptr) {
-                    // Consumes the reference (IOFireWireLibIsoch.h:954).
-                    (*impl_->pool)->SetDCLUpdateList(dcl, groupBag);
-                    groupBag = nullptr;
-                }
+            const uint32_t groupNumber = (i + 1) / group;
+            if (config.callbackGroups != 0 && (groupNumber % config.callbackGroups) == 0) {
                 (*impl_->pool)->SetDCLRefcon(dcl, this);
                 (*impl_->pool)->SetDCLCallback(dcl, &NuDclRxRingCallbackThunk);
-            } else {
-                CFMutableSetRef self = CFSetCreateMutable(kCFAllocatorDefault, 1, nullptr);
-                if (self != nullptr) {
-                    CFSetAddValue(self, dcl);
-                    (*impl_->pool)->SetDCLUpdateList(dcl, self);
-                }
-            }
-        } else {
-            CFMutableSetRef self = CFSetCreateMutable(kCFAllocatorDefault, 1, nullptr);
-            if (self != nullptr) {
-                CFSetAddValue(self, dcl);
-                (*impl_->pool)->SetDCLUpdateList(dcl, self);
             }
         }
     }
