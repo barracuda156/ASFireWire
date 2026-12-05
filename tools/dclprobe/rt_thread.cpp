@@ -41,15 +41,11 @@ MachTimebase::MachTimebase() : numer_(1), denom_(1) {
 }
 
 uint64_t MachTimebase::NanosToAbs(uint64_t nanos) const {
-    // nanos * denom / numer, ordered to keep the intermediate in range for the
-    // values this probe uses (periods and run lengths, not epoch timestamps).
-    return (nanos * static_cast<uint64_t>(denom_)) / static_cast<uint64_t>(numer_);
+    return MulDivU64(nanos, denom_, numer_);
 }
 
 int64_t MachTimebase::AbsDeltaToNanos(int64_t deltaAbs) const {
-    // Only ever convert DIFFERENCES, never raw mach_absolute_time() values.
-    // The arithmetic lives in wire_math so it stays under host test -- see
-    // ScaleTimebaseDelta and the PowerPC wrap case in wire_math_test.cpp.
+    // The arithmetic lives in wire_math so it stays under host test.
     return ScaleTimebaseDelta(deltaAbs, numer_, denom_);
 }
 

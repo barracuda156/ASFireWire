@@ -145,12 +145,13 @@ struct TimestampDecodings {
 
 TimestampDecodings DecodeTimestamp(uint32_t raw);
 
-/// Scales a mach timebase INTERVAL to nanoseconds: delta * numer / denom.
-///
-/// Lives here, platform-free, so it can be tested on any host -- it is the
-/// piece where PowerPC's non-1/1 timebase bites. Never pass a raw
-/// mach_absolute_time() value: on PPC numer is ~1e9, so a full timestamp
-/// overflows uint64 in the multiply. Intervals are microseconds-scale and safe.
+/// floor(value * mul / div) with no 64-bit overflow in the intermediate
+/// (div != 0). The 32-bit PowerPC targets have no 128-bit integer type, and
+/// their mach timebase is ~1e9 / ~4e7: a plain multiply wraps after ~444 s.
+uint64_t MulDivU64(uint64_t value, uint32_t mul, uint32_t div);
+
+/// Scales a mach timebase interval to nanoseconds: delta * numer / denom,
+/// exact for any interval length. Platform-free so it is host-tested.
 int64_t ScaleTimebaseDelta(int64_t deltaAbs, uint32_t numer, uint32_t denom);
 
 uint32_t ByteSwap32(uint32_t value);

@@ -292,7 +292,10 @@ int asfw_hal_client_live_map(const asfw_hal_client_t* c, uint64_t now,
         return 0;
     }
     if (!asfw_hal_anchor_read(&ctl->anchor, out)) {
-        return 0;
+        /* The writer was caught mid-publication for every retry: on one
+         * CPU a real-time reader that preempted it can never see it
+         * finish. Not a statement about the daemon. */
+        return -1;
     }
     if (!out->valid || out->htpf <= 0.0) {
         return 0;
@@ -318,7 +321,12 @@ void asfw_hal_zts_reset(asfw_hal_zts_t* z, const asfw_hal_client_t* c, uint32_t 
 void asfw_hal_zts_map(asfw_hal_zts_t* z, const asfw_hal_client_t* c, uint64_t now,
                       struct asfw_hal_anchor_view* out) {
     struct asfw_hal_anchor_view v;
-    if (asfw_hal_client_live_map(c, now, &v)) {
+    int live = asfw_hal_client_live_map(c, now, &v);
+    if (live < 0 && z->last_live) {
+        *out = z->live; /* publication in flight: the previous map still holds */
+        return;
+    }
+    if (live > 0) {
         if (!z->last_live || v.epoch != z->last_epoch) {
             /* A new time line (daemon epoch bump, or back from fallback):
              * the host resynchronizes on the seed change. */
@@ -327,17 +335,24 @@ void asfw_hal_zts_map(asfw_hal_zts_t* z, const asfw_hal_client_t* c, uint64_t no
             z->last_epoch = v.epoch;
         }
         z->last_live = 1;
+        z->live = v;
         *out = v;
         return;
     }
     if (z->last_live || !z->fallback_valid) {
-        /* Free-run on the host clock from where we are, nominal rate --
-         * a NullAudio-style device until the daemon publishes again. */
+        /* Free-run on the host clock at the nominal rate until the daemon
+         * publishes again, continuing the sample numbering in use: from
+         * the last live map, else from the latched zero time stamp. */
         memset(&z->fallback, 0, sizeof(z->fallback));
         z->fallback.valid = 1;
         z->fallback.rate_hz = z->rate;
-        z->fallback.sample = z->have_latched ? (int64_t)z->latched_sample : 0;
-        z->fallback.host = z->have_latched ? z->latched_host : now;
+        if (z->last_live) {
+            z->fallback.sample = z->live.sample;
+            z->fallback.host = z->live.host;
+        } else {
+            z->fallback.sample = z->have_latched ? (int64_t)z->latched_sample : 0;
+            z->fallback.host = z->have_latched ? z->latched_host : now;
+        }
         z->fallback.htpf = z->host_per_second / (double)z->rate;
         z->fallback_valid = 1;
         z->seed += 1;

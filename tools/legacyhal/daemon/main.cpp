@@ -226,6 +226,9 @@ struct Daemon {
     uint32_t recoveries{0};
     uint32_t reconfigures{0};
     double lastHostSample{-1.0};
+    double lastReport{-1e9};
+    uint32_t lastCycleTimerTicks{0}; ///< latest CYCLE_TIMER reading, ticks mod 128 s
+    bool haveCycleTimer{false};
     double leadTicks{0.0};
     uint32_t nominalRate{48000};
     int64_t lastFrame{0};
@@ -312,6 +315,7 @@ void Daemon::OnDeviceInfo(const session::SessionDeviceInfo& info) {
     hostUnwrap.Reset();
     frameUnwrap.Reset();
     lastHostSample = -1.0;
+    haveCycleTimer = false;
     leadTicks = static_cast<double>(info.ringSlots) * asfwhal::kTicksPerCycle +
                 static_cast<double>(info.transferDelayTicks);
 
@@ -355,6 +359,7 @@ void Daemon::OnState(session::SessionState state) {
         hostUnwrap.Reset();
         frameUnwrap.Reset();
         lastHostSample = -1.0;
+        haveCycleTimer = false;
         anchorPrimed = false;
         PublishAnchor(mach_absolute_time(), true);
         break;
@@ -394,7 +399,9 @@ void Daemon::OnMonitor(const session::MonitorInfo& info) {
             const int64_t bracketNs = timebase.AbsDeltaToNanos(static_cast<int64_t>(t1 - t0));
             if (bracketNs >= 0 && bracketNs < 200000) { // > 200 us: a preempted read, skip
                 const uint64_t mid = t0 + (t1 - t0) / 2;
-                const uint64_t ticks = hostUnwrap.Unwrap(asfwhal::CycleTimerToTicks(cycleTime));
+                lastCycleTimerTicks = asfwhal::CycleTimerToTicks(cycleTime);
+                haveCycleTimer = true;
+                const uint64_t ticks = hostUnwrap.Unwrap(lastCycleTimerTicks);
                 clock.SampleHost(HostSeconds(mid), ticks);
                 lastHostSample = nowSeconds;
             }
@@ -404,9 +411,13 @@ void Daemon::OnMonitor(const session::MonitorInfo& info) {
     // -- DLL-b: the TX clock samples the shaper recorded per data packet --
     asfwhal::TxClockSample s;
     while (shaper.ClockSamples().Pop(s)) {
-        const uint64_t ticks = frameUnwrap.Unwrap(s.presentTicks32);
-        clock.SampleFrames(s.frame, ticks);
         lastFrame = s.frame;
+        if (!haveCycleTimer) {
+            continue; // no reference yet to place the 8 s stamp wrap
+        }
+        const uint64_t ticks = frameUnwrap.Unwrap(
+            asfwhal::ExtendStampTicks(s.presentTicksMod8, lastCycleTimerTicks));
+        clock.SampleFrames(s.frame, ticks);
     }
 
     // -- anchor + control page --
@@ -426,6 +437,19 @@ void Daemon::OnMonitor(const session::MonitorInfo& info) {
     ctl->counters.ir_packets = irEngine.Stats().packets_;
     ctl->counters.ir_bad = irEngine.Stats().badPackets_;
     ctl->counters.dll_resets = clock.Resets();
+
+    // Coarse liveness line; every counter but flips/cache is an anomaly.
+    if (info.deviceEnabled && nowSeconds - lastReport >= 5.0) {
+        lastReport = nowSeconds;
+        const bool converged = clock.Converged();
+        std::printf("daemon: replay[%s flips=%u late=%u fallback=%u stale=%u cache=%u/%u "
+                    "drops=%u] clock[%s ppm=%.1f resets=%u] under=%llu\n",
+                    rs.replaying ? "on" : "priming", rs.flips, rs.late, rs.fallback,
+                    rs.stalePlans, planner.CacheCount(), rs.cacheHighWater, rs.cacheDrops,
+                    converged ? "locked" : "converging",
+                    converged ? clock.Derive(leadTicks).ppm : 0.0, clock.Resets(),
+                    static_cast<unsigned long long>(source.UnderrunFrames()));
+    }
 }
 
 } // namespace

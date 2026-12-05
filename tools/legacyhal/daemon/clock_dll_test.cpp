@@ -55,6 +55,26 @@ void TestUnwrap() {
     }
 }
 
+// DCL stamps carry three seconds bits: every true time must come back from
+// its mod-8 s value given a CYCLE_TIMER reading up to ~3.9 s away, across
+// both the 8 s and the 128 s wraps.
+void TestStampExtension() {
+    const uint64_t second = 24576000ull;
+    for (uint64_t trueTicks = 0; trueTicks < 300ull * second; trueTicks += 7919ull * 3072ull) {
+        const uint32_t stamp = MakeCycleTimer(trueTicks) & 0x0FFFF000u;
+        const uint32_t mod8 = asfwhal::StampToTicks(stamp);
+        const uint32_t want = static_cast<uint32_t>(
+            (trueTicks - trueTicks % 3072ull) % asfwhal::kCycleTimerModulusTicks);
+        const int64_t offsets[] = {0, 1000, -1000, static_cast<int64_t>(39 * second / 10),
+                                   -static_cast<int64_t>(39 * second / 10)};
+        for (int64_t off : offsets) {
+            const int64_t modulus = static_cast<int64_t>(asfwhal::kCycleTimerModulusTicks);
+            const int64_t ref = ((static_cast<int64_t>(want) + off) % modulus + modulus) % modulus;
+            CHECK(asfwhal::ExtendStampTicks(mod8, static_cast<uint32_t>(ref)) == want);
+        }
+    }
+}
+
 void TestHostDllTracksPpm() {
     asfwhal::DeviceClock clock;
     clock.Configure(48000, 8);
@@ -130,6 +150,7 @@ void TestDiscontinuityReanchors() {
 
 int main() {
     TestUnwrap();
+    TestStampExtension();
     TestHostDllTracksPpm();
     TestFrameDllAndAnchor();
     TestDiscontinuityReanchors();

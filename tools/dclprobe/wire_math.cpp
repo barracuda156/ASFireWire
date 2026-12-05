@@ -142,6 +142,13 @@ TimestampDecodings DecodeTimestamp(uint32_t raw) {
     return d;
 }
 
+uint64_t MulDivU64(uint64_t value, uint32_t mul, uint32_t div) {
+    // (q * div + r) * mul / div == q * mul + r * mul / div, and r * mul < 2^64.
+    const uint64_t q = value / div;
+    const uint64_t r = value % div;
+    return q * mul + (r * mul) / div;
+}
+
 int64_t ScaleTimebaseDelta(int64_t deltaAbs, uint32_t numer, uint32_t denom) {
     if (denom == 0) {
         return 0;
@@ -149,8 +156,7 @@ int64_t ScaleTimebaseDelta(int64_t deltaAbs, uint32_t numer, uint32_t denom) {
     const bool negative = deltaAbs < 0;
     const uint64_t magnitude =
         negative ? static_cast<uint64_t>(-deltaAbs) : static_cast<uint64_t>(deltaAbs);
-    const uint64_t nanos =
-        (magnitude * static_cast<uint64_t>(numer)) / static_cast<uint64_t>(denom);
+    const uint64_t nanos = MulDivU64(magnitude, numer, denom);
     return negative ? -static_cast<int64_t>(nanos) : static_cast<int64_t>(nanos);
 }
 

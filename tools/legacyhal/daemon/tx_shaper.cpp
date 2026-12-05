@@ -41,6 +41,26 @@ void TxShaper::SegmentStart(ASFW::Isoch::Legacy::NuDclTxRing& ring,
     lastCursor_ = -1;
     clock_.Reset();
     planner_->SegmentStart(bakedBytes);
+    ring_ = &ring;
+    __atomic_store_n(&refills_, 0u, __ATOMIC_RELAXED);
+    refillsSeen_ = 0;
+    refillsTotal_ = 0;
+    // 5 ms period: a lap is 80 ms and the planner leads by half of it.
+    thread_ = std::make_unique<dclprobe::TimeConstraintThread>(timebase_, 5000000ull, 500000ull,
+                                                               5000000ull);
+    if (!thread_->Start(&TxShaper::ServiceTick, this)) {
+        thread_.reset(); // Service() falls back to the caller's thread
+    }
+}
+
+bool TxShaper::ServiceTick(void* context, uint64_t /*nowAbs*/, uint64_t /*deadlineAbs*/) {
+    auto* self = static_cast<TxShaper*>(context);
+    RingReshaper reshaper(*self->ring_);
+    const uint32_t now = __atomic_load_n(&self->refills_, __ATOMIC_RELAXED);
+    self->refillsTotal_ += static_cast<uint32_t>(now - self->refillsSeen_);
+    self->refillsSeen_ = now;
+    self->planner_->Service(reshaper, self->refillsTotal_);
+    return true;
 }
 
 bool TxShaper::NextCycle(uint32_t slot, uint32_t /*absCycle*/, uint32_t* outSytOffset) {
@@ -50,6 +70,10 @@ bool TxShaper::NextCycle(uint32_t slot, uint32_t /*absCycle*/, uint32_t* outSytO
 void TxShaper::Encoded(uint32_t slot, uint32_t absCycle, uint32_t stamp, bool carriesData,
                        uint32_t sytOffset) {
     planner_->Encoded(slot, carriesData);
+    if (absCycle != legacyaudio::AmdtpTxEncoder::kCycleUnknown) {
+        __atomic_store_n(&refills_, __atomic_load_n(&refills_, __ATOMIC_RELAXED) + 1u,
+                         __ATOMIC_RELAXED);
+    }
     if (!carriesData || absCycle == legacyaudio::AmdtpTxEncoder::kCycleUnknown ||
         source_ == nullptr) {
         return;
@@ -62,23 +86,34 @@ void TxShaper::Encoded(uint32_t slot, uint32_t absCycle, uint32_t stamp, bool ca
     }
     lastCursor_ = cursor;
     // Presentation = (cycle just transmitted + ring lap) * 3072 + syt offset
-    // + transfer delay, mod 128 s (compute_syt, amdtp-stream.c:1004-1013,
-    // unfolded to ticks).
-    const uint64_t stampTicks = CycleTimerToTicks(stamp);
-    const uint64_t present = stampTicks + static_cast<uint64_t>(ringSlots_) * kTicksPerCycle +
-                             sytOffset + transferDelayTicks_;
+    // + transfer delay (compute_syt, amdtp-stream.c:1004-1013, unfolded to
+    // ticks), modulo the stamp's 8 s wrap; the run loop extends it.
+    const uint64_t present = static_cast<uint64_t>(StampToTicks(stamp)) +
+                             static_cast<uint64_t>(ringSlots_) * kTicksPerCycle + sytOffset +
+                             transferDelayTicks_;
     TxClockSample s;
     s.frame = cursor - static_cast<int64_t>(framesPerPacket_);
-    s.presentTicks32 = static_cast<uint32_t>(present % kCycleTimerModulusTicks);
+    s.presentTicksMod8 = static_cast<uint32_t>(present % kStampModulusTicks);
     (void)clock_.Push(s);
 }
 
 void TxShaper::Service(ASFW::Isoch::Legacy::NuDclTxRing& ring, uint32_t /*fillerCursor*/,
                        uint32_t fillerRefills) {
+    if (thread_) {
+        return; // the service thread owns the planner
+    }
     RingReshaper reshaper(ring);
     planner_->Service(reshaper, fillerRefills);
 }
 
-void TxShaper::SegmentStop() { planner_->SegmentStop(); }
+void TxShaper::SegmentStop() {
+    if (thread_) {
+        thread_->RequestStop();
+        thread_->Join();
+        thread_.reset();
+    }
+    ring_ = nullptr;
+    planner_->SegmentStop();
+}
 
 } // namespace asfwhal

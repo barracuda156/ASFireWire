@@ -113,7 +113,7 @@ void ReplayPlanner::PlanOne(uint32_t slot) {
                      __ATOMIC_RELAXED);
 }
 
-void ReplayPlanner::Service(ISlotReshaper& ring, uint32_t fillerRefills) {
+void ReplayPlanner::Service(ISlotReshaper& ring, uint64_t fillerRefills) {
     if (!segmentActive_) {
         return;
     }
@@ -126,7 +126,7 @@ void ReplayPlanner::Service(ISlotReshaper& ring, uint32_t fillerRefills) {
     // -- apply: every slot the filler passed since the last call --
     pendingIndices_.clear();
     while (applyCursor_ != fillerRefills) {
-        const uint32_t slot = applyCursor_ % ringSlots;
+        const uint32_t slot = static_cast<uint32_t>(applyCursor_ % ringSlots);
         const uint32_t want = __atomic_load_n(&encodedData_[slot], __ATOMIC_RELAXED) != 0
                                   ? config_.dataBytes
                                   : config_.emptyBytes;
@@ -155,14 +155,14 @@ void ReplayPlanner::Service(ISlotReshaper& ring, uint32_t fillerRefills) {
     }
 
     // -- plan: keep leadSlots_ planned beyond the filler --
-    if (static_cast<int32_t>(planCursor_ - fillerRefills) < 0) {
+    if (planCursor_ < fillerRefills) {
         // The run loop stalled longer than the lead: the filler consumed
         // plan entries left over from a lap ago. Those cycles are gone;
         // consume the device entries they would have replayed so the
         // one-entry-per-cycle relation holds, and resume ahead of the
         // filler. Counted -- a real-time fault on the run loop, not a
         // stream fault.
-        const uint32_t skipped = fillerRefills - planCursor_;
+        const uint32_t skipped = static_cast<uint32_t>(fillerRefills - planCursor_);
         ReplayEntry e;
         for (uint32_t i = 0; i < skipped && cache_.Pop(e); ++i) {
         }
@@ -170,7 +170,7 @@ void ReplayPlanner::Service(ISlotReshaper& ring, uint32_t fillerRefills) {
         planCursor_ = fillerRefills;
     }
     while (planCursor_ - fillerRefills < leadSlots_) {
-        PlanOne(planCursor_ % ringSlots);
+        PlanOne(static_cast<uint32_t>(planCursor_ % ringSlots));
         ++planCursor_;
     }
 }

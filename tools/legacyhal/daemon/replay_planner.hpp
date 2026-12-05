@@ -23,11 +23,12 @@
 // Shapes: a replayed cycle may want a different slot shape (data/empty)
 // than the slot's DCL currently has. The filler encodes the planned shape
 // (ITxPlan::NextCycle) and records it (Encoded); Service() then reshapes
-// the DCLs of every slot the filler passed since the last call (SetSlotBytes
-// + one CommitSlots batch) -- after the DMA passed the slot this lap,
-// before it comes around again. The planner keeps a half-lap lead, so the
-// run loop has ~40 ms (640-slot ring) to apply each lap's changes; a late
-// apply is counted (one wrong-length packet on the wire), never fatal.
+// every slot the filler passed since the last call (SetSlotBytes + one
+// CommitSlots batch: a branch change on the slot's predecessor, never a DCL
+// re-import) -- after the DMA passed the slot this lap, before it comes
+// around again. The planner keeps a half-lap lead, so the run loop has
+// ~40 ms (640-slot ring) to apply each lap's changes; a late apply is
+// counted (one wrong-length packet on the wire), never fatal.
 //
 // Platform-free: the ring operations are abstracted (ISlotReshaper) so the
 // planner runs under `make check` with synthetic device cadences.
@@ -126,14 +127,15 @@ class ReplayPlanner {
 
     // ---- run-loop side ----
     /// `fillerRefills` = absolute refill count (slots the filler has passed
-    /// since the segment's prefill). Applies shapes for passed slots and
-    /// plans ahead.
-    void Service(ISlotReshaper& ring, uint32_t fillerRefills);
+    /// since the segment's prefill; 64-bit -- a 32-bit count wraps after six
+    /// days and 2^32 is not a multiple of the ring length). Applies shapes
+    /// for passed slots and plans ahead.
+    void Service(ISlotReshaper& ring, uint64_t fillerRefills);
 
     [[nodiscard]] const ReplayStats& Stats() const { return stats_; }
     [[nodiscard]] uint32_t CacheCount() const { return cache_.Count(); }
-    [[nodiscard]] uint32_t PlannedAhead(uint32_t fillerRefills) const {
-        return planCursor_ - fillerRefills;
+    [[nodiscard]] uint32_t PlannedAhead(uint64_t fillerRefills) const {
+        return static_cast<uint32_t>(planCursor_ - fillerRefills);
     }
     [[nodiscard]] const Config& GetConfig() const { return config_; }
 
@@ -158,8 +160,8 @@ class ReplayPlanner {
     std::vector<uint32_t> dclBytes_;
     std::vector<uint32_t> pendingIndices_;
 
-    uint32_t planCursor_{0};  ///< absolute refill index planned up to (exclusive)
-    uint32_t applyCursor_{0}; ///< absolute refill index applied up to (exclusive)
+    uint64_t planCursor_{0};  ///< absolute refill index planned up to (exclusive)
+    uint64_t applyCursor_{0}; ///< absolute refill index applied up to (exclusive)
     ReplayStats stats_;
     bool segmentActive_{false};
 };

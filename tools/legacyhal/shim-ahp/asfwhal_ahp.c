@@ -74,7 +74,20 @@ typedef struct {
     AudioBufferList* outputList; /* one buffer, interleaved Float32 */
 } IOProcEntry;
 
-static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+/* Recursive, like HPBase's device mutex: the HAL calls back into the
+ * property handlers on the same thread from inside AudioObjectCreate /
+ * AudioObjectsPublishedAndDied / AudioObjectPropertiesChanged, and a client
+ * may call the device from inside its IOProc. */
+static pthread_mutex_t gLock;
+
+static void InitLock(void) __attribute__((constructor));
+static void InitLock(void) {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&gLock, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
 static PlugInObject* gPlugIn = NULL;
 static AudioObjectID gPlugInID = kAudioObjectUnknown;
 static AudioObjectID gDeviceID = kAudioObjectUnknown;
@@ -355,6 +368,14 @@ static void* IOThreadMain(void* arg) {
         uint64_t wake;
         frames = gBufferFrames;
         nextSample = anchorSample + frameCounter + (Float64)frames;
+        if (nextSample - asfw_hal_sample_for_host(&map, now) > 4.0 * (Float64)frames) {
+            /* The time line moved back under us (a new map numbering):
+             * re-anchor instead of sleeping until it catches up. */
+            ++gOverloads;
+            anchorSample = floor(asfw_hal_sample_for_host(&map, now));
+            frameCounter = 0.0;
+            continue;
+        }
         wake = asfw_hal_host_for_sample(&map, (int64_t)nextSample);
         (void)mach_wait_until(wake);
         if (gEngineStop) break;
@@ -423,9 +444,14 @@ static OSStatus EngineStart(void) {
 static void EngineStop(void) {
     if (!gIOThreadValid) return;
     gEngineStop = 1;
-    pthread_mutex_unlock(&gLock);
-    pthread_join(gIOThread, NULL);
-    pthread_mutex_lock(&gLock);
+    if (pthread_equal(pthread_self(), gIOThread)) {
+        /* Stopped from inside an IOProc: the thread ends after this cycle. */
+        pthread_detach(gIOThread);
+    } else {
+        pthread_mutex_unlock(&gLock);
+        pthread_join(gIOThread, NULL);
+        pthread_mutex_lock(&gLock);
+    }
     gIOThreadValid = false;
     (void)asfw_hal_client_stop_io(gClient);
     Log("IO engine stopped");

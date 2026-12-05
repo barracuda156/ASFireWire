@@ -44,6 +44,7 @@ typedef struct {
     uint32_t last_epoch;
     int fallback_valid;
     struct asfw_hal_anchor_view fallback;
+    struct asfw_hal_anchor_view live; /* last live map (valid while last_live) */
 } asfw_hal_zts_t;
 
 /* ---- lifecycle ---- */
@@ -73,8 +74,9 @@ uint32_t asfw_hal_client_daemon_epoch(const asfw_hal_client_t* c);
 uint64_t asfw_hal_client_now(void);
 double asfw_hal_client_host_per_second(const asfw_hal_client_t* c);
 
-/* The daemon's live anchor if attached, valid and published within the
- * last 2 s; 0 otherwise. */
+/* 1 with the daemon's live anchor if attached, valid and published within
+ * the last 2 s; 0 if there is none; -1 if a publication was in flight for
+ * every retry (transient: keep using the previous map). */
 int asfw_hal_client_live_map(const asfw_hal_client_t* c, uint64_t now,
                              struct asfw_hal_anchor_view* out);
 

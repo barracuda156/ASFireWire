@@ -230,6 +230,18 @@ int main() {
                                      static_cast<int64_t>(deadlineAbs),
                                  numer, denom) == 750000,
               "delta-first conversion survives the wrap");
+
+        // Long intervals (a daemon's uptime): the G4's 1e9/41500882 timebase
+        // wraps a plain 64-bit multiply after ~444 s in both directions.
+        const uint32_t g4Denom = 41500882u;
+        const uint64_t hourAbs = 3600ull * g4Denom;
+        Check(ScaleTimebaseDelta(static_cast<int64_t>(hourAbs), numer, g4Denom) ==
+                  3600ll * 1000000000ll,
+              "one hour of G4 ticks is 3600e9 ns");
+        Check(MulDivU64(3600ull * 1000000000ull, g4Denom, numer) == hourAbs,
+              "3600e9 ns is one hour of G4 ticks");
+        Check(MulDivU64(0xFFFFFFFFFFFFFFFFull, 1u, 1u) == 0xFFFFFFFFFFFFFFFFull,
+              "identity scaling keeps the full range");
     }
 
     std::printf("\n%s (%d failure%s)\n", gFailures == 0 ? "PASS" : "FAIL",

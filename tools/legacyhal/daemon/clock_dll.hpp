@@ -52,6 +52,30 @@ constexpr uint64_t kCycleTimerModulusTicks = 128ull * 24576000ull;
     return seconds * 24576000u + cycles * 3072u + offset;
 }
 
+/// DCL stamps carry only three seconds bits ([27:25]; AppleFWOHCI shifts the
+/// 16-bit OHCI descriptor timestamp into CYCLE_TIMER position), so they wrap
+/// every 8 s. Bits above 27 are undefined.
+constexpr uint32_t kStampModulusTicks = 8u * 24576000u;
+
+[[nodiscard]] constexpr uint32_t StampToTicks(uint32_t stamp) {
+    return ((stamp >> 25) & 0x7u) * 24576000u + ((stamp >> 12) & 0x1FFFu) * 3072u;
+}
+
+/// Extends ticks known modulo 8 s into the 128 s CYCLE_TIMER domain, given a
+/// CYCLE_TIMER reading (in ticks) taken within 4 s of the event.
+[[nodiscard]] constexpr uint32_t ExtendStampTicks(uint32_t ticksMod8, uint32_t referenceTicks) {
+    const int64_t modulus = static_cast<int64_t>(kCycleTimerModulusTicks);
+    const int64_t span = static_cast<int64_t>(kStampModulusTicks);
+    const int64_t ref = static_cast<int64_t>(referenceTicks);
+    int64_t value = ref - (ref % span) + static_cast<int64_t>(ticksMod8 % kStampModulusTicks);
+    if (value - ref > span / 2) {
+        value -= span;
+    } else if (ref - value > span / 2) {
+        value += span;
+    }
+    return static_cast<uint32_t>(((value % modulus) + modulus) % modulus);
+}
+
 /// Unwraps successive 32-bit tick values (mod 128 s) into a monotonic
 /// 64-bit tick count. Samples must arrive less than 64 s apart.
 class TickUnwrapper {
