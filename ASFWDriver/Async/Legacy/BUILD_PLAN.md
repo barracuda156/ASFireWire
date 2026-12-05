@@ -2481,7 +2481,23 @@ Found and fixed on the way:
   length: 2^32 is not a multiple of 640, so after six days of one segment
   the slot mapping would have shifted. They are 64-bit now.
 
-Open after this session: audible confirmation (nobody was listening — every
+- First real players (2026-12-05, user at the console): BlackOmega, which
+  selects its own output device, played through the Weiss. iTunes stayed on
+  the built-in output although the Weiss was selected in Sound preferences.
+  On 10.6 coreaudiod is the HAL master and arbitrates the default device
+  (`AHS_DefaultDeviceManager`; `HALDefaultDevice::SetDefaultDevice` only
+  sends it the UID): it had been running since before the plug-in was
+  installed, so the UID matched nothing in its own device list. After
+  `killall coreaudiod` a default-output client (`afplay`) opens the device.
+  Two plug-in defects came with it: the UID depended on whether the daemon
+  and the device were up when a process loaded the plug-in (now the fixed
+  `ASFW-DICE`), and the device offered itself as default input and as the
+  alert-sound device despite the one-client limit (now default output only).
+
+Open after this session: iTunes itself not yet re-tried by the user; the
+placeholder device stays published when the daemon has no device, so a
+default pointing at it plays into silence instead of falling back to the
+built-in output (wants dynamic publication); audible confirmation (nobody was listening — every
 result above is register/counter evidence); x86_64/10.15 re-proof of the new
 ring shape, and `shim-asp` needs the same look at locks held across host
 calls that deadlocked `shim-ahp`.

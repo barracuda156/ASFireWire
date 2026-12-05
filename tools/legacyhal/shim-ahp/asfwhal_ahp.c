@@ -109,7 +109,11 @@ static UInt32 gBufferFrames = ASFW_AHP_DEFAULT_BUFFER_FRAMES;
 static char gName[64] = "FireWire audio";
 static char gVendor[64] = "ASFW";
 static char gModel[64] = "legacyhal";
-static char gUID[96] = "ASFW-DICE-NODEVICE";
+/* One fixed UID. The default device is arbitrated by coreaudiod, which
+ * matches the UID an application sets against the devices of its own plug-in
+ * instance; a UID that depends on whether the daemon or the device was up
+ * when a process loaded the plug-in never matches across processes. */
+static const char gUID[] = "ASFW-DICE";
 static char gModelUID[128] = "org.asfw.legacyhal:dice";
 
 /* IO engine */
@@ -133,7 +137,6 @@ static CFStringRef MakeCFString(const char* s) { return CFStringCreateWithCStrin
 
 static void RefreshFromDaemon(void) {
     const volatile struct asfw_hal_control* ctl;
-    uint64_t guid;
     if (!asfw_hal_client_attached(gClient)) {
         return;
     }
@@ -155,10 +158,6 @@ static void RefreshFromDaemon(void) {
     asfw_hal_client_name(gClient, ASFW_HAL_NAME_MODEL, gModel, sizeof(gModel));
     if (gName[0] == '\0') {
         strncpy(gName, gModel[0] != '\0' ? gModel : "FireWire audio", sizeof(gName) - 1);
-    }
-    guid = asfw_hal_client_guid(gClient);
-    if (guid != 0) {
-        snprintf(gUID, sizeof(gUID), "ASFW-DICE-%016llX", (unsigned long long)guid);
     }
     snprintf(gModelUID, sizeof(gModelUID), "org.asfw.legacyhal:%s", gModel);
 }
@@ -734,9 +733,15 @@ static OSStatus Device_Get(const AudioObjectPropertyAddress* a, UInt32 qsize, co
         ctl = asfw_hal_client_control(gClient);
         *((UInt32*)out) = (gEngineRunning || (ctl != NULL && ctl->io_active != 0)) ? 1 : 0; *ioSize = sizeof(UInt32); return 0;
     case kAudioDevicePropertyDeviceCanBeDefaultDevice:
-    case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
+        /* Output only: one process at a time can run IO, and a default input
+         * is opened by whatever wants a level meter. */
         if (*ioSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-        *((UInt32*)out) = 1; *ioSize = sizeof(UInt32); return 0;
+        *((UInt32*)out) = a->mScope == kAudioObjectPropertyScopeOutput ? 1 : 0; *ioSize = sizeof(UInt32); return 0;
+    case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
+        /* Never the alert-sound device: coreaudiod playing a beep would take
+         * the single IO slot from the player. */
+        if (*ioSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+        *((UInt32*)out) = 0; *ioSize = sizeof(UInt32); return 0;
     case kAudioDevicePropertyLatency:
         if (*ioSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
         *((UInt32*)out) = a->mScope == kAudioObjectPropertyScopeInput ? gInLatency : gOutLatency; *ioSize = sizeof(UInt32); return 0;

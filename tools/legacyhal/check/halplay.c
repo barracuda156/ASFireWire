@@ -9,6 +9,7 @@
  * 10.6/PPC and with clang on 10.15.
  *
  *   halplay -l
+ *   halplay -D [-d name-or-uid-substring]      make it the default output device
  *   halplay [-d name-or-uid-substring] [-s seconds] [-f hz] [-a amp] [-r rate]
  */
 
@@ -90,6 +91,14 @@ static UInt32 CopyDevices(AudioDeviceID** outList) {
     return size / (UInt32)sizeof(AudioDeviceID);
 }
 
+static AudioDeviceID DefaultOutput(void) {
+    AudioDeviceID dev = 0;
+    UInt32 size = sizeof(dev);
+    (void)GetProp(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice,
+                  SCOPE_GLOBAL, &size, &dev);
+    return dev;
+}
+
 static OSStatus IOProc(AudioDeviceID device, const AudioTimeStamp* now,
                        const AudioBufferList* inputData, const AudioTimeStamp* inputTime,
                        AudioBufferList* outputData, const AudioTimeStamp* outputTime,
@@ -163,6 +172,8 @@ int main(int argc, char** argv) {
     double amp = 0.1;
     double wantRate = 0.0;
     int listOnly = 0;
+    int setDefault = 0;
+    AudioDeviceID defaultOut;
     int i;
     AudioDeviceID* devices = NULL;
     UInt32 count;
@@ -181,6 +192,8 @@ int main(int argc, char** argv) {
     for (i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-l") == 0) {
             listOnly = 1;
+        } else if (strcmp(argv[i], "-D") == 0) {
+            setDefault = 1;
         } else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
             match = argv[++i];
         } else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
@@ -193,14 +206,17 @@ int main(int argc, char** argv) {
             wantRate = atof(argv[++i]);
         } else {
             fprintf(stderr,
-                    "usage: %s -l | [-d substr] [-s seconds] [-f hz] [-a amp] [-r rate]\n",
+                    "usage: %s -l | -D [-d substr] | [-d substr] [-s seconds] [-f hz] [-a amp] "
+                    "[-r rate]\n",
                     argv[0]);
             return 2;
         }
     }
 
     count = CopyDevices(&devices);
-    printf("HAL publishes %u device(s)\n", (unsigned)count);
+    defaultOut = DefaultOutput();
+    printf("HAL publishes %u device(s); default output is id=%u\n", (unsigned)count,
+           (unsigned)defaultOut);
     for (i = 0; i < (int)count; ++i) {
         GetString(devices[i], kAudioObjectPropertyName, name, sizeof(name));
         GetString(devices[i], kAudioDevicePropertyDeviceUID, uid, sizeof(uid));
@@ -221,6 +237,18 @@ int main(int argc, char** argv) {
     if (device == 0) {
         fprintf(stderr, "no device matching \"%s\"\n", match);
         return 1;
+    }
+    if (setDefault) {
+        AudioObjectPropertyAddress addr;
+        addr.mSelector = kAudioHardwarePropertyDefaultOutputDevice;
+        addr.mScope = SCOPE_GLOBAL;
+        addr.mElement = 0;
+        err = AudioObjectSetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL,
+                                         sizeof(device), &device);
+        sleep(1);
+        printf("set default output to id=%u: status %d; default output is now id=%u\n",
+               (unsigned)device, (int)err, (unsigned)DefaultOutput());
+        return err == 0 ? 0 : 1;
     }
 
     if (wantRate > 0.0) {

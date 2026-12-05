@@ -136,8 +136,18 @@ sudo make -C tools/legacyhal install-shim-asp    # /Library/Audio/Plug-Ins/HAL/a
 sudo killall coreaudiod                           # reload the HAL plug-ins
 # 10.6
 sudo make -C tools/legacyhal install-shim-ahp    # /Library/Audio/Plug-Ins/HAL/asfwhal_ahp.plugin
+sudo killall coreaudiod                           # once: see below
 # relaunch the audio app (each process loads the plug-in itself)
 ```
+
+On 10.6 the default output device is arbitrated by coreaudiod, against the
+devices of its own copy of the plug-in. A coreaudiod that was started before
+the plug-in was installed does not know the device: selecting it in Sound
+preferences then has no effect and players that follow the default (iTunes)
+stay on the built-in output. Restart coreaudiod once after installing (launchd
+brings it back), or reboot. The device can be the default output only -- not
+the default input and not the alert-sound device, since one process at a
+time can run IO.
 
 The device appears in Audio MIDI Setup / Sound preferences as the DICE
 nickname (e.g. "INT202"), transport FireWire, 2 in / 2 out, with the six
@@ -155,7 +165,7 @@ tools/legacyhal/check/halplay -r 44100 -s 10          # set the nominal rate fir
 It prints callbacks, buffer size, sample-time discontinuities and the rate
 measured from the output time stamps (expect the device rate within a few
 ppm of nominal). With no daemon reachable the shim still publishes a
-placeholder device ("FireWire audio", UID `ASFW-DICE-NODEVICE`) that runs
+placeholder device ("FireWire audio", same UID `ASFW-DICE`) that runs
 silent on the host clock.
 
 `asfwaudiod --help` lists the knobs (`--ring-slots`, `--out-safety`,
