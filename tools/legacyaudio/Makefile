@@ -63,8 +63,8 @@ AUDIO     = legacyaudio
 # rt_thread.o needs wire_math.o: MachTimebase::AbsDeltaToNanos delegates to
 # dclprobe::ScaleTimebaseDelta, which lives in wire_math.cpp so it stays
 # host-testable (the PPC non-1/1-timebase arithmetic).
-AUDIO_OBJ = main.o audio_session.o amdtp_tx_encoder.o sample_source.o sample_fifo.o \
-            pcm_file.o file_producer.o ir_observer.o rt_thread.o wire_math.o
+AUDIO_OBJ = main.o audio_session.o flip_burn_plan.o amdtp_tx_encoder.o sample_source.o \
+            sample_fifo.o pcm_file.o file_producer.o ir_observer.o rt_thread.o wire_math.o
 
 .PHONY: all check install clean
 
@@ -73,13 +73,19 @@ all: $(AUDIO)
 $(AUDIO): $(AUDIO_OBJ) $(LEGACY_LIB)
 	$(CXX) $(ALL_LDFLAGS) -o $@ $(AUDIO_OBJ) $(LEGACY_LIB) $(ALL_LDLIBS)
 
-main.o: main.cpp audio_session.hpp file_producer.hpp
+RING_HDRS = $(ASFW_ROOT)/ASFWDriver/Isoch/Legacy/NuDclTxRing.hpp \
+            $(ASFW_ROOT)/ASFWDriver/Isoch/Legacy/NuDclRxRing.hpp
+
+main.o: main.cpp audio_session.hpp flip_burn_plan.hpp file_producer.hpp $(RING_HDRS)
+	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
+
+flip_burn_plan.o: flip_burn_plan.cpp flip_burn_plan.hpp audio_session.hpp $(RING_HDRS)
 	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
 
 # The session machinery (M2.8-C split): shared by reference with
 # tools/legacyhal/daemon, which compiles this same file.
 audio_session.o: audio_session.cpp audio_session.hpp amdtp_tx_encoder.hpp sample_source.hpp \
-        sample_fifo.hpp file_producer.hpp ir_observer.hpp ir_sink.hpp
+        sample_fifo.hpp file_producer.hpp ir_observer.hpp ir_sink.hpp $(RING_HDRS)
 	$(CXX) $(ALL_CXXFLAGS) -c -o $@ $<
 
 ir_observer.o: ir_observer.cpp ir_observer.hpp ir_sink.hpp

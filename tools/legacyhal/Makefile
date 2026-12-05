@@ -35,7 +35,7 @@ SUBMAKE_VARS = CXX="$(CXX)" CC="$(CC)" CXXSTD="$(CXXSTD)" CXXFLAGS="$(CXXFLAGS)"
                INSTALL="$(INSTALL)"
 DAEMON_VARS = $(SUBMAKE_VARS) ARCHFLAGS="$(ARCHFLAGS)"
 
-.PHONY: all daemon shim-asp shim-ahp check install-daemon install-shim-asp install-shim-ahp clean
+.PHONY: all daemon shim-asp shim-ahp halplay check install-daemon install-shim-asp install-shim-ahp clean
 
 all: daemon
 
@@ -49,6 +49,11 @@ shim-asp:
 
 shim-ahp:
 	$(MAKE) -C shim-ahp $(SUBMAKE_VARS)
+
+# CoreAudio test client for either shim (system compiler, like the shims).
+halplay: check/halplay
+check/halplay: check/halplay.c
+	$(CC) -O2 -Wall $(ARCHFLAGS) -o $@ $< -framework CoreAudio -framework CoreFoundation -lm
 
 check:
 	$(MAKE) -C daemon check $(DAEMON_VARS)
@@ -66,3 +71,4 @@ clean:
 	$(MAKE) -C daemon clean $(DAEMON_VARS)
 	$(MAKE) -C shim-asp clean $(SUBMAKE_VARS)
 	$(MAKE) -C shim-ahp clean $(SUBMAKE_VARS)
+	rm -f check/halplay

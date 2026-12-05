@@ -118,3 +118,4 @@ __pycache__/
 /tools/legacyhal/daemon/shm_layout_c_test
 /tools/legacyhal/shim-asp/asfwhal_asp.driver/
 /tools/legacyhal/shim-ahp/asfwhal_ahp.plugin/
+/tools/legacyhal/check/halplay

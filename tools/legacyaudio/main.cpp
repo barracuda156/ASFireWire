@@ -12,6 +12,7 @@
 // bus open + scan + audio-candidate selection, one session, exit code.
 
 #include "audio_session.hpp"
+#include "flip_burn_plan.hpp"
 #include "file_producer.hpp"
 
 #include "../../ASFWDriver/Async/Legacy/FireWireLibBusImpl.hpp"
@@ -53,6 +54,7 @@ struct Options {
     unsigned settleSeconds = 2;
     std::vector<std::string> files; ///< empty = the M2.5 test tone
     bool loop = false;
+    bool flipBurn = false;
     session::SessionOptions session;
 };
 
@@ -95,6 +97,12 @@ void PrintUsage(const char* argv0) {
         "                 CIP observations (SYT validity, DBC continuity, packet\n"
         "                 cadence, estimated device rate). Observation only --\n"
         "                 no audio is consumed from the stream yet\n"
+        "  --no-enable    (debug) run the ring and the filler but never arm or\n"
+        "                 enable the device\n"
+        "  --flip-burn    (debug, implies --no-enable) ring burn-down: invert every\n"
+        "                 slot's packet shape on every lap, i.e. re-point every DCL\n"
+        "                 branch once per lap; pass = zero lateFlips / resyncs /\n"
+        "                 commit errors and no force stop\n"
         "  --help\n",
         argv0);
 }
@@ -144,6 +152,11 @@ bool ParseArgs(int argc, char** argv, Options& opts, bool& wantHelp) {
             so.noRecover = true;
         } else if (arg == "--ir-observe") {
             so.irObserve = true;
+        } else if (arg == "--no-enable") {
+            so.noEnable = true;
+        } else if (arg == "--flip-burn") {
+            opts.flipBurn = true;
+            so.noEnable = true;
         } else if (!arg.empty() && arg[0] != '-') {
             opts.files.push_back(arg); // bare path: `legacyaudio side-a.wav`
         } else {
@@ -285,8 +298,19 @@ int main(int argc, char** argv) {
         ranSession = true;
         session::SessionHooks hooks;
         hooks.interrupted = &gInterrupted;
+        legacyaudio::FlipBurnPlan burn;
+        if (opts.flipBurn) {
+            hooks.txPlan = &burn;
+            hooks.monitorPeriodSeconds = 0.005;
+        }
         const session::SessionResult sr = session::RunAudioSession(
             bus, registry, identity, opts.session, fileMode ? &playback : nullptr, hooks);
+        if (opts.flipBurn) {
+            const legacyaudio::FlipBurnPlan::Stats& bs = burn.GetStats();
+            std::printf("  flip burn: flips=%u commitErrors=%u late=%u%s%s\n", bs.flips,
+                        bs.commitErrors, bs.late, bs.lastError.empty() ? "" : " last error: ",
+                        bs.lastError.c_str());
+        }
         if (sr.ok) {
             std::printf("== %s: session completed cleanly ==\n", identity.label.c_str());
         } else {
