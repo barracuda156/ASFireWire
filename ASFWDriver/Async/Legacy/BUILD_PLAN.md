@@ -2347,6 +2347,145 @@ plays, rate-follows-source on a 44.1 k track, yank/replug), then the G5
 with the same ladder. The B1 observation rung stays owed as its own record
 (`legacyaudio --ir-observe`).
 
+## M2.8-R — TX ring reshape after the 2026-11-29 G4 panic (2026-12-05)
+
+**What happened.** The first `asfwaudiod` hardware run (Mac mini G4, 10.6.8,
+IOFireWireFamily 4.0.4 / AppleFWOHCI 4.3.4) panicked the kernel within a
+minute: NULL `fUpdateIterator` in `AppleFWOHCI_SendDCL::interrupt`. The
+replay shaper changed slot lengths with `SetDCLRanges` +
+`Notify(kFWNuDCLModifyNotification)` on a running closed ring. The family
+re-imports the DCL on the caller's thread with no work-loop gate
+(`IOFWUserIsochPort.cpp:1187-1230`); `IOFWDCL::setUpdateList` stores the new
+set before it allocates the iterator (`IOFWDCL.cpp:204-231`), and a
+completion of that DCL inside the window dereferences NULL. AVS never hits
+it: it re-imports only a segment it has unlinked from the DMA path
+(`UniversalTransmitter.cpp:1060-1096`). In a closed ring every DCL is
+reachable, so **`kFWNuDCLModifyNotification` is banned on a started port**;
+`NuDclTxRing` no longer has a call that issues it.
+
+**Kernel facts this design rests on** (read from the 4.3.4/4.0.4 PPC
+binaries on the G4 and the family source; AppleFWOHCI is closed source):
+
+- `DCLProgram::notify(kFWNuDCLModifyJumpNotification)` takes the gate and
+  calls `link()` per DCL. `SendDCL::link` removes the DCL from its old
+  successor's predecessor table (4 entries per DCL), stores one
+  branch-address word in the last descriptor, and registers with the new
+  successor. No allocation, no recompile. The family side is `setBranch`
+  only (`IOFWUserIsochPort.cpp:1235-1293`), at most 64 DCLs per call.
+- `SendDCL::compile` sets the interrupt bits and joins the program's
+  needs-interrupt array iff the DCL has a callback, an update list, a skip
+  callback or a skip branch. A DCL with only a timestamp/status pointer
+  gets status-update descriptors and never interrupts.
+- `handleInterrupt` first calls `checkForInterrupt` on every entry of that
+  array (latch + clear the descriptor status), then walks from the DCL
+  after the last handled one, following current branches, to the next
+  latched entry; entries the walk misses are picked up by a full scan.
+- `SendDCL::update` writes the stamp from the latched status, or — for a
+  DCL outside the array — from the live descriptor status. The stamp is
+  the 16-bit OHCI timestamp shifted left 12: cycle in [24:12], **three**
+  seconds bits in [27:25] (8 s wrap, not 128 s), bits above 27 undefined.
+  A DCL that did not run rewrites its previous stamp (or zero, with zero
+  status).
+- `ReceiveDCL::update` byte-swaps the captured isoch header in place on
+  every call, so an RX DCL must be updated exactly once per packet.
+
+**Shape (one shape for the tool and the daemon).**
+
+1. Two fixed send DCLs per slot — alternate 0 (empty length) and alternate
+   1 (data length) — over one slot buffer, each with its own stamp and
+   status cell. Every branch explicit: both alternates of slot *i* lead to
+   the selected alternate of slot *i+1*. Selected alternates are allocated
+   first so the program starts on slot 0's baked shape.
+2. A slot changes length only by re-pointing its predecessor's two
+   alternates (`SetSlotBytes` + `CommitSlots` →
+   `kFWNuDCLModifyJumpNotification`, 16 slots per call). No DCL is
+   re-imported after Build, so `setUpdateList` is unreachable at run time.
+3. Update lists only on the two alternates of each group-end slot (the
+   whole group, both alternates): one interrupt and one stamp batch per
+   group (TX 8 slots = 1 ms, RX 16 = 2 ms) instead of one per packet, and
+   an array of 2·ring/group entries instead of one per DCL. On the G4 the
+   old shape cost about 9 M `checkForInterrupt` calls per second in duplex.
+   Liveness callbacks are sparse (`callbackGroups`).
+4. RX ring: only the group-end DCL carries an update list (was: every DCL
+   `{itself}` plus the group bag, which double-swapped the captured header).
+5. Filler stamp handshake: at refill the filler invalidates both of the
+   slot's stamp cells; the slot is examined again once the planned
+   alternate's cell is valid (the group was updated this lap — the twin's
+   cell alone is not proof, a preempted group update can write it after
+   the invalidation), and among cells with nonzero status cycle continuity
+   (expected = previous + 1) picks the alternate that ran. A fresh stamp on the non-planned alternate is a
+   late flip (counted); a persistent implausible stamp re-seeds continuity
+   (counted). Clean runs print none of `lateFlips`/`cycleBreaks`/`resyncs`.
+6. The daemon's TX clock feed extends the 8 s stamp into the 128 s
+   CYCLE_TIMER domain against the latest `GetCycleTime` reading.
+
+A late commit still sends one packet at the old length (a wire glitch,
+counted), never a kernel fault. The replay planner is unchanged: it replays
+the device cadence verbatim; a cadence slip re-points about half the ring
+within one lap, which is cheap now that a flip is a branch store.
+
+**Burn-down:** `legacyaudio --flip-burn` inverts every slot on every lap
+with the device disabled (8000 flips/s). Bar: minutes without panic or
+force stop, `lateFlips=0 resyncs=0 commitErrors=0`.
+
+### M2.8-R output — G4 rungs (2026-12-05, Mac mini G4 10.6.8 + Weiss INT202)
+
+All on the 1.42 GHz single-CPU G4, FW400, INT202 as bus root / cycle master.
+
+| Run | Result |
+|---|---|
+| `legacyaudio --seconds 20` (tone, ARX1, 64-slot ring) | LOCKED 48 k, `lock[ARX1] slip[none]`, 8021 refills/s, stamp anomalies 0 |
+| `legacyaudio --flip-burn --seconds 30` (64 slots, 8 ms lap) | 239 936 flips, no panic, no force stop, `commitErrors=0`; 256 late flips — the 8 ms lap leaves ~1 ms of margin under a 5 ms service loop; all detected, filler never stalled |
+| `legacyaudio --rate 44100 --flip-burn --seconds 60` (640 slots) | 480 712 flips, `lateFlips=0 cycleBreaks=0 resyncs=0 commitErrors=0 late=0` |
+| same, `--seconds 600` (the burn-down bar) | 4 800 680 flips, `lateFlips=0 cycleBreaks=0 resyncs=0 commitErrors=0 late=0`, no force stop, RT wake lateness p99 14 µs / max 51 µs |
+| `legacyaudio --ir-observe --seconds 30` (**the owed B1 rung**) | 8021 pkts/s, data/empty 3:1, `bad=0 wrongDbs=0 dbcBreaks=0`, SYT valid on every data packet (`syt=180480/0`) → replay-SYT stands; est 47 98x–48 01x Hz |
+| `asfwaudiod --no-control --once --tone` 45 s (the configuration that panicked) | replay on after priming (322 flips at the switch), `late=0 fallback=0`, stamp anomalies 0, clean teardown |
+| `asfwaudiod --no-control --once` 50 s | clock DLL locked, device −8.7 ppm vs host, no reset across six 8 s stamp wraps |
+| daemon (launchd job, root) + `asfwhal_ahp.plugin` + `halplay` | HAL publishes "Weiss INT202"; 10 s IOProc: 937 callbacks × 512 frames, 0 discontinuities, 47 999.6 Hz measured; rate 48 k → 44.1 k → 48 k through `kAudioDevicePropertyNominalSampleRate` (client measured 44 099.70 Hz); at 44.1 k the planner flips ~14 slots/s tracking the device clock, `late=0`, `lateFlips=0` |
+| same chain, soak: 330 s at 48 k then 330 s at 44.1 k in one daemon run (final tree) | 0 discontinuities at either rate, client-measured 47 999.57 / 44 099.69 Hz, 512-frame buffers; daemon at 44.1 k: 4850 flips, `late=0 stale=0 lateFlips=0 cycleBreaks=0 resyncs=0`, clock −6.9 ppm, no DLL reset after start-up |
+
+Found and fixed on the way:
+
+- `asfwhal_ahp` deadlocked at load: it held a plain mutex across
+  `AudioObjectCreate`, and the HAL calls the property handlers back on the
+  same thread. The lock is recursive now (HPBase's device-mutex shape), and
+  `EngineStop` no longer joins its own thread.
+- The RT policy line read REFUSED on the single-CPU box because it was
+  printed before the thread had run; it is reported after the first lap.
+- DCL stamps wrap every 8 s (three seconds bits), not 128 s; the daemon's
+  frame DLL would have re-anchored every wrap.
+- First 330 s soak at 44.1 k: the client's IOProc stopped after ~100 s and
+  `AudioDeviceStop` hung. The anchor seqlock reader gives up after 32
+  retries; on one CPU a real-time reader that preempted the writer
+  mid-publication can never see it finish, the client library read that as
+  "daemon gone" and fell back to a host-clock map numbered from sample 0,
+  and the IO thread slept toward a sample ~100 s away. Now: a failed read
+  keeps the previous live map, the fallback map continues the live
+  numbering, and the IO thread re-anchors instead of sleeping when the
+  time line moves back.
+- Same soak: the session's run loop stalls ~125 ms every few minutes (most
+  likely a heartbeat register read riding a 1394 split timeout); at 44.1 k,
+  where the planner flips ~14 slots/s, one commit landed late
+  (`lateFlips=1`: one wrong-length packet). The planner is now serviced
+  from the shaper's own time-constraint thread (5 ms period), off the run
+  loop.
+
+- Both 44.1 k soaks broke at the same instant, 444 s after daemon start:
+  `MachTimebase` scaled with a plain 64-bit multiply, and on the G4's
+  1e9/41500882 timebase `ns * denom` wraps 2^64 at 444 s, so the published
+  anchor's host time (and the daemon's own host seconds) jumped. Scaling is
+  now `MulDivU64` (exact, no 128-bit type needed on ppc32), host-tested
+  with an hour of G4 ticks. The seqlock fallback above was a real hole but
+  not this trigger.
+- The planner's refill cursors were 32-bit and reduced modulo the ring
+  length: 2^32 is not a multiple of 640, so after six days of one segment
+  the slot mapping would have shifted. They are 64-bit now.
+
+Open after this session: audible confirmation (nobody was listening — every
+result above is register/counter evidence); x86_64/10.15 re-proof of the new
+ring shape, and `shim-asp` needs the same look at locks held across host
+calls that deadlocked `shim-ahp`.
+
 ## Ground Rules for Sonnet sessions
 
 1. Work only tasks tagged [SONNET]; read this whole file first.

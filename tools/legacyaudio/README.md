@@ -294,9 +294,10 @@ exactly what the pre-default-flip 44.1 kHz beep run looked like.
   lesson), `device enabled -- streaming ...`.
 - Every 2 s: `t=Ns refills=... callbacks=... forceStops=... gen=... status=LOCKED/UNLOCKED NNNNHz ext=lock[...] slip[...]`,
   plus `fifo=readable/capacity under=N` in file mode.
-  Steady state: `refills` tracks the cycle rate (≈8000/s), `callbacks` tracks
-  the ring's group-boundary count (ring/groupSlots × cycle rate), `forceStops`
-  and slip bits stay 0, `fifo` sits near capacity and `under` stays 0 —
+  Steady state: `refills` tracks the cycle rate (≈8000/s), `callbacks` is a
+  sparse liveness count (125/s), `forceStops` and slip bits stay 0, no
+  `tx[lateFlips=... cycleBreaks=... resyncs=...]` group appears (it prints
+  only when a stamp anomaly was counted), `fifo` sits near capacity and `under` stays 0 —
   anything else means the stream isn't healthy. A `fifo` figure that sags
   toward zero is the producer losing the race, which is the one thing that
   turns into audible silence.

@@ -26,7 +26,7 @@ built). Everything below is wiring for those decisions.
                         │   proven M2.5-M2.8-B1 session with daemon hooks)
                         ├── replay_planner + tx_shaper   (decision 3: TX cadence
                         │   replayed from the device's own TX stream, slots
-                        │   reshaped via SetDCLRanges + Notify(modify))
+                        │   switched by DCL branch changes, never re-import)
                         ├── ir_engine   (device TX -> replay cache, capture)
                         ├── clock_dll   (decision 6: FFADO-form DLLs -> anchors)
                         └── control_server + shm_plane (decisions 7-8)
@@ -58,12 +58,14 @@ built). Everything below is wiring for those decisions.
   `(syt_offset, data_blocks)` (SYT rebased exactly like Linux's
   `compute_syt_offset`); once the cache holds a ring lap's worth the host
   replays that cadence verbatim as its own transmit sequence. A replayed
-  cycle that wants a different slot shape than the baked ring has gets its
-  DCL reshaped from the run-loop thread (`NuDclTxRing::SetSlotBytes` +
-  `NotifyModified`, Apple's own UniversalTransmitter idiom) after the DMA
-  passed the slot and half a lap before it comes around again. Until primed
-  the proven ideal cadence runs, so a broken modify path degrades to the
-  M2.5 behavior instead of silence.
+  cycle that wants a different slot shape than the ring currently has is
+  switched from the run-loop thread (`NuDclTxRing::SetSlotBytes` +
+  `CommitSlots`): every slot has two fixed DCLs, one per packet length, and
+  the switch only re-points the predecessor's branch
+  (`kFWNuDCLModifyJumpNotification`) after the DMA passed the slot and half
+  a lap before it comes around again. A DCL is never re-imported on a
+  running port -- that panics the kernel (BUILD_PLAN.md "M2.8-R"). Until
+  primed the ideal cadence runs.
 * **The HAL clock is two FFADO-form DLLs (decision 6):** host↔bus ticks from
   `GetCycleTime` + `mach_absolute_time` pairs every 200 ms; frames↔ticks
   from the presentation time of every data packet the daemon sends. Their
@@ -140,6 +142,21 @@ sudo make -C tools/legacyhal install-shim-ahp    # /Library/Audio/Plug-Ins/HAL/a
 The device appears in Audio MIDI Setup / Sound preferences as the DICE
 nickname (e.g. "INT202"), transport FireWire, 2 in / 2 out, with the six
 INT202 rates. Select it as the output device and play anything.
+
+Check without a player (`check/halplay.c`, built with the system compiler):
+
+```sh
+make -C tools/legacyhal halplay CC=/usr/bin/gcc-4.2   # 10.15: plain `make -C tools/legacyhal halplay`
+tools/legacyhal/check/halplay -l                      # devices the HAL publishes in this process
+tools/legacyhal/check/halplay -s 10                   # 10 s sine through the ASFW device's IOProc
+tools/legacyhal/check/halplay -r 44100 -s 10          # set the nominal rate first
+```
+
+It prints callbacks, buffer size, sample-time discontinuities and the rate
+measured from the output time stamps (expect the device rate within a few
+ppm of nominal). With no daemon reachable the shim still publishes a
+placeholder device ("FireWire audio", UID `ASFW-DICE-NODEVICE`) that runs
+silent on the host clock.
 
 `asfwaudiod --help` lists the knobs (`--ring-slots`, `--out-safety`,
 `--in-lead`, `--tone` for a daemon-internal tone that bypasses the shim,
