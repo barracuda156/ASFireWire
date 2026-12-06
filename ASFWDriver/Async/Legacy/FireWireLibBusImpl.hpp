@@ -63,10 +63,10 @@ class FireWireLibBusImpl final : public IFireWireBus, public IInboundAddressSpac
     /// recovery / hot-plug). Forwarded from the existing IOKit matching
     /// notifications, so callbacks fire on the Open() run-loop thread and
     /// outside the backend's lock; either may be empty. An "arrival" fires
-    /// when a matched device gained a session (or was noted unopenable), a
-    /// "departure" when a tracked device terminated. Carries no payload:
-    /// consumers re-scan (the registry route is stale after any generation
-    /// bump regardless). Cleared by Close().
+    /// when a device on the bound bus is first seen, a "departure" when a
+    /// tracked device terminated. Carries no payload: consumers re-scan (the
+    /// registry route is stale after any generation bump regardless).
+    /// Cleared by Close().
     void SetBusEventObserver(std::function<void()> onArrival,
                              std::function<void()> onDeparture);
 
@@ -78,6 +78,19 @@ class FireWireLibBusImpl final : public IFireWireBus, public IInboundAddressSpac
     /// production OHCI stack derives nodes from Self-ID topology, which
     /// this backend deliberately has no access to.
     [[nodiscard]] std::vector<uint8_t> DiscoveredRemoteNodes() const;
+
+    /// Hold the device with this GUID through its own exclusive
+    /// IOFireWireLib session until ReleaseDeviceSession(), Close() or its
+    /// removal. Discovery never opens a device; only a caller that is about
+    /// to drive one claims it. Refused for a device with an SBP-2 unit
+    /// (the system's storage driver needs it), and fails when another
+    /// client holds the device. Ops on a node without a held session use
+    /// absolute addressing, so false is not fatal. Idempotent.
+    [[nodiscard]] bool AcquireDeviceSession(uint64_t guid);
+
+    /// Close the session AcquireDeviceSession() opened for this GUID, if
+    /// any. Ops on the device continue over absolute addressing.
+    void ReleaseDeviceSession(uint64_t guid);
 
     /// The local node's IOFireWireLibDeviceRef, returned as void* because
     /// Apple types can't appear in this header. Borrowed, valid between
@@ -122,6 +135,23 @@ class FireWireLibBusImpl final : public IFireWireBus, public IInboundAddressSpac
 
   private:
     std::unique_ptr<Impl> impl_;
+};
+
+/// AcquireDeviceSession() for one scope, ReleaseDeviceSession() at its end.
+/// Re-acquiring inside the scope (after a replug the device is a new nub)
+/// is fine: the release is by GUID.
+class ScopedDeviceSession {
+  public:
+    ScopedDeviceSession(FireWireLibBusImpl& bus, uint64_t guid) : bus_(bus), guid_(guid) {
+        (void)bus_.AcquireDeviceSession(guid_);
+    }
+    ~ScopedDeviceSession() { bus_.ReleaseDeviceSession(guid_); }
+    ScopedDeviceSession(const ScopedDeviceSession&) = delete;
+    ScopedDeviceSession& operator=(const ScopedDeviceSession&) = delete;
+
+  private:
+    FireWireLibBusImpl& bus_;
+    uint64_t guid_;
 };
 
 } // namespace ASFW::Async::Legacy

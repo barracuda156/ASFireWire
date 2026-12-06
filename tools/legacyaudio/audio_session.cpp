@@ -50,6 +50,7 @@
 #include <optional>
 
 using ASFW::Async::Legacy::FireWireLibBusImpl;
+using ASFW::Async::Legacy::ScopedDeviceSession;
 using ASFW::Async::InboundAddressSpace;
 using ASFW::Async::InboundWrite;
 using ASFW::Isoch::Legacy::NuDclRxRing;
@@ -669,6 +670,8 @@ bool RescanAndRoute(FireWireLibBusImpl& bus, Discovery::DeviceRegistry& registry
     if (!routeOpt || !*routeOpt) {
         return false;
     }
+    // A replug brings a new device nub; the session's hold is by GUID.
+    (void)bus.AcquireDeviceSession(guid);
     io.emplace(bus, bus, registry, *routeOpt);
     return true;
 }
@@ -1212,6 +1215,7 @@ SessionResult RunAudioSession(FireWireLibBusImpl& bus, Discovery::DeviceRegistry
         result.failure = "no live route";
         return result;
     }
+    const ScopedDeviceSession hold(bus, guid);
     // Rebound by RescanAndRoute after every bus reset / replug: the route
     // token is permanently stale once the generation bumps.
     std::optional<Ports::ProtocolRegisterIO> io;

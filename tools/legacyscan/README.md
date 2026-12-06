@@ -70,24 +70,17 @@ empty). See `main.cpp`'s header comment for the full trace.
 
 ## Driver-owned devices
 
-A device already claimed by an in-kernel driver — the common case being a
-mounted SBP-2 disk enclosure the legacy OS's own storage stack is actively
-using — refuses `legacyscan`'s exclusive `NodeSession::Open()`. That's
-expected, not an error: `legacyscan` still scans it. When this happens the
-backend logs
-
-```
-[FireWireLibBus] node N: exclusive open refused (...); will scan via absolute addressing
-```
-
-and falls back to absolute-addressed commands (`FWAddress.nodeID` +
-`device=0`) issued on the local session instead of a per-device one — no
-open, no disturbance to the driver that owns the device. This path is
-runtime-verified end-to-end on both targets against real SBP-2 storage
+`legacyscan` opens no remote device. Since 2026-12-06 the backend never
+opens a device on discovery; every read goes out as an absolute-addressed
+command (`FWAddress.nodeID` + `device=0`) on the local session, which needs
+no open of the target. A device the system's own drivers use (the common
+case: a mounted SBP-2 disk enclosure) is scanned without being disturbed,
+and the kernel no longer logs `couldn't open provider` for it. This read
+path was runtime-verified end-to-end on both targets against real SBP-2
 enclosures (a LaCie 4big Quadra RAID and a WD My Book on 10.15/x86_64, an
-Oxford-chipset "FirePen" enclosure on 10.6/PPC) — see
-`ASFWDriver/Async/Legacy/README.md`'s "Runtime-verified" section, the E2
-addendum entries, for the full trail.
+Oxford-chipset "FirePen" enclosure on 10.6/PPC) when it was still the
+fallback for refused opens; see `ASFWDriver/Async/Legacy/README.md`, the E2
+addendum entries and "No device opens on discovery".
 
 ## Multi-controller behavior
 

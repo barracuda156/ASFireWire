@@ -113,6 +113,57 @@ const CFStringRef kNodeIDPropertyName = CFSTR("FireWire Node ID");
     return ok;
 }
 
+const CFStringRef kGuidPropertyName = CFSTR("GUID");
+const CFStringRef kUnitSpecIdPropertyName = CFSTR("Unit_Spec_ID");
+const CFStringRef kUnitSwVersionPropertyName = CFSTR("Unit_SW_Version");
+
+constexpr uint32_t kSbp2UnitSpecId = 0x00609Eu;
+constexpr uint32_t kSbp2UnitSwVersion = 0x010483u;
+
+[[nodiscard]] bool ReadNumberProperty(io_registry_entry_t entry, CFStringRef name,
+                                      CFNumberType type, void* out) {
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(entry, name, kCFAllocatorDefault, 0);
+    if (prop == nullptr) {
+        return false;
+    }
+    const bool ok = CFGetTypeID(prop) == CFNumberGetTypeID() &&
+                    CFNumberGetValue(static_cast<CFNumberRef>(prop), type, out);
+    CFRelease(prop);
+    return ok;
+}
+
+[[nodiscard]] bool ReadGuid(io_service_t device, uint64_t& outGuid) {
+    SInt64 raw = 0;
+    if (!ReadNumberProperty(device, kGuidPropertyName, kCFNumberSInt64Type, &raw)) {
+        return false;
+    }
+    outGuid = static_cast<uint64_t>(raw);
+    return true;
+}
+
+[[nodiscard]] bool CarriesSbp2Unit(io_service_t device) {
+    io_iterator_t iter = IO_OBJECT_NULL;
+    if (IORegistryEntryGetChildIterator(device, kIOServicePlane, &iter) != KERN_SUCCESS) {
+        return false;
+    }
+    bool found = false;
+    io_registry_entry_t child = IO_OBJECT_NULL;
+    while (!found && (child = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+        SInt32 spec = 0;
+        SInt32 version = 0;
+        if (IOObjectConformsTo(child, "IOFireWireUnit") &&
+            ReadNumberProperty(child, kUnitSpecIdPropertyName, kCFNumberSInt32Type, &spec) &&
+            ReadNumberProperty(child, kUnitSwVersionPropertyName, kCFNumberSInt32Type,
+                               &version)) {
+            found = (static_cast<uint32_t>(spec) & 0xFFFFFFu) == kSbp2UnitSpecId &&
+                    (static_cast<uint32_t>(version) & 0xFFFFFFu) == kSbp2UnitSwVersion;
+        }
+        IOObjectRelease(child);
+    }
+    IOObjectRelease(iter);
+    return found;
+}
+
 /// IOService-plane parent of a FireWire node service. Both IOFireWireLocalNode
 /// and every IOFireWireDevice attach directly to their bus's
 /// IOFireWireController (IOFireWireFamily.kmodproj/IOFireWireController.cpp:
@@ -256,6 +307,29 @@ struct NodeSession {
     }
 };
 
+/// One IOFireWireDevice on the bound bus. Tracked from its first-match
+/// notification until it terminates, never opened by that tracking: the
+/// exclusive session exists only between AcquireDeviceSession() and
+/// ReleaseDeviceSession() (or removal). Ops on a device without a session
+/// use absolute addressing on the local session.
+struct RemoteDevice {
+    explicit RemoteDevice(io_service_t inService) : service(inService) {
+        IOObjectRetain(service);
+        hasGuid = ReadGuid(service, guid);
+    }
+    ~RemoteDevice() {
+        session.reset();
+        IOObjectRelease(service);
+    }
+    RemoteDevice(const RemoteDevice&) = delete;
+    RemoteDevice& operator=(const RemoteDevice&) = delete;
+
+    io_service_t service{IO_OBJECT_NULL};
+    uint64_t guid{0};
+    bool hasGuid{false};
+    std::unique_ptr<NodeSession> session;
+};
+
 // ------------------------------------------------------- inbound address space
 
 namespace {
@@ -325,15 +399,10 @@ extern "C" UInt32 InboundWriteThunk(IOFireWireLibPseudoAddressSpaceRef addressSp
 
 struct FireWireLibBusImpl::Impl {
     NodeSession local;
-    std::unordered_map<uint8_t, NodeSession> remotes; // key: 6-bit node number
 
-    /// Bound-bus IOFireWireDevices whose exclusive Open() failed -- typically
-    /// because an in-kernel driver owns them (E2 addendum: an SBP-2 HDD in
-    /// active use by the OS storage stack). Retained services, mutex-guarded.
-    /// These nodes are still real and still scannable: ops fall back to
-    /// absolute-addressed commands on the *local* session, which need no open
-    /// of the target (see the fallback comment in ReadBlock).
-    std::vector<io_service_t> unopenedDevices;
+    /// Every IOFireWireDevice on the bound bus, mutex-guarded. unique_ptr:
+    /// the NodeSession* that ResolveRemoteSession() hands out must not move.
+    std::vector<std::unique_ptr<RemoteDevice>> devices;
 
     /// IOService-plane parent (the IOFireWireController) of the bound local
     /// node, retained. All remote-device discovery/resolution is scoped to
@@ -403,36 +472,14 @@ struct FireWireLibBusImpl::Impl {
 
     // ---------------------------------------------------------- node lookup
 
-    /// Record a bound-bus device whose exclusive open failed. Caller need
-    /// not hold the mutex. Returns true when newly recorded (false = already
-    /// known), so the caller can log the anomaly exactly once per device.
-    bool NoteUnopenable(io_service_t service) {
-        std::lock_guard<std::mutex> lock(mutex);
-        for (io_service_t known : unopenedDevices) {
-            if (IOObjectIsEqualTo(known, service)) {
-                return false;
+    /// Caller holds `mutex`.
+    [[nodiscard]] RemoteDevice* FindDevice(io_service_t service) {
+        for (auto& dev : devices) {
+            if (IOObjectIsEqualTo(dev->service, service)) {
+                return dev.get();
             }
         }
-        IOObjectRetain(service);
-        unopenedDevices.push_back(service);
-        return true;
-    }
-
-    /// True when `node6` is the *current* node number of a known-unopenable
-    /// device. Lets ops skip a doomed registry-scan + re-open attempt per
-    /// call and go straight to the absolute-addressing fallback. No retry
-    /// path: a device an in-kernel driver owns stays owned for the life of
-    /// a scan-tool process, and a wrongly-sticky entry only costs falling
-    /// back to absolute reads, which work regardless.
-    bool IsKnownUnopenable(uint8_t node6) {
-        std::lock_guard<std::mutex> lock(mutex);
-        for (io_service_t known : unopenedDevices) {
-            uint8_t current = 0;
-            if (ReadNodeNumber(known, current) && current == node6) {
-                return true;
-            }
-        }
-        return false;
+        return nullptr;
     }
 
     /// True when `candidate` (an IOFireWireDevice) sits on the same
@@ -450,119 +497,20 @@ struct FireWireLibBusImpl::Impl {
         return same;
     }
 
-    /// Primary path is the matching-notification watcher below, which keeps
-    /// `remotes` populated as devices appear. This is the fallback for a node
-    /// requested before its notification has been drained -- real Config-ROM
-    /// scanning right after a bus reset can race that queue. Returns nullptr
-    /// if no IOFireWireDevice with this node number can be found at all.
+    /// The held session of the device currently at `node`, or nullptr (the
+    /// caller then uses absolute addressing). Never opens anything. Matching
+    /// by the live node number follows renumbering; a suspended device has
+    /// none (ReadNodeNumber) and is never routed through its session.
     NodeSession* ResolveRemoteSession(FW::NodeId node) {
         const uint8_t node6 = static_cast<uint8_t>(node.value & 0x3Fu);
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            auto it = remotes.find(node6);
-            if (it != remotes.end() && it->second.opened) {
-                // Validate the hit: keys are node numbers captured at
-                // discovery time, and a bus reset since then can renumber
-                // (worst case, two devices *swap* numbers -- a raw key match
-                // would then return the wrong device). Re-read the session's
-                // current number; on mismatch fall through to the registry
-                // scan, which resolves by fresh numbers and re-keys.
-                uint8_t current = node6;
-                if (it->second.service == IO_OBJECT_NULL) {
-                    return &it->second;
-                }
-                if (ReadNodeNumber(it->second.service, current)) {
-                    if (current == node6) {
-                        return &it->second;
-                    }
-                    std::fprintf(stderr,
-                                 "[FireWireLibBus] stale session key %u (device now node %u);"
-                                 " re-resolving\n",
-                                 node6, current);
-                } else {
-                    // Suspended/removed since discovery (kFWBadNodeID marker
-                    // -- see ReadNodeNumber). Do NOT return this session:
-                    // submits against a suspended device error-complete
-                    // in-kernel and can hit IOFireWireLib's latent
-                    // CFRelease-on-status crash. Falling through leaves the
-                    // registry scan empty-handed (the candidate check fails
-                    // the same way), so the caller takes the absolute
-                    // fallback -- an on-wire request that error-completes
-                    // cleanly (E2-exercised path) instead of a doomed
-                    // in-kernel completion.
-                    std::fprintf(stderr,
-                                 "[FireWireLibBus] session for node %u is suspended/removed;"
-                                 " not routing ops through it\n",
-                                 node6);
-                }
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto& dev : devices) {
+            uint8_t current = 0;
+            if (dev->session != nullptr && ReadNodeNumber(dev->service, current) &&
+                current == node6) {
+                return dev->session.get();
             }
         }
-
-        // Known-unopenable node: skip the doomed registry-scan + re-open per
-        // op and let the caller take the absolute-addressing fallback.
-        if (IsKnownUnopenable(node6)) {
-            return nullptr;
-        }
-
-        CFMutableDictionaryRef matching = IOServiceMatching("IOFireWireDevice");
-        if (matching == nullptr) {
-            return nullptr;
-        }
-        io_iterator_t iter = IO_OBJECT_NULL;
-        if (IOServiceGetMatchingServices(kIOMasterPortDefault, matching, &iter) !=
-            KERN_SUCCESS) {
-            return nullptr;
-        }
-
-        io_service_t found = IO_OBJECT_NULL;
-        io_service_t candidate = IO_OBJECT_NULL;
-        while ((candidate = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
-            uint8_t candidateNode = 0;
-            if (ReadNodeNumber(candidate, candidateNode) && candidateNode == node6 &&
-                OnBoundBus(candidate)) {
-                found = candidate;
-                break;
-            }
-            IOObjectRelease(candidate);
-        }
-        IOObjectRelease(iter);
-        if (found == IO_OBJECT_NULL) {
-            return nullptr;
-        }
-
-        std::string error;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            // A renumbered device may already have an open session keyed under
-            // its old node number. Re-key that session instead of opening a
-            // second one on the same service -- the existing session holds the
-            // device's exclusive open, so a second Open() could only fail with
-            // kIOReturnExclusiveAccess anyway (the round-6/round-8 lesson).
-            for (auto it = remotes.begin(); it != remotes.end(); ++it) {
-                if (it->second.service != IO_OBJECT_NULL &&
-                    IOObjectIsEqualTo(it->second.service, found)) {
-                    IOObjectRelease(found);
-                    NodeSession moved = std::move(it->second);
-                    remotes.erase(it);
-                    auto [nit, inserted] = remotes.insert_or_assign(node6, std::move(moved));
-                    return &nit->second;
-                }
-            }
-            NodeSession session;
-            if (session.Open(found, runLoop, error)) {
-                IOObjectRelease(found); // Open() retained its own reference.
-                auto [it, inserted] = remotes.insert_or_assign(node6, std::move(session));
-                return &it->second;
-            }
-        }
-        // Open failed -- record it outside the lock (NoteUnopenable locks).
-        if (NoteUnopenable(found)) {
-            std::fprintf(stderr,
-                         "[FireWireLibBus] node %u: exclusive open refused (%s);"
-                         " will scan via absolute addressing\n",
-                         node6, error.c_str());
-        }
-        IOObjectRelease(found);
         return nullptr;
     }
 
@@ -573,40 +521,12 @@ struct FireWireLibBusImpl::Impl {
         io_service_t service = IO_OBJECT_NULL;
         bool anyArrival = false;
         while ((service = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
-            uint8_t node6 = 0;
-            if (!ReadNodeNumber(service, node6)) {
-                if (self->OnBoundBus(service)) {
-                    // A matched device with no readable node number would
-                    // otherwise vanish without a trace (E2 lesson: silent
-                    // drops in this thunk cost a debugging round).
-                    std::fprintf(stderr,
-                                 "[FireWireLibBus] IOFireWireDevice on bound bus has no"
-                                 " readable \"FireWire Node ID\" -- ignored\n");
-                }
-            } else if (self->OnBoundBus(service)) {
-                bool needSession = false;
-                {
-                    std::lock_guard<std::mutex> lock(self->mutex);
-                    needSession = self->remotes.find(node6) == self->remotes.end();
-                }
-                if (needSession) {
-                    NodeSession session;
-                    std::string error;
-                    if (session.Open(service, self->runLoop, error)) {
-                        std::lock_guard<std::mutex> lock(self->mutex);
-                        self->remotes.insert_or_assign(node6, std::move(session));
-                        anyArrival = true;
-                    } else if (self->NoteUnopenable(service)) {
-                        anyArrival = true;
-                        // Typical cause: an in-kernel driver (e.g. the OS's
-                        // own SBP-2 storage stack) holds the device, so our
-                        // exclusive open is refused. Still discoverable and
-                        // scannable -- ops use the absolute fallback.
-                        std::fprintf(stderr,
-                                     "[FireWireLibBus] node %u: exclusive open refused (%s);"
-                                     " will scan via absolute addressing\n",
-                                     node6, error.c_str());
-                    }
+            if (self->OnBoundBus(service)) {
+                auto dev = std::make_unique<RemoteDevice>(service);
+                std::lock_guard<std::mutex> lock(self->mutex);
+                if (self->FindDevice(service) == nullptr) {
+                    self->devices.push_back(std::move(dev));
+                    anyArrival = true;
                 }
             }
             IOObjectRelease(service);
@@ -626,35 +546,22 @@ struct FireWireLibBusImpl::Impl {
     static void DeviceRemovedThunk(void* refcon, io_iterator_t iterator) {
         auto* self = static_cast<Impl*>(refcon);
         io_service_t service = IO_OBJECT_NULL;
-        bool anyDeparture = false;
+        std::vector<std::unique_ptr<RemoteDevice>> gone;
         while ((service = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
-            // Match by service identity, not node number: a terminating
-            // device on *another* controller can share our node numbers
-            // (they're only unique per bus), and a device renumbered by a
-            // bus reset no longer matches the key it was inserted under.
-            // Each session retained its own service, so compare against
-            // that -- also avoids registry lookups on a terminated object.
+            // By service identity, not node number: node numbers are only
+            // unique per bus and change on renumbering.
             std::lock_guard<std::mutex> lock(self->mutex);
-            for (auto it = self->remotes.begin(); it != self->remotes.end(); ++it) {
-                if (it->second.service != IO_OBJECT_NULL &&
-                    IOObjectIsEqualTo(it->second.service, service)) {
-                    self->remotes.erase(it);
-                    anyDeparture = true;
-                    break;
-                }
-            }
-            for (auto it = self->unopenedDevices.begin(); it != self->unopenedDevices.end();
-                 ++it) {
-                if (IOObjectIsEqualTo(*it, service)) {
-                    IOObjectRelease(*it);
-                    self->unopenedDevices.erase(it);
-                    anyDeparture = true;
+            for (auto it = self->devices.begin(); it != self->devices.end(); ++it) {
+                if (IOObjectIsEqualTo((*it)->service, service)) {
+                    gone.push_back(std::move(*it));
+                    self->devices.erase(it);
                     break;
                 }
             }
             IOObjectRelease(service);
         }
-        if (anyDeparture) {
+        if (!gone.empty()) {
+            gone.clear(); // closes any held session outside the lock
             std::function<void()> observer;
             {
                 std::lock_guard<std::mutex> lock(self->mutex);
@@ -1052,9 +959,8 @@ bool FireWireLibBusImpl::Open(std::string& error) {
         return false;
     }
 
-    // Watch for remote nodes appearing/departing. This is the primary path
-    // that keeps `remotes` populated; ResolveRemoteSession() is the
-    // synchronous fallback for a request that races this notification queue.
+    // Watch for remote nodes appearing/departing: the only thing that
+    // populates `devices`. Tracking never opens a device.
     impl_->notifyPort = IONotificationPortCreate(kIOMasterPortDefault);
     if (impl_->notifyPort == nullptr) {
         error = "IONotificationPortCreate failed";
@@ -1130,19 +1036,15 @@ void FireWireLibBusImpl::Close() {
         // Best-effort: ask every straggler to cancel before its session goes
         // away. Cancel() only *requests* cancellation -- a completion that's
         // already in flight can still land after this point, which the
-        // corresponding thunk cannot safely act on once `local`/`remotes`
+        // corresponding thunk cannot safely act on once `local`/`devices`
         // below are torn down. Not fully closed; see README's "Deferred".
         for (auto& [handle, entry] : impl_->inflight) {
             if (entry.command != nullptr) {
                 (*entry.command)->Cancel(entry.command, kIOReturnAborted);
             }
         }
-        impl_->remotes.clear();
+        impl_->devices.clear();
         impl_->inflight.clear();
-        for (io_service_t svc : impl_->unopenedDevices) {
-            IOObjectRelease(svc);
-        }
-        impl_->unopenedDevices.clear();
         // Inbound address spaces hang off the LOCAL device interface -- drop
         // them before local.Close() below tears that interface down. Same
         // already-in-flight caveat as the command Cancel() loop above: a
@@ -1171,54 +1073,104 @@ void FireWireLibBusImpl::Close() {
 std::vector<uint8_t> FireWireLibBusImpl::DiscoveredRemoteNodes() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     std::vector<uint8_t> nodes;
-    nodes.reserve(impl_->remotes.size());
-    for (const auto& [keyedNode, session] : impl_->remotes) {
-        // Report the device's *current* node number, re-read from the
-        // registry: a bus reset since discovery (the open itself triggers
-        // one) can renumber nodes, and the map key is whatever the number
-        // was at notification time. Anomaly-only log when they differ --
-        // ResolveRemoteSession's registry-scan fallback still finds the
-        // device under its current number, but a renumber mid-session is
-        // worth seeing in an E2 trail.
-        uint8_t current = keyedNode;
-        if (session.service != IO_OBJECT_NULL) {
-            if (!ReadNodeNumber(session.service, current)) {
-                // Suspended/removed (kFWBadNodeID marker) or unreadable: not
-                // a targetable node right now. Excluding it keeps every op
-                // off a session whose submits can only error-complete -- the
-                // path that reached IOFireWireLib's latent CFRelease crash
-                // when a powered-off device was reported as "node 63" (M2-E
-                // round three part 2). The session entry itself stays: if
-                // the device resumes, its property reads valid again and it
-                // reappears in the next discovery pass.
-                std::fprintf(stderr,
-                             "[FireWireLibBus] device (was node %u) is suspended/removed --"
-                             " excluded from discovery\n",
-                             keyedNode);
-                continue;
-            }
-            if (current != keyedNode) {
-                std::fprintf(stderr,
-                             "[FireWireLibBus] node renumbered since discovery: %u -> %u\n",
-                             keyedNode, current);
-            }
-        }
-        nodes.push_back(current);
-    }
-    for (io_service_t svc : impl_->unopenedDevices) {
-        // Devices we couldn't open exclusively are still real bound-bus
-        // nodes; ops on them use the absolute fallback. Skip (with a log)
-        // only if the node number can't be read at all.
+    nodes.reserve(impl_->devices.size());
+    for (const auto& dev : impl_->devices) {
+        // Live number, re-read at call time (renumbering). A suspended or
+        // removed device has none (kFWBadNodeID, see ReadNodeNumber): leave it
+        // out rather than target a zombie (M2-E round three part 2). It stays
+        // tracked and reappears once it resumes.
         uint8_t current = 0;
-        if (ReadNodeNumber(svc, current)) {
+        if (ReadNodeNumber(dev->service, current)) {
             nodes.push_back(current);
         } else {
             std::fprintf(stderr,
-                         "[FireWireLibBus] unopenable device lost its node number --"
-                         " excluded from discovery\n");
+                         "[FireWireLibBus] device GUID 0x%016llx is suspended/removed --"
+                         " excluded from discovery\n",
+                         static_cast<unsigned long long>(dev->guid));
         }
     }
     return nodes;
+}
+
+bool FireWireLibBusImpl::AcquireDeviceSession(uint64_t guid) {
+    if (!impl_->opened) {
+        return false;
+    }
+    io_service_t target = IO_OBJECT_NULL;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        for (const auto& dev : impl_->devices) {
+            if (dev->hasGuid && dev->guid == guid) {
+                if (dev->session != nullptr) {
+                    return true;
+                }
+                target = dev->service;
+                IOObjectRetain(target);
+                break;
+            }
+        }
+    }
+    if (target == IO_OBJECT_NULL) {
+        std::fprintf(stderr,
+                     "[FireWireLibBus] no device with GUID 0x%016llx on the bound bus --"
+                     " no session\n",
+                     static_cast<unsigned long long>(guid));
+        return false;
+    }
+    if (CarriesSbp2Unit(target)) {
+        std::fprintf(stderr,
+                     "[FireWireLibBus] GUID 0x%016llx has an SBP-2 unit -- not opened, it"
+                     " belongs to the system's storage driver; absolute addressing\n",
+                     static_cast<unsigned long long>(guid));
+        IOObjectRelease(target);
+        return false;
+    }
+
+    auto session = std::make_unique<NodeSession>();
+    std::string error;
+    if (!session->Open(target, impl_->runLoop, error)) {
+        std::fprintf(stderr,
+                     "[FireWireLibBus] GUID 0x%016llx: exclusive open refused (%s);"
+                     " absolute addressing\n",
+                     static_cast<unsigned long long>(guid), error.c_str());
+        IOObjectRelease(target);
+        return false;
+    }
+    bool held = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        RemoteDevice* dev = impl_->FindDevice(target);
+        if (dev != nullptr) {
+            if (dev->session == nullptr) {
+                dev->session = std::move(session);
+            }
+            held = true;
+        }
+    }
+    IOObjectRelease(target);
+    if (held) {
+        std::fprintf(stderr, "[FireWireLibBus] GUID 0x%016llx: device session held\n",
+                     static_cast<unsigned long long>(guid));
+    }
+    return held;
+}
+
+void FireWireLibBusImpl::ReleaseDeviceSession(uint64_t guid) {
+    std::unique_ptr<NodeSession> dropped;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        for (const auto& dev : impl_->devices) {
+            if (dev->hasGuid && dev->guid == guid && dev->session != nullptr) {
+                dropped = std::move(dev->session);
+                break;
+            }
+        }
+    }
+    if (dropped != nullptr) {
+        dropped.reset();
+        std::fprintf(stderr, "[FireWireLibBus] GUID 0x%016llx: device session released\n",
+                     static_cast<unsigned long long>(guid));
+    }
 }
 
 void* FireWireLibBusImpl::LocalDeviceInterface() const {
@@ -1245,17 +1197,15 @@ AsyncHandle FireWireLibBusImpl::ReadBlock(FW::Generation generation, FW::NodeId 
         return handle;
     }
 
-    // Prefer a per-device session (kernel manages target/generation from the
-    // device nub). When the device can't be opened exclusively -- an
-    // in-kernel driver such as the OS's SBP-2 storage stack owns it -- fall
-    // back to an absolute-addressed command on the local session: passing
-    // device=0 to Create*Command makes the userlib set
-    // kFireWireCommandAbsolute (IOFireWireLibCommand.cpp:211), which routes
-    // the kernel through the NULL-device path that honors FWAddress.nodeID
-    // and the explicit generation (IOFWUserCommand.cpp read/write/lock
-    // submit: absFlag -> fUserClient->create*Command). No open of the
-    // target is needed, so a driver-owned device can be scanned without
-    // disturbing it.
+    // Through the device's own session when one is held (AcquireDeviceSession:
+    // the kernel then sizes packets from the device's max_rec and ROM limits,
+    // IOFireWireNub::maxPackLog). Otherwise an absolute-addressed command on
+    // the local session: device=0 to Create*Command makes the userlib set
+    // kFireWireCommandAbsolute (IOFireWireLibCommand.cpp:211), and the kernel
+    // takes the NULL-device path that honors FWAddress.nodeID and the
+    // explicit generation (IOFWUserCommand.cpp read/write/lock submit:
+    // absFlag -> fUserClient->create*Command). That needs no open of the
+    // target, so a device the system's drivers use is never disturbed.
     NodeSession* session = impl_->ResolveRemoteSession(nodeId);
     IOFireWireLibDeviceRef via = nullptr;
     io_object_t viaService = IO_OBJECT_NULL; // 0 => absolute addressing
@@ -1342,8 +1292,8 @@ AsyncHandle FireWireLibBusImpl::WriteBlock(FW::Generation generation, FW::NodeId
         return handle;
     }
 
-    // Per-device session preferred, absolute fallback on the local session
-    // otherwise -- see the matching comment in ReadBlock().
+    // Held device session, else absolute addressing on the local session
+    // -- see the matching comment in ReadBlock().
     NodeSession* session = impl_->ResolveRemoteSession(nodeId);
     IOFireWireLibDeviceRef via = nullptr;
     io_object_t viaService = IO_OBJECT_NULL; // 0 => absolute addressing
@@ -1433,8 +1383,8 @@ AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeI
         return handle;
     }
 
-    // Per-device session preferred, absolute fallback on the local session
-    // otherwise -- see the matching comment in ReadBlock().
+    // Held device session, else absolute addressing on the local session
+    // -- see the matching comment in ReadBlock().
     NodeSession* session = impl_->ResolveRemoteSession(nodeId);
     IOFireWireLibDeviceRef via = nullptr;
     io_object_t viaService = IO_OBJECT_NULL; // 0 => absolute addressing

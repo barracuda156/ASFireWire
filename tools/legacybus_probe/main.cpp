@@ -227,13 +227,10 @@ void PrintHexLine(const std::string& label, const uint8_t* bytes, size_t length)
 ///
 /// Fully self-contained: fetches its own bus generation from the target
 /// device's interface (GetBusGeneration, v4+ -- IOFireWireLib.h:1610), so it
-/// takes no state from FireWireLibBusImpl and MUST be called before
-/// FireWireLibBusImpl::Open() in this process. The backend's matching
-/// notification arm-drain (DeviceAddedThunk) exclusively opens every
-/// IOFireWireDevice already in the registry and holds those sessions until
-/// bus.Close() -- any later, separate open of the same node from this
-/// function is then correctly rejected with kIOReturnExclusiveAccess
-/// (0xe00002c5). See main() for the full ordering rationale.
+/// takes no state from FireWireLibBusImpl and runs before
+/// FireWireLibBusImpl::Open() in this process. See main() for the ordering
+/// rationale (historical since the backend stopped opening remote devices
+/// on discovery, 2026-12-06).
 bool TrySynchronousRead(uint8_t node6, uint16_t addressHi,
                         uint32_t addressLo, std::array<uint8_t, 4>& outBytes,
                         std::string& error) {
@@ -436,8 +433,10 @@ int main(int argc, char** argv) {
 
     // -- synchronous Read() FIRST, before FireWireLibBusImpl exists ----------
     //
-    // The order is load-bearing. FireWireLibBusImpl::Open() arms its
-    // IOFireWireDevice matching notification and immediately drains the
+    // The order was load-bearing until 2026-12-06, when the backend stopped
+    // opening remote devices on discovery (Async/Legacy/README.md, "No
+    // device opens on discovery"); kept as is. Then: FireWireLibBusImpl::Open()
+    // armed its IOFireWireDevice matching notification and immediately drained the
     // initial iterator (DeviceAddedThunk), which eagerly opens a
     // NodeSession -- an exclusive device Open() -- on EVERY IOFireWireDevice
     // already in the registry, and holds those sessions until bus.Close() at
@@ -528,10 +527,9 @@ int main(int argc, char** argv) {
     const FW::NodeId targetNode{static_cast<uint8_t>(opts.node)};
 
     // The synchronous test already ran, before bus.Open() -- see the top of
-    // main(). speed is resolved only inside --test-async: bus.GetSpeed()
-    // opens the node's device exclusively via ResolveRemoteSession (the
-    // round-6 collision), harmless now that nothing else in this process
-    // opens that device afterwards.
+    // main(). speed is resolved only inside --test-async. The backend opens
+    // no remote device here (no AcquireDeviceSession), so the async ops below
+    // run over absolute addressing and GetSpeed() reports its S100 default.
     FW::FwSpeed speed = FW::FwSpeed::S100;
 
     bool readOk = true;

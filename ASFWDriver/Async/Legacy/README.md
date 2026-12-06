@@ -36,15 +36,16 @@ per-call.
 - One session opened against `IOFireWireLocalNode` (same match dclprobe uses)
   for `GetGeneration()`/`GetLocalNodeID()` (`GetBusGeneration` +
   `GetLocalNodeIDWithGeneration`, `IOFireWireLib.h:1610-1634`).
-- One session per remote node, opened against its `IOFireWireDevice` service.
-  Discovered two ways: an `IOServiceAddMatchingNotification` watcher (primary
-  path, populates the map as nodes appear/depart) and a synchronous
-  `IOServiceGetMatchingServices` fallback inside `ResolveSession()` for a node
-  requested before its notification has been drained — real Config-ROM
-  scanning right after a bus reset can easily race the notification queue.
-  Node number comes from the `"FireWire Node ID"` registry property Apple's
-  kext sets on each device (`IOFireWireFamily.kmodproj/IOFireWireDevice.cpp:686`,
-  full 16-bit `nodeID` including bus bits — `fNodeID = info->fAddr.nodeID`).
+- Remote nodes: every `IOFireWireDevice` on the bound bus is *tracked* from
+  an `IOServiceAddMatchingNotification` watcher, never opened by it. A
+  per-device session (exclusive `Open()` against the device's service) exists
+  only for a device a caller is about to drive: `AcquireDeviceSession(guid)`
+  until `ReleaseDeviceSession(guid)`, `Close()` or removal. Ops on any other
+  node go out absolute-addressed on the local session. See "No device opens
+  on discovery" at the end for why. Node number comes from the
+  `"FireWire Node ID"` registry property Apple's kext sets on each device
+  (`IOFireWireFamily.kmodproj/IOFireWireDevice.cpp:686`, full 16-bit `nodeID`
+  including bus bits — `fNodeID = info->fAddr.nodeID`).
 
 `FWAddress.nodeID` for an outgoing command is built as `0xFFC0 | node6`, the
 same local-bus convention already used throughout ASFW's OHCI path (see
@@ -61,7 +62,7 @@ bits cleared.
 | `Lock(kCompareSwap)` | `CreateCompareSwapCommand` (`kIOFireWireCompareSwapCommandInterfaceID_v2`) + `Submit`, then `Locked(cmd, &old)` — or, for a 16-byte operand, `SetValues64(cmd, cmp64, new64)` before `Submit` and `Locked64(cmd, &old64)` after | `operand` decoded as big-endian `[compare‖new]`, width selected by operand size: 8 bytes → 32-bit CAS, 16 bytes → 64-bit CAS (`ProtocolRegisterIO::CompareSwap64BE`, the DICE OWNER-claim path — before this dispatch a 16-byte operand silently became a wrong 32-bit CAS from its first two quadlets). `old` re-encoded big-endian into the response payload regardless of `DidLock()`, matching existing call sites (`Protocols/AVC/PCRSpace.cpp:176-188` infers success by comparing the returned old value itself, not by trusting a status code). `DidLock()==false` still maps to `AsyncStatus::kLockCompareFail` for callers that do check it. `DidLock`/`Locked`/`SetValues64`/`Locked64` are all documented as available in `_v2` and newer (`IOFireWireLib.h:3255-3302`), so the `_v3`→`_v2` downgrade cost nothing here — but the 64-bit path is header-verified only, runtime proof owed (M2-E first check). |
 | `Lock(anything else)` | **not implemented** | IOFireWireLib's public device interface only exposes `CompareSwap` (extTcode 0x2) — no generic lock for `kMaskSwap`/`kFetchAdd`/etc. Completes with `kHardwareError`. Checked every `Lock()` call site in the tree (`grep -rn "LockOp::"`): all of them — `PCRSpace`, `CMPClient`, `ProtocolRegisterIO`, `IRMClient`, `ROMScanSessionIRM` — pass `kCompareSwap` only, so this is a real API gap, not a functional regression. |
 | `Cancel` | command's own `Cancel(reason)` | Our own callback thunk overrides the eventual completion status to `kAborted` when the entry is marked cancelled, so the contract's "exactly once, with `kAborted`" holds regardless of what `IOFireWireLib` itself reports for a cancelled command. |
-| `GetSpeed` | `GetSpeedToNode` on that node's own session (`IOFireWireLib.h:1649-1660`) | Falls back to `S100` on error, per the interface's documented default. |
+| `GetSpeed` | `GetSpeedToNode` on that node's own session (`IOFireWireLib.h:1649-1660`) | Falls back to `S100` on error and for a node without a held session, per the interface's documented default. `speed` is unused by the ops on this backend, so nothing depends on it. |
 | `HopCount` | **not implemented** — always `UINT32_MAX` | `IOFireWireLib`'s public API doesn't expose the self-ID tree/topology graph needed for a real BFS (that's `TopologyManager`'s job on the OHCI path, fed by ASFW's own self-ID parsing, which doesn't run on this backend). `UINT32_MAX` is the interface's own documented "unknown" value — not a guess. Deferred; see below. |
 | `GetGapCount` | not overridden — inherits the interface's default `63` | Explicitly documented as the "conservative unoptimised value"; no IOFireWireLib call surfaces the live gap count. |
 
@@ -1491,3 +1492,94 @@ is troublesome — it will be needed on the PPC side again after the
 isoch work anyway. TODO: fold the rerun into whichever future 10.15
 session next has the Weiss attached (a plain run + one `--toggle-rate`
 run, expecting byte-identical output to round three).
+
+## No device opens on discovery (2026-12-06, 10.6/PPC mini G4)
+
+The second half of the round-8 design flaw ("while this backend is open it
+exclusively holds every `IOFireWireDevice` on the system"). The E2 addendum
+only handled the case where a kernel driver got to the device first.
+
+**Symptom** (handout `docs/handout-2026-12-06-sbp2-open-race/` with the
+watcher logs; local only, `docs/` is not committed): with `asfwaudiod` running, a FireWire disk (LaCie 2big, Oxford 924
+bridge) that joined the bus got an `IOFireWireSBP2LUN` but no transport
+driver and never mounted until the daemon was stopped and the drive
+power-cycled. One failed round in two with the daemon running; it always
+mounted with the daemon unloaded, and at every boot (the daemon starts
+after the kernel driver has the disk, and the kernel logs `couldn't open
+provider`, `IOFireWireUserClient.cpp:2675`, for our refused open).
+
+**Mechanism** (reference sources): `DeviceAddedThunk` opened a session on
+every device at its first-match notification. `IOFireWireDevice::handleOpen`
+refuses a unit while a device-level client holds the device and vice versa
+(`IOFireWireDevice.cpp:1880-1928`); the SBP-2 open chain ends in
+`IOFireWireUnit::handleOpen` -> `fDevice->open(this)`
+(`IOFireWireUnit.cpp:299-323`). Nothing tells the holder that a kernel
+client wants the device: `kIOFWMessageServiceIsRequestingClose` is only sent
+when the device or its controller is going away (`IOFireWireController.cpp:
+1219-1237` requestTerminate, `:3950-3960` terminateDevice). The device is published
+(`registerService`, `IOFireWireDevice.cpp:1425-1431`) before its units are
+attached and registered (`:1722-1736`), so neither the unit list nor
+settle-waiting can make an at-arrival open safe.
+
+**Fix** (`FireWireLibBusImpl`): tracking and holding are separate.
+
+- Every bound-bus device is tracked by service (`devices`), with its `GUID`
+  registry property (set at nub creation, `IOFireWireLink.cpp:94`). Tracking
+  never opens. `DiscoveredRemoteNodes()` lists all tracked devices with a
+  live node number.
+- `ResolveRemoteSession()` only finds a held session and never opens one. Ops
+  on every other node use absolute addressing on the local session, the
+  path the E2 addendum runtime-proved for ROM scans on both targets. ROM reads
+  are quadlet-sized (`ROMReader.cpp:138`), so moving discovery scans of the
+  audio device onto this path does not change the wire requests.
+- `AcquireDeviceSession(guid)` opens a session for the device the caller is
+  about to drive, refuses a device with an SBP-2 unit (`Unit_Spec_ID`
+  0x00609E / `Unit_SW_Version` 0x010483 on an `IOFireWireUnit` child), and
+  falls back to absolute addressing when the open is refused.
+  `ReleaseDeviceSession(guid)` closes it. `ScopedDeviceSession` pairs them.
+  The device's own session stays the path for the device being driven
+  because there the kernel caps packets at the device's `max_rec` and
+  ROM-read limits (`IOFireWireNub::maxPackLog`, `IOFireWireNub.cpp:317-330`);
+  an absolute command is capped only by the link speed
+  (`IOFireWireController::maxPackLog`, `IOFireWireController.cpp:7119-7148`).
+  Opening a remote device's user client does not reset the bus (only
+  `clientDied` does, `IOFireWireUserClient.cpp:573`), so a claim does not
+  invalidate the caller's route.
+- Claimed by `RunAudioSession` (legacyaudio + `asfwaudiod`) for the device
+  it streams to, re-acquired after every re-route (a replug brings a new nub;
+  the hold is by GUID), released at session end; and by legacydice's
+  `RunDiceControl`. legacyscan and legacybus_probe claim nothing.
+
+The handout's "a device opened earlier must be given up when a kernel driver
+turns out to need it" reduces to the device being driven: no other device is
+ever held. A driven device that later grew an SBP-2 unit (a ROM change) would
+keep its session until the audio session ends. Not handled; no such device is
+known.
+
+**Rig result, same day: PASS** (mini G4, 10.6.8; bus mini -> INT202 ->
+LaCie 2big; new `asfwaudiod` installed, the INT202 streaming throughout).
+Watcher record `fwwatch-fix-2026-12-06.log` in the local handout folder, from
+`fwwatch2.sh` there (the handout's watcher with the LaCie tracked by GUID
+and the `IOFireWireUserClient` count under each device; its first line, at
+17:29:27, still counted the `IOFireWireUserClientIniter` helpers).
+
+- Five power cycles of the LaCie with the daemon running: MOUNTED 5, 2, 3,
+  2 and 2 s after the device came back. Round 3 ran with the SBP-2
+  transport and Oxford kexts unloaded beforehand (the condition the
+  handout warned stalls matching).
+- No `IOFireWireUserClient` under the LaCie at any point; exactly one
+  under the INT202 (the claimed session). No new `couldn't open provider`
+  line in `kernel.log` (10 before the install, 10 after).
+- Daemon restarted with both devices present (the initial-drain case):
+  `device session released` and a clean exit, then `device session held`
+  for the INT202 only; the LaCie stayed mounted, untouched.
+- INT202 audio over the claimed session: DICE section reads, 64-bit OWNER
+  claim, both rings at S400, clock locked, `bad=0`. Each LaCie
+  departure/arrival is a bus reset plus a departure event, and the session
+  recovered every time (re-claim, stream restart within 0.1 s; 20
+  recoveries over the run).
+
+Not run: the handout's cold start of mini and drive together. With no open
+of the disk anywhere in the backend there is no ordering left for it to
+exercise. Unchanged and still true: any device's departure costs the
+streaming session one quiesce and re-arm (the M2.7 observer contract).

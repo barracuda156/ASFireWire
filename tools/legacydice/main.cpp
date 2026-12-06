@@ -57,6 +57,7 @@
 #include <vector>
 
 using ASFW::Async::Legacy::FireWireLibBusImpl;
+using ASFW::Async::Legacy::ScopedDeviceSession;
 using ASFW::Async::InboundAddressSpace;
 using ASFW::Async::InboundWrite;
 namespace FW = ASFW::FW;
@@ -214,6 +215,7 @@ void RunDiceControl(FireWireLibBusImpl& bus, Discovery::DeviceRegistry& registry
     }
     const Discovery::DeviceRouteToken route = *routeOpt;
 
+    const ScopedDeviceSession hold(bus, guid);
     Ports::ProtocolRegisterIO io(bus, bus, registry, route);
     DICE::DICETransaction dice(io);
 
