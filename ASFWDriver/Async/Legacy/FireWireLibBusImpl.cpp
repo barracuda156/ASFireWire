@@ -15,6 +15,7 @@
 #include <IOKit/IOCFPlugIn.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/firewire/IOFireWireLib.h>
+#include <mach/mach_time.h>
 
 #include <algorithm>
 #include <array>
@@ -23,6 +24,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -431,11 +433,25 @@ struct FireWireLibBusImpl::Impl {
                                          // per IFireWireBusOps's contract) --
                                          // lock-free counter, no mutex needed.
 
-    struct InFlightEntry {
-        IOFireWireLibCommandRef command{nullptr};
+    struct PendingEntry {
         std::shared_ptr<std::atomic<bool>> cancelFlag;
+        IOFireWireLibDeviceRef via{nullptr}; // the command holds a reference on it
+        void* ctx{nullptr};                  // the Pending* the refcon points at
+        void (*destroy)(void*){nullptr};     // releases command and ctx
+        uint64_t parkedAt{0};                // failedSubmits only
     };
-    std::unordered_map<uint32_t, InFlightEntry> inflight;
+    std::unordered_map<uint32_t, PendingEntry> inflight;
+
+    /// Commands whose Submit() returned an error. The kernel usually has
+    /// queued a completion for them as well, so command and context must live
+    /// until the thunk has run -- see README, "A failed Submit() is reported
+    /// twice".
+    std::unordered_map<uint32_t, PendingEntry> failedSubmits;
+
+    /// Errors raised before the kernel executes the command have no
+    /// completion; those entries are dropped after this long. Awake time:
+    /// mach_absolute_time stands still during sleep.
+    static constexpr double kFailedSubmitLifetimeSeconds = 300.0;
 
     /// Registered inbound (pseudo) address spaces, keyed by the handle
     /// returned to the caller. unique_ptr: the InboundSpace's address is the
@@ -454,20 +470,72 @@ struct FireWireLibBusImpl::Impl {
         return AsyncHandle{v};
     }
 
-    void RegisterInFlight(AsyncHandle handle, IOFireWireLibCommandRef command,
-                          std::shared_ptr<std::atomic<bool>> flag) {
+    template <typename Pending> static void DestroyPending(void* raw) {
+        std::unique_ptr<Pending> ctx(static_cast<Pending*>(raw));
+        auto command = reinterpret_cast<IOFireWireLibCommandRef>(ctx->command);
+        (*command)->Release(command);
+    }
+
+    template <typename Pending>
+    void RegisterInFlight(Pending* ctx, IOFireWireLibDeviceRef via) {
+        PendingEntry entry;
+        entry.cancelFlag = ctx->cancelFlag;
+        entry.via = via;
+        entry.ctx = ctx;
+        entry.destroy = &DestroyPending<Pending>;
         std::lock_guard<std::mutex> lock(mutex);
-        inflight[handle.value] = InFlightEntry{command, std::move(flag)};
+        inflight[ctx->handle.value] = std::move(entry);
+    }
+
+    /// Moves a command whose Submit() failed from `inflight` to
+    /// `failedSubmits` and returns its callback, which the caller completes.
+    /// Returns an empty callback when the thunk got there first (run loop on
+    /// another thread): it has reported the error and `ctx` is gone, so `ctx`
+    /// must not be touched before the lookup.
+    template <typename Pending>
+    [[nodiscard]] InterfaceCompletionCallback ParkFailedSubmit(AsyncHandle handle, Pending* ctx) {
+        InterfaceCompletionCallback callback;
+        std::vector<PendingEntry> expired;
+        const uint64_t now = mach_absolute_time();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto it = failedSubmits.begin(); it != failedSubmits.end();) {
+                if (MachSeconds(now - it->second.parkedAt) > kFailedSubmitLifetimeSeconds) {
+                    expired.push_back(std::move(it->second));
+                    it = failedSubmits.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            auto it = inflight.find(handle.value);
+            if (it != inflight.end()) {
+                callback = std::move(ctx->callback);
+                ctx->callback = nullptr;
+                it->second.parkedAt = now;
+                failedSubmits[handle.value] = std::move(it->second);
+                inflight.erase(it);
+            }
+        }
+        for (const PendingEntry& entry : expired) {
+            entry.destroy(entry.ctx);
+        }
+        return callback;
+    }
+
+    [[nodiscard]] static double MachSeconds(uint64_t ticks) {
+        mach_timebase_info_data_t tb{};
+        mach_timebase_info(&tb);
+        return static_cast<double>(ticks) * tb.numer / tb.denom * 1e-9;
     }
 
     /// Called from a completion thunk once a command has genuinely finished
-    /// (successfully, with an error, or via cancellation) -- from that point
-    /// the command pointer is no longer valid to Cancel() against. Must run
-    /// before the thunk releases the command, so a Cancel() racing in from
-    /// another thread sees "not found" rather than a stale pointer.
+    /// (successfully or with an error). Must run before the thunk reads the
+    /// cancel flag or frees anything, so that a Cancel() racing in from
+    /// another thread sees "not found".
     void UnregisterInFlight(AsyncHandle handle) {
         std::lock_guard<std::mutex> lock(mutex);
         inflight.erase(handle.value);
+        failedSubmits.erase(handle.value);
     }
 
     // ---------------------------------------------------------- node lookup
@@ -652,10 +720,9 @@ void PostDeferredCompletion(CFRunLoopRef runLoop, InterfaceCompletionCallback ca
 // `void(*)(void*, IOReturn)`, no block variant exists. See ppc-toolchain
 // constraints in README.md.
 //
-// Each thunk unregisters its handle from `owner->inflight` BEFORE doing
-// anything else: from this point the command is genuinely finishing (success,
-// error, or cancellation), so a Cancel() racing in on another thread must see
-// "not found" rather than a pointer we're about to Release().
+// Each thunk unregisters its handle BEFORE doing anything else: from this point
+// the command is genuinely finishing, so a Cancel() racing in on another thread
+// must see "not found".
 
 /// Defensive guard shared by all three completion thunks below: first seen
 /// on real hardware (2026-08-08) with a null `owner` here, meaning the
@@ -846,6 +913,19 @@ extern "C" void LockCallbackThunk(void* refcon, IOReturn completionStatus) {
     (*ctx->command)->Release(reinterpret_cast<IOFireWireLibCommandRef>(ctx->command));
 }
 
+/// Reports a failed Submit() to the caller but frees nothing: the thunk does
+/// that when the kernel's own completion for the same failure arrives.
+template <typename Pending>
+void SettleFailedSubmit(FireWireLibBusImpl::Impl& impl, const char* opKind, FW::NodeId node,
+                        AsyncHandle handle, Pending* ctx, IOReturn submitStatus) {
+    std::fprintf(stderr, "[FireWireLibBus] %s Submit() failed: node=%u status=0x%08x\n", opKind,
+                 static_cast<unsigned>(node.value), static_cast<unsigned>(submitStatus));
+    InterfaceCompletionCallback callback = impl.ParkFailedSubmit(handle, ctx);
+    if (callback) {
+        PostDeferredCompletion(impl.runLoop, std::move(callback), AsyncStatus::kHardwareError);
+    }
+}
+
 } // namespace
 
 // ------------------------------------------------------------------- lifecycle
@@ -1031,25 +1111,39 @@ void FireWireLibBusImpl::Close() {
         IONotificationPortDestroy(impl_->notifyPort);
         impl_->notifyPort = nullptr;
     }
+    std::vector<Impl::PendingEntry> reclaim;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        // Best-effort: ask every straggler to cancel before its session goes
-        // away. Cancel() only *requests* cancellation -- a completion that's
-        // already in flight can still land after this point, which the
-        // corresponding thunk cannot safely act on once `local`/`devices`
-        // below are torn down. Not fully closed; see README's "Deferred".
-        for (auto& [handle, entry] : impl_->inflight) {
-            if (entry.command != nullptr) {
-                (*entry.command)->Cancel(entry.command, kIOReturnAborted);
+        // A command keeps its device interface, and with it the run loop
+        // source, alive past the session. Take the sources off the run loop
+        // first: whatever is still queued must not reach a thunk after this.
+        // Once per interface -- hence the set.
+        std::set<IOFireWireLibDeviceRef> interfaces;
+        if (impl_->local.device != nullptr) {
+            interfaces.insert(impl_->local.device);
+        }
+        for (const auto& dev : impl_->devices) {
+            if (dev->session != nullptr && dev->session->device != nullptr) {
+                interfaces.insert(dev->session->device);
             }
+        }
+        for (auto& [handle, entry] : impl_->inflight) {
+            // Neither cancelled (see Cancel()) nor freed: the kernel may still
+            // write into the buffer.
+            interfaces.insert(entry.via);
+        }
+        for (auto& [handle, entry] : impl_->failedSubmits) {
+            interfaces.insert(entry.via);
+            reclaim.push_back(entry);
+        }
+        for (IOFireWireLibDeviceRef device : interfaces) {
+            (*device)->RemoveCallbackDispatcherFromRunLoop(device);
         }
         impl_->devices.clear();
         impl_->inflight.clear();
+        impl_->failedSubmits.clear();
         // Inbound address spaces hang off the LOCAL device interface -- drop
-        // them before local.Close() below tears that interface down. Same
-        // already-in-flight caveat as the command Cancel() loop above: a
-        // notification already queued on the run loop can still reference
-        // the released space (see README's "Deferred").
+        // them before local.Close() below tears that interface down.
         for (auto& [handle, space] : impl_->inboundSpaces) {
             if (space != nullptr && space->ref != nullptr) {
                 (*space->ref)->TurnOffNotification(space->ref);
@@ -1059,6 +1153,9 @@ void FireWireLibBusImpl::Close() {
         impl_->inboundSpaces.clear();
     }
     impl_->local.Close();
+    for (const Impl::PendingEntry& entry : reclaim) {
+        entry.destroy(entry.ctx);
+    }
     if (impl_->controllerService != IO_OBJECT_NULL) {
         IOObjectRelease(impl_->controllerService);
         impl_->controllerService = IO_OBJECT_NULL;
@@ -1261,21 +1358,13 @@ AsyncHandle FireWireLibBusImpl::ReadBlock(FW::Generation generation, FW::NodeId 
     }
 
     ctx->command = command;
-    impl_->RegisterInFlight(handle, command, ctx->cancelFlag);
+    impl_->RegisterInFlight(ctx.get(), via);
 
     const IOReturn submitStatus = (*command)->Submit(command);
+    PendingRead* raw = ctx.release(); // held by the refcon, freed in ReadCallbackThunk
     if (submitStatus != kIOReturnSuccess) {
-        impl_->UnregisterInFlight(handle);
-        auto releasedCallback = std::move(ctx->callback);
-        (*command)->Release(command);
-        // ctx is NOT released here: Submit() failed synchronously, so no
-        // callback will ever fire to reclaim it -- let it destruct normally.
-        PostDeferredCompletion(impl_->runLoop, std::move(releasedCallback),
-                               AsyncStatus::kHardwareError);
-        return handle;
+        SettleFailedSubmit(*impl_, "Read", nodeId, handle, raw, submitStatus);
     }
-
-    ctx.release(); // ownership now held by RefCon, freed in ReadCallbackThunk
     return handle;
 }
 
@@ -1335,20 +1424,13 @@ AsyncHandle FireWireLibBusImpl::WriteBlock(FW::Generation generation, FW::NodeId
     }
 
     ctx->command = command;
-    impl_->RegisterInFlight(handle, command, ctx->cancelFlag);
+    impl_->RegisterInFlight(ctx.get(), via);
 
     const IOReturn submitStatus = (*command)->Submit(command);
+    PendingWrite* raw = ctx.release();
     if (submitStatus != kIOReturnSuccess) {
-        impl_->UnregisterInFlight(handle);
-        auto releasedCallback = std::move(ctx->callback);
-        (*command)->Release(command);
-        // ctx is NOT released here -- see the matching comment in ReadBlock().
-        PostDeferredCompletion(impl_->runLoop, std::move(releasedCallback),
-                               AsyncStatus::kHardwareError);
-        return handle;
+        SettleFailedSubmit(*impl_, "Write", nodeId, handle, raw, submitStatus);
     }
-
-    ctx.release();
     return handle;
 }
 
@@ -1496,43 +1578,26 @@ AsyncHandle FireWireLibBusImpl::Lock(FW::Generation generation, FW::NodeId nodeI
     }
 
     ctx->command = command;
-    impl_->RegisterInFlight(handle, rawCommand, ctx->cancelFlag);
+    impl_->RegisterInFlight(ctx.get(), via);
 
     const IOReturn submitStatus = (*rawCommand)->Submit(rawCommand);
+    PendingLock* raw = ctx.release();
     if (submitStatus != kIOReturnSuccess) {
-        impl_->UnregisterInFlight(handle);
-        auto releasedCallback = std::move(ctx->callback);
-        (*rawCommand)->Release(rawCommand);
-        // ctx is NOT released here -- see the matching comment in ReadBlock().
-        PostDeferredCompletion(impl_->runLoop, std::move(releasedCallback),
-                               AsyncStatus::kHardwareError);
-        return handle;
+        SettleFailedSubmit(*impl_, "Lock", nodeId, handle, raw, submitStatus);
     }
-
-    ctx.release();
     return handle;
 }
 
+// Never through the command's own Cancel(): on 10.6.8 that panics the kernel for
+// any executing command, and later kexts refuse it (README, "Command Cancel()").
+// The thunk reports kAborted once the command has run its course.
 bool FireWireLibBusImpl::Cancel(AsyncHandle handle) {
-    IOFireWireLibCommandRef command = nullptr;
-    std::shared_ptr<std::atomic<bool>> flag;
-    {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        auto it = impl_->inflight.find(handle.value);
-        if (it == impl_->inflight.end()) {
-            return false;
-        }
-        command = it->second.command;
-        flag = it->second.cancelFlag;
-    }
-
-    const IOReturn kr = (*command)->Cancel(command, kIOReturnAborted);
-    if (kr != kIOReturnSuccess) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto it = impl_->inflight.find(handle.value);
+    if (it == impl_->inflight.end()) {
         return false;
     }
-    if (flag) {
-        flag->store(true);
-    }
+    it->second.cancelFlag->store(true);
     return true;
 }
 

@@ -55,8 +55,9 @@ class FireWireLibBusImpl final : public IFireWireBus, public IInboundAddressSpac
      */
     [[nodiscard]] bool Open(std::string& error);
 
-    /// Cancels in-flight operations, closes every node session, and stops
-    /// watching for device matches. Safe to call from Close-only state.
+    /// Closes every node session and stops watching for device matches.
+    /// Operations still in flight get no callback. Call it on the Open()
+    /// thread. Safe to call from Close-only state.
     void Close();
 
     /// Observe device arrival/departure on the bound bus (M2.7 bus-reset

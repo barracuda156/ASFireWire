@@ -61,7 +61,7 @@ bits cleared.
 | `WriteBlock` | `CreateWriteCommand` (`..._v2`) + `Submit` | `data` is copied into a heap buffer immediately (contract only requires it survive the call), matching `IOFireWireLib.h`'s own `SetBuffer`-copies-by-default note. Same `_v3`→`_v2` downgrade as `ReadBlock`. |
 | `Lock(kCompareSwap)` | `CreateCompareSwapCommand` (`kIOFireWireCompareSwapCommandInterfaceID_v2`) + `Submit`, then `Locked(cmd, &old)` — or, for a 16-byte operand, `SetValues64(cmd, cmp64, new64)` before `Submit` and `Locked64(cmd, &old64)` after | `operand` decoded as big-endian `[compare‖new]`, width selected by operand size: 8 bytes → 32-bit CAS, 16 bytes → 64-bit CAS (`ProtocolRegisterIO::CompareSwap64BE`, the DICE OWNER-claim path — before this dispatch a 16-byte operand silently became a wrong 32-bit CAS from its first two quadlets). `old` re-encoded big-endian into the response payload regardless of `DidLock()`, matching existing call sites (`Protocols/AVC/PCRSpace.cpp:176-188` infers success by comparing the returned old value itself, not by trusting a status code). `DidLock()==false` still maps to `AsyncStatus::kLockCompareFail` for callers that do check it. `DidLock`/`Locked`/`SetValues64`/`Locked64` are all documented as available in `_v2` and newer (`IOFireWireLib.h:3255-3302`), so the `_v3`→`_v2` downgrade cost nothing here — but the 64-bit path is header-verified only, runtime proof owed (M2-E first check). |
 | `Lock(anything else)` | **not implemented** | IOFireWireLib's public device interface only exposes `CompareSwap` (extTcode 0x2) — no generic lock for `kMaskSwap`/`kFetchAdd`/etc. Completes with `kHardwareError`. Checked every `Lock()` call site in the tree (`grep -rn "LockOp::"`): all of them — `PCRSpace`, `CMPClient`, `ProtocolRegisterIO`, `IRMClient`, `ROMScanSessionIRM` — pass `kCompareSwap` only, so this is a real API gap, not a functional regression. |
-| `Cancel` | command's own `Cancel(reason)` | Our own callback thunk overrides the eventual completion status to `kAborted` when the entry is marked cancelled, so the contract's "exactly once, with `kAborted`" holds regardless of what `IOFireWireLib` itself reports for a cancelled command. |
+| `Cancel` | none: marks the operation, no kernel call | The command runs its course and our callback thunk then reports `kAborted`, so the contract's "exactly once, with `kAborted`" holds. The command's own `Cancel(reason)` must never be called, see "Command `Cancel()` panics 10.6.8" below. |
 | `GetSpeed` | `GetSpeedToNode` on that node's own session (`IOFireWireLib.h:1649-1660`) | Falls back to `S100` on error and for a node without a held session, per the interface's documented default. `speed` is unused by the ops on this backend, so nothing depends on it. |
 | `HopCount` | **not implemented** — always `UINT32_MAX` | `IOFireWireLib`'s public API doesn't expose the self-ID tree/topology graph needed for a real BFS (that's `TopologyManager`'s job on the OHCI path, fed by ASFW's own self-ID parsing, which doesn't run on this backend). `UINT32_MAX` is the interface's own documented "unknown" value — not a guess. Deferred; see below. |
 | `GetGapCount` | not overridden — inherits the interface's default `63` | Explicitly documented as the "conservative unoptimised value"; no IOFireWireLib call surfaces the live gap count. |
@@ -180,7 +180,7 @@ real build says otherwise:
    sourced from the kext's own `setProperty` call sites rather than a public
    header — kext-internal implementation detail, not guaranteed API, though
    stable across the kext's history in the vendored source.
-4. **Thread safety of calling `Submit()`/`Cancel()` off the run loop's own
+4. **Thread safety of calling `Submit()` off the run loop's own
    thread.** Assumed safe (each call is a `mach_msg` round trip to the user
    client) with our own `std::mutex` protecting the session/in-flight maps;
    not confirmed against Apple docs or hardware.
@@ -244,13 +244,11 @@ real build says otherwise:
   quiet — for DICE, after the OWNER-release write has completed — which is
   the only teardown order the protocol needs anyway. Not hardened beyond
   that.
-- **`Close()` teardown ordering.** `Close()` requests cancellation of every
-  in-flight command before tearing down sessions, but `Cancel()` only *asks* —
-  a completion already in flight when `Close()` runs can still land after
-  sessions are gone. Good enough for process-exit teardown (the whole process
-  goes away with it); not safe yet for a `Close()` that's expected to be
-  followed by reopening the same `FireWireLibBusImpl` or by other work
-  continuing on the same run loop.
+- **Commands in flight at `Close()`.** `Close()` first takes every device
+  interface off the run loop, so nothing still queued reaches a thunk, and
+  frees the commands whose `Submit()` had failed. Commands the kernel is still
+  executing cannot be cancelled and may still be written to, so they are left
+  allocated and their callers get no callback.
 - **Build wiring.** No CMake/Makefile target yet. Needs a decision on how the
   ~52k lines of upper stack get built for this target at all. The
   `IFireWireBus` include chain itself needed three `<DriverKit/IOReturn.h>`
@@ -777,9 +775,9 @@ runtime half: the v6 device interface and `_v2` command interfaces
 demonstrably work on the 10.6 runtime, not just its SDK headers, and the
 restored `Release()` is safe on both targets. One asymmetry to keep in
 mind: the G5 is single-controller, so the wrong-bus-generation trigger
-(round ten) *cannot* occur there — 10.6's error-completion dispatch has
-therefore never been exercised and its crash behavior is unknown, not
-known-good. The backend's full runtime matrix is otherwise green on both
+(round ten) cannot occur there — 10.6's error-completion dispatch had
+therefore not been exercised by this round. (Later: a wake from sleep produces
+the same status on any machine, see "A failed `Submit()` is reported twice".) The backend's full runtime matrix is otherwise green on both
 targets: discovery, session open, sync+async read, generation, speed, and
 lock machinery.
 
@@ -1583,3 +1581,60 @@ Not run: the handout's cold start of mini and drive together. With no open
 of the disk anywhere in the backend there is no ordering left for it to
 exercise. Unchanged and still true: any device's departure costs the
 streaming session one quiesce and re-arm (the M2.7 observer contract).
+
+## A failed `Submit()` is reported twice (2026-12-27, 10.6/PPC mini G4)
+
+**Symptom** (handout `docs/handout-2026-12-25-wake-crash/`, local only):
+`asfwaudiod` crashed at every wake from sleep, jumping to a garbage address
+from the library's completion handler with status 0xE0008020
+(`kIOFireWireBusReset`).
+
+**Mechanism.** When the kernel refuses a command, `execute()` calls
+`complete(result)` and also returns the status (`IOFWReadCommand.cpp:129-189`).
+`complete()` sends the completion message to our port, so by the time
+`Submit()` returns the error, a callback for the same command is queued. The
+backend took the return value as final and freed command and context.
+
+Measured on 10.6.8 with a bare `IOFireWireLib` client:
+
+| Read | `Submit()` | Callback |
+|---|---|---|
+| current generation | success | once, success |
+| outdated generation | 0xE0008020 | once, 0xE0008020 |
+| unmapped buffer | 0xE00002BD | none |
+
+The last row is an error raised before the kernel executes the command.
+
+**Fix.** The caller still gets `kHardwareError` through the deferred
+completion. Command and context move to `failedSubmits` and stay alive until
+the thunk has run. Entries without a completion are dropped after 300 s of
+awake time (checked at the next failure) or in `Close()`. The status of a
+failed `Submit()` is now logged. Releasing "one run loop pass later" would not
+do: after a wake the completion arrived after two more failed retries.
+
+**Result: PASS.** The backend, with the library's `Create*Command` entries
+wrapped to pass an outdated generation, crashes the old code on the first
+failure. The new code completes 60 of 60 failures (read, write, lock) exactly
+once. Three sleep / wake cycles with the daemon running, the third with
+`afplay` looping through the HAL plug-in: every wake logged the refused submit
+and its late completion, same pid throughout, no crash report, scan recovered
+each time. Only a LaCie 2big was on the bus. Not run: a wake while a DICE
+device is streaming; the 10.15 build.
+
+Rounds 1-5 and 10 (10.15) had the same status and may have had this cause
+rather than a bug in Apple's library. Their experiment removed `Release()` from
+the thunks only, not from the path after a failed `Submit()`. Not retested.
+
+## Command `Cancel()` panics 10.6.8 (2026-12-27)
+
+`kCommand_Cancel_d` looks the command up in the user client's object table and
+calls `IOFWCommand::cancel` on it. The object is an `IOFWUserCommand`, an
+`OSObject` that is not an `IOFWCommand`. In IOFireWireFamily 4.0.4 there is no
+type check: the call goes through vtable offset 0xE8, one entry past the end of
+`IOFWUserReadCommand`'s vtable, where a zero word sits (the write and
+compare-swap classes have one there too). The kernel jumps to 0. Seen as a panic
+in `IOFireWireUserClient::externalMethod + 0xe9c` when `Close()` cancelled reads
+in flight. The 4.8.3 source has an `OSDynamicCast` there
+(`IOFireWireUserClient.cpp:1752-1764`), which makes every such call fail with
+`kIOReturnBadArgument`. So command cancellation works in neither version, and
+the backend no longer asks for it.
